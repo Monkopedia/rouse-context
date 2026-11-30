@@ -534,6 +534,9 @@ mod tests {
         /// if true, creating a record whose (name, content) already exists
         /// returns a Cloudflare-style 400 "identical record" error
         enforce_identical_record_check: bool,
+        /// Cloudflare error code returned for an identical-record create.
+        /// 81057 by default; production has also returned 81058 (#841).
+        identical_record_code: u64,
     }
 
     #[derive(Clone)]
@@ -562,6 +565,11 @@ mod tests {
 
         fn enforce_identical_record_check(self) -> Self {
             self.inner.lock().unwrap().enforce_identical_record_check = true;
+            self
+        }
+
+        fn identical_record_code(self, code: u64) -> Self {
+            self.inner.lock().unwrap().identical_record_code = code;
             self
         }
     }
@@ -647,7 +655,7 @@ mod tests {
                 Json(serde_json::json!({
                     "success": false,
                     "errors": [{
-                        "code": 81057,
+                        "code": if g.identical_record_code == 0 { 81057 } else { g.identical_record_code },
                         "message": "An identical record already exists."
                     }],
                     "messages": [],
@@ -824,6 +832,31 @@ mod tests {
         assert!(!handle.0.is_empty());
         let g = state.inner.lock().unwrap();
         assert!(!g.delete_calls.is_empty(), "expected at least one delete");
+    }
+
+    #[tokio::test]
+    async fn publish_txt_treats_identical_record_81058_as_success() {
+        // #841: a renewal hit Cloudflare 81058 "An identical record already
+        // exists." on TXT create. The record we want is already there, so
+        // the publish must succeed and hand back that record's id so the
+        // usual teardown deletes it.
+        let state = MockCfState::with_existing_record(
+            "_acme-challenge.abc.rousecontext.com",
+            "wanted-value",
+        )
+        .enforce_identical_record_check()
+        .identical_record_code(81058);
+        let base = spawn_mock_cloudflare(state.clone()).await;
+        let provider = test_provider(base);
+
+        let handle = provider
+            .publish_txt("_acme-challenge.abc.rousecontext.com", "wanted-value")
+            .await
+            .expect("identical existing record should count as published");
+
+        assert_eq!(handle.0, "rec-0", "handle should be the existing record id");
+        provider.delete_txt(&handle).await;
+        assert!(state.inner.lock().unwrap().records.is_empty());
     }
 
     // --- Propagation resolver routing tests (issue #171) -------------------
