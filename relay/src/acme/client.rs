@@ -5,14 +5,15 @@
 use async_trait::async_trait;
 use p256::ecdsa::SigningKey;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn, Level};
 
 use super::account::{ensure_account, load_or_create_account_key, ExternalAccountBinding};
 use super::jws::{acme_post, jwk_thumbprint};
-use super::protocol::{create_order, get_directory, poll_status};
-use super::types::{base64url, AcmeAuthorization, AcmeOrder};
+use super::protocol::{create_order, get_directory, poll_status, MAX_POLL_ATTEMPTS};
+use super::types::{base64url, AcmeAuthorization, AcmeChallenge, AcmeOrder};
 use super::{AcmeClient, AcmeError, CertificateBundle};
 use crate::dns_challenge::{DnsChallengeProvider, DnsError};
 
@@ -142,51 +143,188 @@ impl RealAcmeClient {
         let (kid, nonce) =
             ensure_account(&self.http, &self.account_key, &dir, self.eab.as_ref()).await?;
 
-        // 3. Create order
-        let (order, order_url, nonce) =
-            create_order(&self.http, &self.account_key, &dir, &kid, &nonce, &fqdn).await?;
+        let mut nonce = nonce;
 
-        if order.authorizations.is_empty() {
-            return Err(AcmeError::ChallengeFailed(
-                "order has no authorizations".to_string(),
-            ));
+        // 3. Create an order and drive it to a certificate. A retry after an
+        // interrupted attempt (#829) can get back an order or authorization
+        // whose state has already moved on, so each step reads the current
+        // state instead of assuming a fresh `pending` one (#841).
+        let mut seen_stale_authz: HashSet<String> = HashSet::new();
+        for attempt in 1..=MAX_ORDER_ATTEMPTS {
+            let (order, order_url, new_nonce) =
+                create_order(&self.http, &self.account_key, &dir, &kid, &nonce, &fqdn).await?;
+            nonce = new_nonce;
+
+            if order.authorizations.is_empty() {
+                return Err(AcmeError::ChallengeFailed(
+                    "order has no authorizations".to_string(),
+                ));
+            }
+            info!(
+                attempt,
+                order_url = %order_url,
+                order_status = %order.status,
+                "ACME order created"
+            );
+
+            match self
+                .complete_order(&kid, &mut nonce, &order, &order_url, &fqdn, &csr_der)
+                .await?
+            {
+                OrderOutcome::Issued(cert_pem) => {
+                    // The one place a certificate leaves this client: never
+                    // return one that is not for this CSR's key, whichever
+                    // path (fresh finalize or an order an earlier attempt
+                    // finalized) produced it.
+                    if !cert_matches_csr_key(&cert_pem, &csr_der) {
+                        return Err(AcmeError::ChallengeFailed(
+                            "issued certificate is not for this CSR's key (order was finalized by an earlier attempt with a different key)".to_string(),
+                        ));
+                    }
+                    info!(fqdn = %fqdn, cert_len = cert_pem.len(), "Certificate issued");
+                    return Ok(CertificateBundle {
+                        cert_pem,
+                        private_key_pem,
+                    });
+                }
+                OrderOutcome::StaleAuthorization(stale) => {
+                    for authz_url in stale {
+                        // Seen before means the server keeps handing back the
+                        // same unusable authorization. Deactivate it so the
+                        // next order gets a fresh one (RFC 8555 §7.5.2).
+                        if !seen_stale_authz.insert(authz_url.clone()) {
+                            self.deactivate_authorization(&kid, &mut nonce, &authz_url)
+                                .await?;
+                        }
+                    }
+                    warn!(attempt, fqdn = %fqdn, "Order has an unusable authorization; starting a fresh order");
+                }
+            }
         }
 
-        // 4. Get authorization and find DNS-01 challenge
-        let (resp, mut nonce) = acme_post(
-            &self.http,
-            &self.account_key,
-            &order.authorizations[0],
-            &nonce,
-            "",
-            Some(&kid),
-        )
-        .await?;
+        Err(AcmeError::ChallengeFailed(format!(
+            "no usable authorization after {MAX_ORDER_ATTEMPTS} orders"
+        )))
+    }
 
-        let auth_status = resp.status();
-        let auth_body = resp
+    /// POST-as-GET `url` and parse the JSON body.
+    async fn fetch<T: serde::de::DeserializeOwned>(
+        &self,
+        kid: &str,
+        nonce: &mut String,
+        url: &str,
+        what: &str,
+    ) -> Result<T, AcmeError> {
+        let (resp, new_nonce) =
+            acme_post(&self.http, &self.account_key, url, nonce, "", Some(kid)).await?;
+        *nonce = new_nonce;
+        let status = resp.status();
+        let body = resp
             .text()
             .await
-            .map_err(|e| AcmeError::Http(format!("read authorization body: {e}")))?;
-
-        debug!(
-            url = %order.authorizations[0],
-            status = %auth_status,
-            body = %auth_body,
-            "Raw authorization response"
-        );
-
-        if !auth_status.is_success() {
+            .map_err(|e| AcmeError::Http(format!("read {what} body: {e}")))?;
+        debug!(url = %url, status = %status, body = %body, "Raw {what} response");
+        if !status.is_success() {
             return Err(AcmeError::Http(format!(
-                "fetch authorization failed ({auth_status}): {auth_body}"
+                "fetch {what} failed ({status}): {body}"
+            )));
+        }
+        serde_json::from_str(&body)
+            .map_err(|e| AcmeError::Http(format!("parse {what}: {e}\n  response body: {body}")))
+    }
+
+    /// Drive one order to a certificate according to its current status.
+    async fn complete_order(
+        &self,
+        kid: &str,
+        nonce: &mut String,
+        order: &AcmeOrder,
+        order_url: &str,
+        fqdn: &str,
+        csr_der: &[u8],
+    ) -> Result<OrderOutcome, AcmeError> {
+        match order.status.as_str() {
+            "valid" => {
+                // Already finalized by an earlier attempt. The caller checks
+                // its certificate is for this CSR's key.
+                info!(order_url = %order_url, "Order already valid; downloading its certificate");
+                let cert_pem = self.download_certificate(kid, nonce, order).await?;
+                return Ok(OrderOutcome::Issued(cert_pem));
+            }
+            "processing" => {
+                info!(order_url = %order_url, "Order already finalizing; polling");
+                let cert_pem = self.await_certificate(kid, nonce, order_url).await?;
+                return Ok(OrderOutcome::Issued(cert_pem));
+            }
+            "ready" => {
+                info!(order_url = %order_url, "Order already ready; skipping challenges");
+            }
+            "invalid" => {
+                return Ok(OrderOutcome::StaleAuthorization(
+                    order.authorizations.clone(),
+                ));
+            }
+            _ => {
+                for authz_url in &order.authorizations {
+                    match self
+                        .complete_authorization(kid, nonce, authz_url, fqdn)
+                        .await?
+                    {
+                        AuthzOutcome::Valid => {}
+                        AuthzOutcome::Stale => {
+                            return Ok(OrderOutcome::StaleAuthorization(vec![authz_url.clone()]));
+                        }
+                    }
+                }
+                info!("Authorization valid, finalizing order...");
+            }
+        }
+
+        // Finalize with the CSR, then wait for the certificate.
+        let finalize_payload = serde_json::json!({"csr": base64url(csr_der)}).to_string();
+        let (resp, new_nonce) = acme_post(
+            &self.http,
+            &self.account_key,
+            &order.finalize,
+            nonce,
+            &finalize_payload,
+            Some(kid),
+        )
+        .await?;
+        *nonce = new_nonce;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AcmeError::Http(format!(
+                "finalize failed ({status}): {body}"
             )));
         }
 
-        let auth: AcmeAuthorization = serde_json::from_str(&auth_body).map_err(|e| {
-            AcmeError::Http(format!(
-                "parse authorization: {e}\n  response body: {auth_body}"
-            ))
-        })?;
+        let cert_pem = self.await_certificate(kid, nonce, order_url).await?;
+        Ok(OrderOutcome::Issued(cert_pem))
+    }
+
+    /// Bring one authorization to `valid`, acting on its current state.
+    async fn complete_authorization(
+        &self,
+        kid: &str,
+        nonce: &mut String,
+        authz_url: &str,
+        fqdn: &str,
+    ) -> Result<AuthzOutcome, AcmeError> {
+        let auth: AcmeAuthorization = self.fetch(kid, nonce, authz_url, "authorization").await?;
+        match auth.status.as_str() {
+            "valid" => {
+                info!(authz_url = %authz_url, "Authorization already valid; skipping challenge");
+                return Ok(AuthzOutcome::Valid);
+            }
+            "pending" => {}
+            other => {
+                warn!(authz_url = %authz_url, status = %other, "Authorization is not usable");
+                log_challenge_details(&auth, Level::WARN);
+                return Ok(AuthzOutcome::Stale);
+            }
+        }
 
         let dns_challenge = auth
             .challenges
@@ -195,13 +333,51 @@ impl RealAcmeClient {
             .ok_or_else(|| {
                 AcmeError::ChallengeFailed("no dns-01 challenge in authorization".to_string())
             })?;
+
+        match dns_challenge.status.as_deref().unwrap_or("pending") {
+            "pending" => {
+                self.answer_dns_challenge(kid, nonce, authz_url, dns_challenge, fqdn)
+                    .await?;
+                Ok(AuthzOutcome::Valid)
+            }
+            "processing" | "valid" => {
+                // An earlier attempt already answered this challenge. Posting
+                // to it again is rejected ("Only pending challenges may be
+                // validated"), so wait for the validation in flight.
+                info!(authz_url = %authz_url, "Challenge already answered; polling authorization");
+                let auth = self.await_authorization(kid, nonce, authz_url).await?;
+                if auth.status == "valid" {
+                    Ok(AuthzOutcome::Valid)
+                } else {
+                    log_challenge_details(&auth, Level::WARN);
+                    Ok(AuthzOutcome::Stale)
+                }
+            }
+            other => {
+                warn!(authz_url = %authz_url, challenge_status = %other, "Challenge is not usable");
+                log_challenge_details(&auth, Level::WARN);
+                Ok(AuthzOutcome::Stale)
+            }
+        }
+    }
+
+    /// Publish the DNS-01 TXT record, answer the challenge and wait for the
+    /// authorization to become valid. The TXT record is always removed.
+    async fn answer_dns_challenge(
+        &self,
+        kid: &str,
+        nonce: &mut String,
+        authz_url: &str,
+        dns_challenge: &AcmeChallenge,
+        fqdn: &str,
+    ) -> Result<(), AcmeError> {
         if dns_challenge.token.is_empty() {
             return Err(AcmeError::ChallengeFailed(
                 "dns-01 challenge has no token".to_string(),
             ));
         }
 
-        // 5. Compute key authorization and DNS TXT value
+        // Compute key authorization and DNS TXT value
         let thumbprint = jwk_thumbprint(&self.account_key);
         let key_auth = format!("{}.{thumbprint}", dns_challenge.token);
         let dns_value = base64url(&Sha256::digest(key_auth.as_bytes()));
@@ -213,10 +389,9 @@ impl RealAcmeClient {
             "Computed DNS-01 challenge response"
         );
 
-        // 6. Publish the DNS TXT record via the configured DNS provider.
         // For wildcards (*.foo.example.com), the TXT record goes at
         // _acme-challenge.foo.example.com (strip the "*." prefix).
-        let challenge_domain = fqdn.strip_prefix("*.").unwrap_or(&fqdn);
+        let challenge_domain = fqdn.strip_prefix("*.").unwrap_or(fqdn);
         let txt_name = format!("_acme-challenge.{challenge_domain}");
         info!(
             txt_name = %txt_name,
@@ -240,34 +415,52 @@ impl RealAcmeClient {
             .await
             .map_err(dns_to_acme_err)?;
 
-        // 7. Verify DNS propagation by polling public DNS resolvers
+        // Verify DNS propagation by polling public DNS resolvers
         if let Err(e) = self.dns.wait_for_propagation(&txt_name, &dns_value).await {
-            // Clean up before returning
             self.dns.delete_txt(&handle).await;
             return Err(dns_to_acme_err(e));
         }
 
-        // 8. Respond to challenge (tell ACME server we are ready)
-        let challenge_result = async {
-            info!(
-                challenge_url = %dns_challenge.url,
-                "Notifying ACME server that DNS challenge is ready"
-            );
+        let result = self
+            .respond_and_await(kid, nonce, authz_url, dns_challenge)
+            .await;
 
-            let (resp, new_nonce) = acme_post(
-                &self.http,
-                &self.account_key,
-                &dns_challenge.url,
-                &nonce,
-                "{}",
-                Some(&kid),
-            )
-            .await?;
-            nonce = new_nonce;
+        // Always clean up the DNS TXT record
+        self.dns.delete_txt(&handle).await;
+        result
+    }
 
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
+    async fn respond_and_await(
+        &self,
+        kid: &str,
+        nonce: &mut String,
+        authz_url: &str,
+        dns_challenge: &AcmeChallenge,
+    ) -> Result<(), AcmeError> {
+        info!(
+            challenge_url = %dns_challenge.url,
+            "Notifying ACME server that DNS challenge is ready"
+        );
+
+        let (resp, new_nonce) = acme_post(
+            &self.http,
+            &self.account_key,
+            &dns_challenge.url,
+            nonce,
+            "{}",
+            Some(kid),
+        )
+        .await?;
+        *nonce = new_nonce;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            if body.contains(CHALLENGE_NOT_PENDING) {
+                // Raced with another answer to the same challenge; its
+                // validation is under way, so wait for it like any other.
+                warn!(body = %body, "Challenge was already answered; polling authorization");
+            } else {
                 error!(
                     status = %status,
                     body = %body,
@@ -277,117 +470,197 @@ impl RealAcmeClient {
                     "challenge response failed ({status}): {body}"
                 )));
             }
-
+        } else {
             info!("Challenge response accepted, polling authorization...");
-
-            // 9. Poll authorization until valid
-            let (auth, new_nonce): (AcmeAuthorization, String) = poll_status(
-                &self.http,
-                &self.account_key,
-                &order.authorizations[0],
-                &kid,
-                nonce,
-                30,
-            )
-            .await?;
-            nonce = new_nonce;
-
-            if auth.status != "valid" {
-                // Log the challenge details for debugging
-                for c in &auth.challenges {
-                    let error_detail = c
-                        .error
-                        .as_ref()
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "none".to_string());
-                    error!(
-                        challenge_type = %c.challenge_type,
-                        challenge_status = c.status.as_deref().unwrap_or("unknown"),
-                        challenge_url = %c.url,
-                        error = %error_detail,
-                        "Challenge detail in failed authorization"
-                    );
-                }
-                return Err(AcmeError::ChallengeFailed(format!(
-                    "authorization status: {}",
-                    auth.status
-                )));
-            }
-
-            info!("Authorization valid, finalizing order...");
-
-            // 10. Finalize order with relay-generated CSR
-            let csr_b64 = base64url(&csr_der);
-            let finalize_payload = serde_json::json!({"csr": csr_b64}).to_string();
-
-            let (resp, new_nonce) = acme_post(
-                &self.http,
-                &self.account_key,
-                &order.finalize,
-                &nonce,
-                &finalize_payload,
-                Some(&kid),
-            )
-            .await?;
-            nonce = new_nonce;
-
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(AcmeError::Http(format!(
-                    "finalize failed ({status}): {body}"
-                )));
-            }
-
-            // 11. Poll order until certificate URL is available
-            let (final_order, new_nonce): (AcmeOrder, String) =
-                poll_status(&self.http, &self.account_key, &order_url, &kid, nonce, 30).await?;
-            nonce = new_nonce;
-
-            let cert_url = final_order.certificate.ok_or_else(|| {
-                AcmeError::Http(format!(
-                    "order completed with status '{}' but no certificate URL",
-                    final_order.status
-                ))
-            })?;
-
-            // 12. Download certificate
-            let (resp, _) = acme_post(
-                &self.http,
-                &self.account_key,
-                &cert_url,
-                &nonce,
-                "",
-                Some(&kid),
-            )
-            .await?;
-
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(AcmeError::Http(format!(
-                    "cert download failed ({status}): {body}"
-                )));
-            }
-
-            let cert_pem = resp
-                .text()
-                .await
-                .map_err(|e| AcmeError::Http(format!("read cert body: {e}")))?;
-
-            info!(fqdn = %fqdn, cert_len = cert_pem.len(), "Certificate issued");
-            Ok(CertificateBundle {
-                cert_pem,
-                private_key_pem: private_key_pem.clone(),
-            })
         }
-        .await;
 
-        // Always clean up the DNS TXT record
-        self.dns.delete_txt(&handle).await;
-
-        challenge_result
+        let auth = self.await_authorization(kid, nonce, authz_url).await?;
+        if auth.status != "valid" {
+            log_challenge_details(&auth, Level::ERROR);
+            return Err(AcmeError::ChallengeFailed(format!(
+                "authorization status: {}",
+                auth.status
+            )));
+        }
+        Ok(())
     }
+
+    /// Poll an authorization until its validation is no longer in flight.
+    async fn await_authorization(
+        &self,
+        kid: &str,
+        nonce: &mut String,
+        authz_url: &str,
+    ) -> Result<AcmeAuthorization, AcmeError> {
+        let (auth, new_nonce): (AcmeAuthorization, String) = poll_status(
+            &self.http,
+            &self.account_key,
+            authz_url,
+            kid,
+            nonce.clone(),
+            MAX_POLL_ATTEMPTS,
+        )
+        .await?;
+        *nonce = new_nonce;
+        Ok(auth)
+    }
+
+    /// Poll a finalized order until it is valid, then download its certificate.
+    async fn await_certificate(
+        &self,
+        kid: &str,
+        nonce: &mut String,
+        order_url: &str,
+    ) -> Result<String, AcmeError> {
+        let (final_order, new_nonce): (AcmeOrder, String) = poll_status(
+            &self.http,
+            &self.account_key,
+            order_url,
+            kid,
+            nonce.clone(),
+            MAX_POLL_ATTEMPTS,
+        )
+        .await?;
+        *nonce = new_nonce;
+        self.download_certificate(kid, nonce, &final_order).await
+    }
+
+    /// Download the certificate of a `valid` order.
+    async fn download_certificate(
+        &self,
+        kid: &str,
+        nonce: &mut String,
+        order: &AcmeOrder,
+    ) -> Result<String, AcmeError> {
+        let cert_url = order.certificate.as_deref().ok_or_else(|| {
+            AcmeError::Http(format!(
+                "order completed with status '{}' but no certificate URL",
+                order.status
+            ))
+        })?;
+
+        let (resp, new_nonce) = acme_post(
+            &self.http,
+            &self.account_key,
+            cert_url,
+            nonce,
+            "",
+            Some(kid),
+        )
+        .await?;
+        *nonce = new_nonce;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AcmeError::Http(format!(
+                "cert download failed ({status}): {body}"
+            )));
+        }
+
+        resp.text()
+            .await
+            .map_err(|e| AcmeError::Http(format!("read cert body: {e}")))
+    }
+
+    /// Deactivate an authorization (RFC 8555 §7.5.2) so the server stops
+    /// reusing it. Best effort: a refusal is logged, not returned.
+    async fn deactivate_authorization(
+        &self,
+        kid: &str,
+        nonce: &mut String,
+        authz_url: &str,
+    ) -> Result<(), AcmeError> {
+        warn!(authz_url = %authz_url, "Server keeps reusing an unusable authorization; deactivating it");
+        let payload = serde_json::json!({"status": "deactivated"}).to_string();
+        let (resp, new_nonce) = acme_post(
+            &self.http,
+            &self.account_key,
+            authz_url,
+            nonce,
+            &payload,
+            Some(kid),
+        )
+        .await?;
+        *nonce = new_nonce;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            warn!(status = %status, body = %body, "Authorization deactivation was refused");
+        }
+        Ok(())
+    }
+}
+
+/// Orders to try before giving up. A server that keeps reusing an unusable
+/// authorization costs two (seen once, then seen again and deactivated)
+/// before the order that gets a fresh one.
+const MAX_ORDER_ATTEMPTS: u32 = 4;
+
+/// Detail ACME servers (GTS, Boulder) return when a challenge that is no
+/// longer `pending` is answered again.
+const CHALLENGE_NOT_PENDING: &str = r#"Only \"pending\" challenges may be validated"#;
+
+enum OrderOutcome {
+    Issued(String),
+    /// The order cannot complete because of these authorizations; a fresh
+    /// order is needed.
+    StaleAuthorization(Vec<String>),
+}
+
+enum AuthzOutcome {
+    Valid,
+    /// Invalid, expired, deactivated, or failed validation started by an
+    /// earlier attempt.
+    Stale,
+}
+
+/// Log each challenge of an unusable authorization. `Level::WARN` for a
+/// stale authorization a fresh order can recover from, `Level::ERROR` for a
+/// validation this attempt started that failed.
+fn log_challenge_details(auth: &AcmeAuthorization, level: Level) {
+    for c in &auth.challenges {
+        let error_detail = c
+            .error
+            .as_ref()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        macro_rules! detail {
+            ($mac:ident) => {
+                $mac!(
+                    authz_status = %auth.status,
+                    challenge_type = %c.challenge_type,
+                    challenge_status = c.status.as_deref().unwrap_or("unknown"),
+                    challenge_url = %c.url,
+                    error = %error_detail,
+                    "Challenge detail in failed authorization"
+                )
+            };
+        }
+        if level == Level::ERROR {
+            detail!(error);
+        } else {
+            detail!(warn);
+        }
+    }
+}
+
+/// Whether the leaf certificate in `cert_pem` carries the public key of the
+/// CSR. Every certificate is checked before it is returned.
+fn cert_matches_csr_key(cert_pem: &str, csr_der: &[u8]) -> bool {
+    use x509_parser::certification_request::X509CertificationRequest;
+    use x509_parser::prelude::FromDer;
+
+    let Ok(leaf) = pem::parse(cert_pem) else {
+        return false;
+    };
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(leaf.contents()) else {
+        return false;
+    };
+    let Ok((_, csr)) = X509CertificationRequest::from_der(csr_der) else {
+        return false;
+    };
+    cert.tbs_certificate.subject_pki.raw == csr.certification_request_info.subject_pki.raw
 }
 
 #[async_trait]

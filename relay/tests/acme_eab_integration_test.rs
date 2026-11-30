@@ -34,7 +34,8 @@ struct MockAcmeState {
     base_url: String,
     eab_kid: String,
     eab_hmac: Vec<u8>,
-    cert_pem: String,
+    /// Issued at finalize for the submitted CSR's key, as a real CA would.
+    cert_pem: Arc<Mutex<String>>,
     /// Records which endpoints the relay hit so the test can assert on
     /// the full request sequence.
     calls: Arc<Mutex<Vec<String>>>,
@@ -208,8 +209,9 @@ async fn authz_valid(State(s): State<MockAcmeState>) -> impl IntoResponse {
     (StatusCode::OK, headers, axum::Json(body))
 }
 
-async fn finalize(State(s): State<MockAcmeState>) -> impl IntoResponse {
+async fn finalize(State(s): State<MockAcmeState>, body: String) -> impl IntoResponse {
     s.record("POST /order/1/finalize");
+    *s.cert_pem.lock().unwrap() = cert_for_finalize(&body);
     let mut headers = HeaderMap::new();
     headers.insert("replay-nonce", "nonce-6".parse().unwrap());
     let body = serde_json::json!({
@@ -241,7 +243,7 @@ async fn cert_download(State(s): State<MockAcmeState>) -> impl IntoResponse {
         "content-type",
         "application/pem-certificate-chain".parse().unwrap(),
     );
-    (StatusCode::OK, headers, s.cert_pem.clone())
+    (StatusCode::OK, headers, s.cert_pem.lock().unwrap().clone())
 }
 
 /// Tiny in-router state machine: authz hits alternate between "pending"
@@ -280,14 +282,23 @@ impl DnsChallengeProvider for StubDns {
     }
 }
 
-fn self_signed_cert_pem() -> String {
-    let key = rcgen::KeyPair::generate().unwrap();
-    let mut params = rcgen::CertificateParams::new(vec!["example.com".to_string()]).unwrap();
-    let mut dn = rcgen::DistinguishedName::new();
-    dn.push(rcgen::DnType::CommonName, "example.com");
-    params.distinguished_name = dn;
-    let cert = params.self_signed(&key).unwrap();
-    cert.pem()
+/// Issue a cert for the CSR in a finalize request, as a real CA would.
+fn cert_for_finalize(jws_body: &str) -> String {
+    let outer: serde_json::Value = serde_json::from_str(jws_body).unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_slice(&decode_b64(outer["payload"].as_str().unwrap())).unwrap();
+    let csr = decode_b64(payload["csr"].as_str().unwrap());
+
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let der = rustls::pki_types::CertificateSigningRequestDer::from(csr);
+    rcgen::CertificateSigningRequestParams::from_der(&der)
+        .unwrap()
+        .signed_by(&ca, &ca_key)
+        .unwrap()
+        .pem()
 }
 
 #[tokio::test]
@@ -300,7 +311,7 @@ async fn acme_client_registers_with_eab_against_mock_server() {
         base_url: base_url.clone(),
         eab_kid: "test-eab-kid".to_string(),
         eab_hmac: b"mock-eab-hmac-key-at-least-thirty-two-bytes!!".to_vec(),
-        cert_pem: self_signed_cert_pem(),
+        cert_pem: Arc::new(Mutex::new(String::new())),
         calls: Arc::new(Mutex::new(Vec::new())),
         captured_eab: Arc::new(Mutex::new(None)),
     };
@@ -365,14 +376,14 @@ async fn acme_client_no_eab_registers_against_le_style_mock() {
     #[derive(Clone)]
     struct LeState {
         base_url: String,
-        cert_pem: String,
+        cert_pem: Arc<Mutex<String>>,
         calls: Arc<Mutex<Vec<String>>>,
         saw_eab: Arc<Mutex<bool>>,
     }
 
     let le_state = LeState {
         base_url: base_url.clone(),
-        cert_pem: self_signed_cert_pem(),
+        cert_pem: Arc::new(Mutex::new(String::new())),
         calls: Arc::new(Mutex::new(Vec::new())),
         saw_eab: Arc::new(Mutex::new(false)),
     };
@@ -449,8 +460,9 @@ async fn acme_client_no_eab_registers_against_le_style_mock() {
         headers.insert("replay-nonce", "n".parse().unwrap());
         (StatusCode::OK, headers, axum::Json(serde_json::json!({})))
     }
-    async fn le_finalize(State(s): State<LeState>) -> impl IntoResponse {
+    async fn le_finalize(State(s): State<LeState>, body: String) -> impl IntoResponse {
         s.calls.lock().unwrap().push("finalize".into());
+        *s.cert_pem.lock().unwrap() = cert_for_finalize(&body);
         let mut headers = HeaderMap::new();
         headers.insert("replay-nonce", "n".parse().unwrap());
         let body = serde_json::json!({
@@ -476,7 +488,7 @@ async fn acme_client_no_eab_registers_against_le_style_mock() {
         s.calls.lock().unwrap().push("cert".into());
         let mut headers = HeaderMap::new();
         headers.insert("replay-nonce", "n".parse().unwrap());
-        (StatusCode::OK, headers, s.cert_pem.clone())
+        (StatusCode::OK, headers, s.cert_pem.lock().unwrap().clone())
     }
 
     let app: Router = Router::new()

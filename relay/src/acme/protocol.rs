@@ -5,6 +5,7 @@
 //! [`acme_post`] calls. They know nothing about DNS providers.
 
 use p256::ecdsa::SigningKey;
+use std::time::Duration;
 use tracing::debug;
 
 use super::jws::acme_post;
@@ -78,7 +79,31 @@ pub(super) async fn create_order(
     Ok((order, order_url, nonce))
 }
 
-/// Poll an ACME URL until the status is no longer "pending" or "processing".
+/// Base delay between status polls. Doubles each attempt up to
+/// [`MAX_POLL_INTERVAL`].
+pub(super) const BASE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Upper bound on the delay between status polls.
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(4);
+/// Polls before giving up: 1 + 2 + 4 * 17 = 71 s of waiting in the worst case.
+pub(super) const MAX_POLL_ATTEMPTS: u32 = 20;
+
+/// Delay before poll `attempt` (0-based): none for the first, then a
+/// doubling backoff capped at [`MAX_POLL_INTERVAL`].
+fn poll_delay(attempt: u32) -> Duration {
+    if attempt == 0 {
+        return Duration::ZERO;
+    }
+    let factor = 1u32 << (attempt - 1).min(8);
+    BASE_POLL_INTERVAL
+        .saturating_mul(factor)
+        .min(MAX_POLL_INTERVAL)
+}
+
+/// Poll an ACME URL until the status is no longer "pending" or "processing",
+/// with a bounded backoff.
+///
+/// An authorization stays `pending` while its challenge is `processing`, so
+/// for authorizations this waits out an in-flight validation as well.
 pub(super) async fn poll_status<T: serde::de::DeserializeOwned>(
     http: &reqwest::Client,
     account_key: &SigningKey,
@@ -88,8 +113,9 @@ pub(super) async fn poll_status<T: serde::de::DeserializeOwned>(
     max_attempts: u32,
 ) -> Result<(T, String), AcmeError> {
     for attempt in 0..max_attempts {
-        if attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let delay = poll_delay(attempt);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
         }
 
         // POST-as-GET (empty payload)
@@ -127,4 +153,19 @@ pub(super) async fn poll_status<T: serde::de::DeserializeOwned>(
     Err(AcmeError::ChallengeFailed(format!(
         "timed out polling {url} after {max_attempts} attempts"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_delay_backs_off_and_is_bounded() {
+        assert_eq!(poll_delay(0), Duration::ZERO);
+        assert_eq!(poll_delay(1), Duration::from_secs(1));
+        assert_eq!(poll_delay(2), Duration::from_secs(2));
+        assert_eq!(poll_delay(3), Duration::from_secs(4));
+        assert_eq!(poll_delay(10), MAX_POLL_INTERVAL);
+        assert_eq!(poll_delay(u32::MAX), MAX_POLL_INTERVAL);
+    }
 }
