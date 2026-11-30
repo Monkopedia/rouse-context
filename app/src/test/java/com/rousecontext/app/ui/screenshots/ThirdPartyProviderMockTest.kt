@@ -410,12 +410,12 @@ private fun ThirdPartyChip() {
 
 /** "[Third-party] from F-Droid" line: chip plus the verified install source. */
 @Composable
-private fun SourceLine(source: InstallSource, prefix: String? = null) {
+private fun SourceLine(source: InstallSource) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         ThirdPartyChip()
         Spacer(Modifier.width(8.dp))
         Text(
-            if (prefix != null) "$prefix · ${source.short}" else source.short,
+            source.short,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -423,7 +423,7 @@ private fun SourceLine(source: InstallSource, prefix: String? = null) {
 }
 
 @Composable
-private fun WarningBadge(text: String) {
+private fun WarningBadge(text: String, icon: ImageVector = Icons.Default.Warning) {
     val ext = LocalExtendedColors.current
     Row(
         modifier = Modifier
@@ -433,7 +433,7 @@ private fun WarningBadge(text: String) {
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
-            Icons.Default.Warning,
+            icon,
             contentDescription = null,
             tint = ext.onWarningContainer,
             modifier = Modifier.size(12.dp)
@@ -866,7 +866,7 @@ private fun HomeMock(variant: HomeVariant) {
 
 @Composable
 private fun HomeRow(row: HomeRowData) {
-    val dimmed = row.state == RowState.NEEDS_UPDATE || row.state == RowState.PAUSED
+    val dimmed = row.state == RowState.PAUSED
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -915,7 +915,15 @@ private fun HomeRowTrailing(row: HomeRowData) {
             }
         }
         RowState.PAUSED -> StatusWithIcon(Icons.Default.PauseCircle, "Paused", "Signing changed")
-        RowState.NEEDS_UPDATE -> StatusWithIcon(Icons.Default.SystemUpdate, "Off", "Needs update")
+        RowState.NEEDS_UPDATE -> Column(horizontalAlignment = Alignment.End) {
+            WarningBadge("Update needed", Icons.Default.SystemUpdate)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                "Tools return an error",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 
@@ -1025,7 +1033,15 @@ private fun AuditRow(
         }
         if (thirdParty) {
             Spacer(Modifier.height(6.dp))
-            SourceLine(SOURCE, prefix = APP)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                ThirdPartyChip()
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    APP,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
         if (capNote != null) {
             Spacer(Modifier.height(6.dp))
