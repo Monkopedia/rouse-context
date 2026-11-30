@@ -80,6 +80,9 @@ impl Mock {
             .filter(|c| c.starts_with(prefix))
             .count()
     }
+    fn count_exact(&self, call: &str) -> usize {
+        self.calls().iter().filter(|c| *c == call).count()
+    }
 }
 
 fn nonce_headers() -> HeaderMap {
@@ -425,8 +428,8 @@ async fn reused_invalid_authz_starts_fresh_order() {
         .expect("issuance should succeed on a fresh order");
     assert!(bundle.cert_pem.contains("BEGIN CERTIFICATE"));
     assert_eq!(mock.count("newOrder"), 2, "calls: {:?}", mock.calls());
-    assert_eq!(mock.count("chall/1"), 0, "calls: {:?}", mock.calls());
-    assert_eq!(mock.count("chall/2"), 1, "calls: {:?}", mock.calls());
+    assert_eq!(mock.count_exact("chall/1"), 0, "calls: {:?}", mock.calls());
+    assert_eq!(mock.count_exact("chall/2"), 1, "calls: {:?}", mock.calls());
 }
 
 /// The server keeps handing back the same invalid authz: deactivate it
@@ -444,8 +447,13 @@ async fn repeatedly_reused_invalid_authz_is_deactivated() {
         .await
         .expect("issuance should succeed after deactivating the stale authz");
     assert!(bundle.cert_pem.contains("BEGIN CERTIFICATE"));
-    assert_eq!(mock.count("deactivate/1"), 1, "calls: {:?}", mock.calls());
-    assert_eq!(mock.count("chall/1"), 0, "calls: {:?}", mock.calls());
+    assert_eq!(
+        mock.count_exact("deactivate/1"),
+        1,
+        "calls: {:?}",
+        mock.calls()
+    );
+    assert_eq!(mock.count_exact("chall/1"), 0, "calls: {:?}", mock.calls());
 }
 
 /// The order itself comes back already `valid` (finalized by the earlier

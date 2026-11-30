@@ -246,6 +246,16 @@ impl CloudflareDnsProvider {
     /// [`Self::cleanup_stale`] uses this to enumerate records before
     /// deleting them.
     async fn list_txt_records_by_name(&self, name: &str) -> Result<Vec<String>, DnsError> {
+        Ok(self
+            .list_txt_records(name)
+            .await?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    /// List `(id, content)` of TXT records at the given name.
+    async fn list_txt_records(&self, name: &str) -> Result<Vec<(String, String)>, DnsError> {
         let url = format!(
             "{}/client/v4/zones/{}/dns_records?type=TXT&name={}",
             self.api_base, self.zone_id, name
@@ -272,16 +282,35 @@ impl CloudflareDnsProvider {
             .await
             .map_err(|e| DnsError::Http(format!("Cloudflare list TXT parse: {e}")))?;
 
-        let ids = body["result"]
+        let records = body["result"]
             .as_array()
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|r| r["id"].as_str().map(|s| s.to_string()))
+                    .filter_map(|r| {
+                        let id = r["id"].as_str()?.to_string();
+                        // Cloudflare may return TXT content quoted.
+                        let content = r["content"].as_str().unwrap_or("").trim_matches('"');
+                        Some((id, content.to_string()))
+                    })
                     .collect()
             })
             .unwrap_or_default();
 
-        Ok(ids)
+        Ok(records)
+    }
+
+    /// Id of the TXT record at `name` whose content is `value`, if any.
+    async fn find_txt_record_id(&self, name: &str, value: &str) -> Option<String> {
+        match self.list_txt_records(name).await {
+            Ok(records) => records
+                .into_iter()
+                .find(|(_, content)| content == value)
+                .map(|(id, _)| id),
+            Err(e) => {
+                warn!(txt_name = %name, error = %e, "Failed to look up existing TXT record");
+                None
+            }
+        }
     }
 
     /// Delete a DNS TXT record via Cloudflare API. Best-effort.
@@ -313,6 +342,16 @@ impl CloudflareDnsProvider {
             }
         }
     }
+}
+
+/// Cloudflare API error code for "An identical record already exists."
+const CF_IDENTICAL_RECORD_EXISTS: u64 = 81058;
+
+/// Whether a Cloudflare API response body lists the given error code.
+fn has_error_code(body: &serde_json::Value, code: u64) -> bool {
+    body["errors"]
+        .as_array()
+        .is_some_and(|errs| errs.iter().any(|e| e["code"].as_u64() == Some(code)))
 }
 
 #[async_trait]
@@ -358,6 +397,19 @@ impl DnsChallengeProvider for CloudflareDnsProvider {
         );
 
         if !status.is_success() {
+            if has_error_code(&body, CF_IDENTICAL_RECORD_EXISTS) {
+                // The record we want is already there (e.g. a concurrent or
+                // interrupted earlier attempt published it; #841). Treat it
+                // as published and adopt its id so teardown removes it.
+                if let Some(id) = self.find_txt_record_id(name, value).await {
+                    warn!(
+                        record_id = %id,
+                        txt_name = %name,
+                        "Identical DNS TXT record already exists; reusing it"
+                    );
+                    return Ok(TxtHandle(id));
+                }
+            }
             return Err(DnsError::Provider(format!(
                 "Cloudflare DNS TXT create failed ({status}): {body}"
             )));
