@@ -21,11 +21,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Circle
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PauseCircle
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Warning
@@ -52,6 +57,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.text.font.FontFamily
@@ -84,6 +90,12 @@ import org.robolectric.annotation.GraphicsMode
  * integration health budgets warning surface (#844). Nothing here is wired
  * into navigation or production code; every composable is private to this
  * file and exists only to render PNGs for owner review.
+ *
+ * Identity rule (owner, PR #845 review): Android has no verified developer
+ * name, so a provider is never attributed to a developer. The only identity
+ * shown is what the platform verifies: the app's label and icon, its package
+ * name, its signing certificate, and the install source reported by
+ * `PackageManager.getInstallSourceInfo`.
  *
  * Opt-in: the tests are skipped unless `ROUSE_MOCKUPS=1` is set, so they never
  * render during CI's `verifyRoborazziDebug` and never touch the golden gallery
@@ -124,11 +136,13 @@ class ThirdPartyProviderMockTest {
     }
 
     // 1. Add Integration picker: built-ins first, then "From other apps".
-    @Test fun pickerDark() = capture("01_picker_from_other_apps", true) {
+    @Test
+    fun pickerDark() = capture("01_picker_from_other_apps", true) {
         PickerMock(needsUpdate = false)
     }
 
-    @Test fun pickerLight() = capture("01_picker_from_other_apps", false) {
+    @Test
+    fun pickerLight() = capture("01_picker_from_other_apps", false) {
         PickerMock(needsUpdate = false)
     }
 
@@ -142,88 +156,104 @@ class ThirdPartyProviderMockTest {
     fun enableLight() = capture("02_enable_provider", false) { EnableMock() }
 
     // 3. Home with a third-party card next to built-ins.
-    @Test fun homeDark() = capture("03_home_third_party_card", true) {
-        HomeMock(HomeVariant.NORMAL)
-    }
+    @Test
+    fun homeDark() = capture("03_home_third_party_card", true) { HomeMock(HomeVariant.NORMAL) }
 
-    @Test fun homeLight() = capture("03_home_third_party_card", false) {
-        HomeMock(HomeVariant.NORMAL)
-    }
+    @Test
+    fun homeLight() = capture("03_home_third_party_card", false) { HomeMock(HomeVariant.NORMAL) }
 
     // 4a. Client approval for a third-party integration.
-    @Test fun approvalDark() = capture("04a_client_approval", true) { ApprovalMock() }
+    @Test
+    fun approvalDark() = capture("04a_client_approval", true) { ApprovalMock() }
 
-    @Test fun approvalLight() = capture("04a_client_approval", false) { ApprovalMock() }
+    @Test
+    fun approvalLight() = capture("04a_client_approval", false) { ApprovalMock() }
 
-    // 4b. Per-call notifications: built-in vs third-party, side by side.
-    @Test fun notificationDark() = capture("04b_per_call_notification", true) {
+    // 4b. Per-call notifications: built-in vs third-party.
+    @Test
+    fun notificationDark() = capture("04b_per_call_notification", true) {
         NotificationsMock(dark = true)
     }
 
-    @Test fun notificationLight() = capture("04b_per_call_notification", false) {
+    @Test
+    fun notificationLight() = capture("04b_per_call_notification", false) {
         NotificationsMock(dark = false)
     }
 
     // 5a. Audit history with third-party entries.
-    @Test fun auditDark() = capture("05a_audit_history", true) { AuditHistoryMock() }
+    @Test
+    fun auditDark() = capture("05a_audit_history", true) { AuditHistoryMock() }
 
-    @Test fun auditLight() = capture("05a_audit_history", false) { AuditHistoryMock() }
+    @Test
+    fun auditLight() = capture("05a_audit_history", false) { AuditHistoryMock() }
 
     // 5b. Audit detail for one third-party call.
-    @Test fun auditDetailDark() = capture("05b_audit_detail", true) { AuditDetailMock() }
+    @Test
+    fun auditDetailDark() = capture("05b_audit_detail", true) { AuditDetailMock() }
 
-    @Test fun auditDetailLight() = capture("05b_audit_detail", false) { AuditDetailMock() }
+    @Test
+    fun auditDetailLight() = capture("05b_audit_detail", false) { AuditDetailMock() }
 
     // 6a. Home with Misbehaving badges (built-in and third-party).
-    @Test fun misbehavingHomeDark() = capture("06a_home_misbehaving", true) {
+    @Test
+    fun misbehavingHomeDark() = capture("06a_home_misbehaving", true) {
         HomeMock(HomeVariant.MISBEHAVING)
     }
 
-    @Test fun misbehavingHomeLight() = capture("06a_home_misbehaving", false) {
+    @Test
+    fun misbehavingHomeLight() = capture("06a_home_misbehaving", false) {
         HomeMock(HomeVariant.MISBEHAVING)
     }
 
-    // 6b. Budget detail: third-party, over the latency budget.
+    // 6b. Manage page, third-party, over the latency budget; client-name toggle.
     @Test
-    fun budgetThirdPartyDark() = capture("06b_budget_detail_slow", true) {
-        BudgetDetailMock(recipeBoxSlow())
+    @Config(qualifiers = "w400dp-h1130dp-xxhdpi")
+    fun manageThirdPartyDark() = capture("06b_manage_third_party_slow", true) {
+        ManageMock(recipeBoxSlow())
     }
 
     @Test
-    fun budgetThirdPartyLight() = capture("06b_budget_detail_slow", false) {
-        BudgetDetailMock(recipeBoxSlow())
+    @Config(qualifiers = "w400dp-h1130dp-xxhdpi")
+    fun manageThirdPartyLight() = capture("06b_manage_third_party_slow", false) {
+        ManageMock(recipeBoxSlow())
     }
 
-    // 6c. Budget detail: built-in Health, over the response-size budget.
+    // 6c. Manage page, built-in Health, over the response-size budget.
     @Test
-    fun budgetBuiltInDark() = capture("06c_budget_detail_builtin_large", true) {
-        BudgetDetailMock(healthLarge())
+    fun manageBuiltInDark() = capture("06c_manage_builtin_large", true) {
+        ManageMock(healthLarge())
     }
 
     @Test
-    fun budgetBuiltInLight() = capture("06c_budget_detail_builtin_large", false) {
-        BudgetDetailMock(healthLarge())
+    fun manageBuiltInLight() = capture("06c_manage_builtin_large", false) {
+        ManageMock(healthLarge())
     }
 
-    // 7. "Needs an update": greyed in the picker.
-    @Test fun needsUpdatePickerDark() = capture("07_picker_needs_update", true) {
+    // 7. "Needs an update" greyed in the picker, plus the other install-source wordings.
+    @Test
+    @Config(qualifiers = "w400dp-h900dp-xxhdpi")
+    fun needsUpdatePickerDark() = capture("07_picker_needs_update", true) {
         PickerMock(needsUpdate = true)
     }
 
-    @Test fun needsUpdatePickerLight() = capture("07_picker_needs_update", false) {
+    @Test
+    @Config(qualifiers = "w400dp-h900dp-xxhdpi")
+    fun needsUpdatePickerLight() = capture("07_picker_needs_update", false) {
         PickerMock(needsUpdate = true)
     }
 
     // 7+8. Home with an enabled provider that needs an update and one paused on a signing change.
-    @Test fun blockedHomeDark() = capture("08a_home_update_and_paused", true) {
+    @Test
+    fun blockedHomeDark() = capture("08a_home_update_and_paused", true) {
         HomeMock(HomeVariant.BLOCKED)
     }
 
-    @Test fun blockedHomeLight() = capture("08a_home_update_and_paused", false) {
+    @Test
+    fun blockedHomeLight() = capture("08a_home_update_and_paused", false) {
         HomeMock(HomeVariant.BLOCKED)
     }
 
-    // 8. "Signing changed -- review again".
+    // 8. "Signing changed -- review again": disable, then re-add.
     @Test
     fun signingChangedDark() = capture("08b_signing_changed_review", true) { SigningChangedMock() }
 
@@ -234,17 +264,36 @@ class ThirdPartyProviderMockTest {
 }
 
 // ---------------------------------------------------------------------------
-// Sample data. "Recipe Box" / "Example Dev" and "Field Notes" / "Sample Labs"
-// are fictional.
+// Sample data. "Recipe Box", "Trail Log", "Field Notes" and "Pantry Sync" are
+// fictional apps.
 // ---------------------------------------------------------------------------
 
+/**
+ * Install source as reported by `PackageManager.getInstallSourceInfo()`. This
+ * is the only "where did it come from" signal the platform verifies; it says
+ * nothing about who wrote the app.
+ */
+private enum class InstallSource(val short: String, val long: String) {
+    FDROID("from F-Droid", "Installed from F-Droid"),
+    PLAY("from Google Play", "Installed from Google Play"),
+
+    /** Installed through the system package installer (an APK file). */
+    SIDELOADED("sideloaded", "Sideloaded (installed from an APK file)"),
+
+    /** No installer recorded (e.g. adb) or an installer we can't name. */
+    UNKNOWN("install source unknown", "Install source unknown")
+}
+
 private const val APP = "Recipe Box"
-private const val DEV = "Example Dev"
+private val SOURCE = InstallSource.FDROID
 private const val PKG = "com.example.recipebox"
 private const val FP_SHORT = "7C:CD:2D:5A … 91:0E:44:B3"
 private const val FP_NEW_SHORT = "1A:9F:E0:37 … C2:58:0B:6D"
+private const val LIMIT = "2 MB"
 private val RecipeBoxTint = Color(0xFF2E7D6B)
+private val TrailLogTint = Color(0xFF8D5524)
 private val FieldNotesTint = Color(0xFF6A5ACD)
+private val PantrySyncTint = Color(0xFF00838F)
 
 private data class BudgetLine(
     val label: String,
@@ -253,20 +302,20 @@ private data class BudgetLine(
     val over: Boolean
 )
 
-private data class BudgetDetail(
+private data class ManageData(
     val name: String,
-    val developer: String?,
-    val iconLetter: String?,
+    val thirdParty: Boolean,
+    val builtInIcon: ImageVector?,
     val headline: String,
     val explanation: String,
     val lines: List<BudgetLine>,
     val errors: List<Pair<String, String>>
 )
 
-private fun recipeBoxSlow() = BudgetDetail(
+private fun recipeBoxSlow() = ManageData(
     name = APP,
-    developer = DEV,
-    iconLetter = "R",
+    thirdParty = true,
+    builtInIcon = null,
     headline = "Slow: 1 in 20 calls takes 7.8 s or longer",
     explanation = "Budget: 95% of calls should finish within 5 s. Nothing is blocked; " +
         "a call that runs past 30 s is cut off and the AI gets an error.",
@@ -274,7 +323,7 @@ private fun recipeBoxSlow() = BudgetDetail(
         BudgetLine("Latency (p95)", "7.8 s", "5 s", over = true),
         BudgetLine("Latency (p50 / max)", "1.2 s / 30 s", "—", over = false),
         BudgetLine("Avg response", "210 KB", "1 MB", over = false),
-        BudgetLine("Largest response", "1.9 MB", "8 MB cap", over = false),
+        BudgetLine("Largest response", "1.9 MB", "$LIMIT cap", over = false),
         BudgetLine("Errors + timeouts", "2 of 20 (10%)", "20%", over = false),
         BudgetLine("App crashes", "0", "—", over = false)
     ),
@@ -284,10 +333,10 @@ private fun recipeBoxSlow() = BudgetDetail(
     )
 )
 
-private fun healthLarge() = BudgetDetail(
+private fun healthLarge() = ManageData(
     name = "Health Connect",
-    developer = null,
-    iconLetter = null,
+    thirdParty = false,
+    builtInIcon = Icons.Default.Favorite,
     headline = "Large responses: 1.6 MB on average",
     explanation = "Budget: responses should average under 1 MB. This is a built-in " +
         "integration, so this is our bug. Nothing is blocked.",
@@ -314,11 +363,25 @@ private fun AppIcon(letter: String, tint: Color, size: Int = 40) {
             .background(tint),
         contentAlignment = Alignment.Center
     ) {
-        Text(
-            letter,
-            color = Color.White,
-            fontWeight = FontWeight.Bold,
-            fontSize = (size / 2).sp
+        Text(letter, color = Color.White, fontWeight = FontWeight.Bold, fontSize = (size / 2).sp)
+    }
+}
+
+/** Built-in integrations get a Rouse-styled glyph tile, so every row has an icon. */
+@Composable
+private fun BuiltInIcon(icon: ImageVector, size: Int = 40) {
+    Box(
+        modifier = Modifier
+            .size(size.dp)
+            .clip(RoundedCornerShape((size / 4).dp))
+            .background(MaterialTheme.colorScheme.primaryContainer),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size((size * 0.55f).dp)
         )
     }
 }
@@ -345,14 +408,14 @@ private fun ThirdPartyChip() {
     }
 }
 
-/** "Third-party · by Example Dev" line. */
+/** "[Third-party] from F-Droid" line: chip plus the verified install source. */
 @Composable
-private fun Attribution(developer: String) {
+private fun SourceLine(source: InstallSource, prefix: String? = null) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         ThirdPartyChip()
         Spacer(Modifier.width(8.dp))
         Text(
-            "by $developer",
+            if (prefix != null) "$prefix · ${source.short}" else source.short,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -386,6 +449,7 @@ private fun MockScaffold(
     title: String,
     back: Boolean,
     bottomNav: Int? = null,
+    gear: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
     Scaffold(
@@ -398,6 +462,12 @@ private fun MockScaffold(
                         IconButton(onClick = {}) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                         }
+                    }
+                },
+                actions = {
+                    if (gear) {
+                        IconButton(onClick = {
+                        }) { Icon(Icons.Default.Settings, contentDescription = "Settings") }
                     }
                 }
             )
@@ -434,6 +504,55 @@ private fun MockNavBar(selected: Int) {
     }
 }
 
+@Composable
+private fun NotUsCard() {
+    Card(
+        Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+        )
+    ) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.Top) {
+            Icon(
+                Icons.Default.Info,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(Modifier.width(12.dp))
+            Text(
+                "$APP is a separate app, not part of Rouse Context. Connecting it is like " +
+                    "adding any other connector to your AI.",
+                style = MaterialTheme.typography.bodyMedium
+            )
+        }
+    }
+}
+
+@Composable
+private fun KeyValue(key: String, value: String, mono: Boolean = false) {
+    Text(
+        key,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    Text(
+        value,
+        style = MaterialTheme.typography.bodyMedium,
+        fontFamily = if (mono) FontFamily.Monospace else null
+    )
+}
+
+@Composable
+private fun ClientNameToggle() {
+    SwitchRow(
+        title = "Share your AI client's name with this app",
+        checked = false,
+        onCheckedChange = {},
+        subtitle = "Off: $APP sees an anonymous id, like client-3f9a."
+    )
+}
+
 // ---------------------------------------------------------------------------
 // 1 / 7. Add Integration picker
 // ---------------------------------------------------------------------------
@@ -442,59 +561,88 @@ private fun MockNavBar(selected: Int) {
 private fun PickerMock(needsUpdate: Boolean) {
     MockScaffold("Add Integration", back = true) {
         Spacer(Modifier.height(8.dp))
-        BuiltInPickerCard("Outreach", "Let AI clients send you notifications and open links")
-        BuiltInPickerCard("Usage", "Share which apps you use and for how long")
+        BuiltInPickerCard(
+            Icons.Default.Campaign,
+            "Outreach",
+            "Let AI clients send you notifications and open links"
+        )
+        BuiltInPickerCard(
+            Icons.Default.BarChart,
+            "Usage",
+            "Share which apps you use and for how long"
+        )
         Spacer(Modifier.height(16.dp))
         SectionHeader("From other apps")
         Text(
-            "Made by other developers, not Rouse Context. Each one is like adding " +
-                "another connector to your AI.",
+            "Separate apps, not part of Rouse Context. Each one is like adding another " +
+                "connector to your AI.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(8.dp))
         ThirdPartyPickerCard(
-            name = APP,
-            developer = DEV,
-            letter = "R",
-            tint = RecipeBoxTint,
-            description = "Search your saved recipes and read ingredients and steps.",
-            disabledNote = null
+            APP,
+            SOURCE,
+            "R",
+            RecipeBoxTint,
+            "Search your saved recipes and read ingredients and steps.",
+            null
         )
-        if (needsUpdate) {
+        if (!needsUpdate) {
             ThirdPartyPickerCard(
-                name = "Field Notes",
-                developer = "Sample Labs",
-                letter = "F",
-                tint = FieldNotesTint,
-                description = "Read and add to your field notebooks.",
-                disabledNote = "Needs an update. It was built for an older version of " +
-                    "Rouse Context. Ask Sample Labs to update it."
+                "Trail Log",
+                InstallSource.PLAY,
+                "T",
+                TrailLogTint,
+                "Read your recorded hikes and routes.",
+                null
+            )
+        } else {
+            ThirdPartyPickerCard(
+                "Pantry Sync",
+                InstallSource.UNKNOWN,
+                "P",
+                PantrySyncTint,
+                "List what's in your pantry.",
+                null
+            )
+            ThirdPartyPickerCard(
+                "Field Notes",
+                InstallSource.SIDELOADED,
+                "F",
+                FieldNotesTint,
+                "Read and add to your field notebooks.",
+                "Needs an update. It was built for an older version of Rouse Context, " +
+                    "so it can't be added until the app is updated."
             )
         }
     }
 }
 
 @Composable
-private fun BuiltInPickerCard(name: String, description: String) {
+private fun BuiltInPickerCard(icon: ImageVector, name: String, description: String) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp),
         border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
     ) {
-        Column(Modifier.padding(16.dp)) {
-            Text(
-                name,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.primary
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                description,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            BuiltInIcon(icon)
+            Spacer(Modifier.width(12.dp))
+            Column {
+                Text(
+                    name,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    description,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }
@@ -502,13 +650,13 @@ private fun BuiltInPickerCard(name: String, description: String) {
 @Composable
 private fun ThirdPartyPickerCard(
     name: String,
-    developer: String,
+    source: InstallSource,
     letter: String,
     tint: Color,
     description: String,
     disabledNote: String?
 ) {
-    val enabled = disabledNote == null
+    val dim = if (disabledNote == null) 1f else 0.45f
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -516,16 +664,13 @@ private fun ThirdPartyPickerCard(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
     ) {
         Column(Modifier.padding(16.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.alpha(if (enabled) 1f else 0.45f)
-            ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.alpha(dim)) {
                 AppIcon(letter, tint)
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(name, style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(2.dp))
-                    Attribution(developer)
+                    SourceLine(source)
                 }
             }
             Spacer(Modifier.height(8.dp))
@@ -533,7 +678,7 @@ private fun ThirdPartyPickerCard(
                 "$name says: $description",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.alpha(if (enabled) 1f else 0.45f)
+                modifier = Modifier.alpha(dim)
             )
             if (disabledNote != null) {
                 Spacer(Modifier.height(8.dp))
@@ -575,42 +720,39 @@ private fun EnableMock() {
                 Column {
                     Text(APP, style = MaterialTheme.typography.headlineSmall)
                     Spacer(Modifier.height(4.dp))
-                    Attribution(DEV)
+                    ThirdPartyChip()
                 }
             }
             Spacer(Modifier.height(16.dp))
             NotUsCard()
             Spacer(Modifier.height(20.dp))
-            SectionHeader("What it says it does")
-            Text(
-                "$APP says: “Search your saved recipes and read ingredients and steps.”",
-                style = MaterialTheme.typography.bodyMedium
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "Its tools are listed when an AI connects, and every call shows up in Audit.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(Modifier.height(20.dp))
-            SectionHeader("Limits")
-            Text("May send responses up to 8 MB.", style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "Rouse cuts off any call that runs past 30 s or goes over that size.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(Modifier.height(20.dp))
-            SectionHeader("App identity")
+            SectionHeader("About this app")
+            KeyValue("Install source", SOURCE.long)
+            Spacer(Modifier.height(8.dp))
             KeyValue("Package", PKG, mono = true)
             Spacer(Modifier.height(8.dp))
             KeyValue("Signing certificate (SHA-256)", FP_SHORT, mono = true)
             Spacer(Modifier.height(4.dp))
             Text(
-                "If this ever changes, $APP is paused until you check it again.",
+                "If the certificate ever changes, $APP is paused until you remove it and add it again.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(20.dp))
+            SectionHeader("Limits")
+            Text("May send responses up to $LIMIT.", style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Rouse cuts off any call that runs past 30 s or goes over that size, " +
+                    "and never allows more than 4 MB.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(20.dp))
+            SectionHeader("What it says it does")
+            Text(
+                "$APP says: “Search your saved recipes and read ingredients and steps.”",
+                style = MaterialTheme.typography.bodyMedium
             )
             Spacer(Modifier.height(12.dp))
         }
@@ -620,14 +762,7 @@ private fun EnableMock() {
                 containerColor = MaterialTheme.colorScheme.surfaceContainerLow
             )
         ) {
-            Box(Modifier.padding(vertical = 4.dp)) {
-                SwitchRow(
-                    title = "Share your AI client's name with this app",
-                    checked = false,
-                    onCheckedChange = {},
-                    subtitle = "Off: $APP sees an anonymous id, like client-3f9a."
-                )
-            }
+            Box(Modifier.padding(vertical = 4.dp)) { ClientNameToggle() }
         }
         Spacer(Modifier.height(16.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -636,45 +771,6 @@ private fun EnableMock() {
         }
         Spacer(Modifier.height(16.dp))
     }
-}
-
-@Composable
-private fun NotUsCard() {
-    Card(
-        Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-        )
-    ) {
-        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.Top) {
-            Icon(
-                Icons.Default.Info,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(20.dp)
-            )
-            Spacer(Modifier.width(12.dp))
-            Text(
-                "Made by $DEV, not Rouse Context. Connecting it is like adding any other " +
-                    "connector to your AI.",
-                style = MaterialTheme.typography.bodyMedium
-            )
-        }
-    }
-}
-
-@Composable
-private fun KeyValue(key: String, value: String, mono: Boolean = false) {
-    Text(
-        key,
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant
-    )
-    Text(
-        value,
-        style = MaterialTheme.typography.bodyMedium,
-        fontFamily = if (mono) FontFamily.Monospace else null
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -688,41 +784,40 @@ private enum class RowState { ACTIVE, MISBEHAVING, NEEDS_UPDATE, PAUSED }
 private data class HomeRowData(
     val name: String,
     val state: RowState,
-    val developer: String? = null,
+    val builtInIcon: ImageVector? = null,
+    val source: InstallSource? = null,
     val letter: String? = null,
     val tint: Color = RecipeBoxTint,
     val note: String? = null
 )
 
+private fun health(state: RowState = RowState.ACTIVE, note: String? = null) =
+    HomeRowData("Health Connect", state, builtInIcon = Icons.Default.Favorite, note = note)
+
+private fun notifications() =
+    HomeRowData("Notifications", RowState.ACTIVE, builtInIcon = Icons.Default.Notifications)
+
+private fun recipeBox(state: RowState = RowState.ACTIVE, note: String? = null) =
+    HomeRowData(APP, state, source = SOURCE, letter = "R", note = note)
+
 @Composable
 private fun HomeMock(variant: HomeVariant) {
     val rows = when (variant) {
-        HomeVariant.NORMAL -> listOf(
-            HomeRowData("Health Connect", RowState.ACTIVE),
-            HomeRowData("Notifications", RowState.ACTIVE),
-            HomeRowData(APP, RowState.ACTIVE, DEV, "R")
-        )
+        HomeVariant.NORMAL -> listOf(health(), notifications(), recipeBox())
         HomeVariant.MISBEHAVING -> listOf(
-            HomeRowData("Health Connect", RowState.MISBEHAVING, note = "Large responses"),
-            HomeRowData("Notifications", RowState.ACTIVE),
-            HomeRowData(APP, RowState.MISBEHAVING, DEV, "R", note = "Slow")
+            health(RowState.MISBEHAVING, "Large responses"),
+            notifications(),
+            recipeBox(RowState.MISBEHAVING, "Slow")
         )
         HomeVariant.BLOCKED -> listOf(
-            HomeRowData("Health Connect", RowState.ACTIVE),
-            HomeRowData(
-                APP,
-                RowState.PAUSED,
-                DEV,
-                "R",
-                note = "Signing changed — review again"
-            ),
+            health(),
+            recipeBox(RowState.PAUSED),
             HomeRowData(
                 "Field Notes",
                 RowState.NEEDS_UPDATE,
-                "Sample Labs",
-                "F",
-                FieldNotesTint,
-                note = "Needs an update"
+                source = InstallSource.SIDELOADED,
+                letter = "F",
+                tint = FieldNotesTint
             )
         )
     }
@@ -784,24 +879,14 @@ private fun HomeRow(row: HomeRowData) {
                 .alpha(if (dimmed) 0.5f else 1f),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (row.letter != null) {
-                AppIcon(row.letter, row.tint, size = 28)
-            } else {
-                Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-                    Icon(
-                        Icons.Default.Circle,
-                        contentDescription = null,
-                        modifier = Modifier.size(10.dp),
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
+            if (row.letter != null) AppIcon(row.letter, row.tint, size = 32)
+            if (row.builtInIcon != null) BuiltInIcon(row.builtInIcon, size = 32)
             Spacer(Modifier.width(12.dp))
             Column {
                 Text(row.name, style = MaterialTheme.typography.bodyLarge)
-                if (row.developer != null) {
+                if (row.source != null) {
                     Spacer(Modifier.height(2.dp))
-                    Attribution(row.developer)
+                    SourceLine(row.source)
                 }
             }
         }
@@ -829,17 +914,13 @@ private fun HomeRowTrailing(row: HomeRowData) {
                 )
             }
         }
-        RowState.PAUSED -> StatusWithIcon(Icons.Default.PauseCircle, "Paused", "Review")
+        RowState.PAUSED -> StatusWithIcon(Icons.Default.PauseCircle, "Paused", "Signing changed")
         RowState.NEEDS_UPDATE -> StatusWithIcon(Icons.Default.SystemUpdate, "Off", "Needs update")
     }
 }
 
 @Composable
-private fun StatusWithIcon(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    sub: String
-) {
+private fun StatusWithIcon(icon: ImageVector, label: String, sub: String) {
     val ext = LocalExtendedColors.current
     Column(horizontalAlignment = Alignment.End) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -891,7 +972,7 @@ private fun AddIntegrationCardMock() {
     }
 }
 
-/** Mirrors ToolCallRow, plus the Third-party chip and an optional hard-cap marker. */
+/** Mirrors ToolCallRow, plus the Third-party line and an optional hard-cap marker. */
 @Composable
 private fun AuditRow(
     tool: String,
@@ -944,15 +1025,7 @@ private fun AuditRow(
         }
         if (thirdParty) {
             Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                ThirdPartyChip()
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    "$APP · by $DEV",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            SourceLine(SOURCE, prefix = APP)
         }
         if (capNote != null) {
             Spacer(Modifier.height(6.dp))
@@ -985,13 +1058,9 @@ private fun ApprovalMock() {
                     )
                 }
                 Spacer(Modifier.height(6.dp))
-                Attribution(DEV)
+                SourceLine(SOURCE)
                 Spacer(Modifier.height(20.dp))
-                Text(
-                    "AB3X-9K2F",
-                    fontSize = 40.sp,
-                    fontFamily = FontFamily.Monospace
-                )
+                Text("AB3X-9K2F", fontSize = 40.sp, fontFamily = FontFamily.Monospace)
                 Spacer(Modifier.height(12.dp))
                 Text(
                     "Confirm this code matches the one shown by the AI client.",
@@ -1001,7 +1070,8 @@ private fun ApprovalMock() {
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "Approving lets this AI client use tools made by $DEV, not Rouse Context.",
+                    "Approving lets this AI client use $APP, a separate app that is not part " +
+                        "of Rouse Context.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurface,
                     textAlign = TextAlign.Center
@@ -1038,6 +1108,7 @@ private fun ApprovalMock() {
 @Composable
 private fun NotificationsMock(dark: Boolean) {
     val bg = if (dark) Color(0xFF1B1B1F) else Color(0xFFF2F2F7)
+    val tpLine = "$APP · Third-party, ${SOURCE.short}"
     Column(
         Modifier
             .fillMaxSize()
@@ -1046,26 +1117,26 @@ private fun NotificationsMock(dark: Boolean) {
     ) {
         ShadeLabel("Built-in (today)", dark)
         ShadeNotification(
-            dark = dark,
-            title = "Claude used Get Steps",
-            lines = listOf("Health Connect"),
-            thirdPartyLine = null
+            dark,
+            "Claude used Get Steps",
+            listOf("Health Connect"),
+            thirdParty = false
         )
         Spacer(Modifier.height(20.dp))
         ShadeLabel("Third-party", dark)
         ShadeNotification(
-            dark = dark,
-            title = "Claude used Search Recipes",
-            lines = listOf("$APP says: “Search your saved recipes by ingredient.”"),
-            thirdPartyLine = "$APP · Third-party, by $DEV"
+            dark,
+            "Claude used Search Recipes",
+            listOf(tpLine, "$APP says: “Search your saved recipes by ingredient.”"),
+            thirdParty = true
         )
         Spacer(Modifier.height(20.dp))
         ShadeLabel("Third-party, hit a hard cap (#844)", dark)
         ShadeNotification(
-            dark = dark,
-            title = "Claude used Search Recipes — cut off",
-            lines = listOf("Took longer than 30 s. The AI got an error."),
-            thirdPartyLine = "$APP · Third-party, by $DEV"
+            dark,
+            "Claude used Search Recipes — cut off",
+            listOf(tpLine, "Took longer than 30 s. The AI got an error."),
+            thirdParty = true
         )
     }
 }
@@ -1085,7 +1156,7 @@ private fun ShadeNotification(
     dark: Boolean,
     title: String,
     lines: List<String>,
-    thirdPartyLine: String?
+    thirdParty: Boolean
 ) {
     val card = if (dark) Color(0xFF2C2C30) else Color.White
     val primary = if (dark) Color(0xFFE2E2E6) else Color(0xFF1A1C1E)
@@ -1112,19 +1183,13 @@ private fun ShadeNotification(
                     color = secondary,
                     fontWeight = FontWeight.Medium
                 )
-                if (thirdPartyLine != null) {
-                    Text(" · Third-party", fontSize = 12.sp, color = secondary)
-                }
+                if (thirdParty) Text(" · Third-party", fontSize = 12.sp, color = secondary)
                 Spacer(Modifier.weight(1f))
                 Text("now", fontSize = 12.sp, color = secondary)
             }
             Spacer(Modifier.height(8.dp))
             Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = primary)
             Spacer(Modifier.height(2.dp))
-            if (thirdPartyLine != null) {
-                Text(thirdPartyLine, fontSize = 14.sp, color = secondary)
-                Spacer(Modifier.height(2.dp))
-            }
             lines.forEach { Text(it, fontSize = 14.sp, color = secondary, lineHeight = 18.sp) }
             Spacer(Modifier.height(8.dp))
             HorizontalDivider(color = divider, thickness = 0.5.dp)
@@ -1200,7 +1265,7 @@ private fun AuditDetailMock() {
                     Text(APP, style = MaterialTheme.typography.bodyLarge)
                 }
                 Spacer(Modifier.height(4.dp))
-                Attribution(DEV)
+                SourceLine(SOURCE)
             }
             DetailField("Tool description") {
                 Text(
@@ -1250,131 +1315,194 @@ private fun CodeBox(text: String) {
 }
 
 // ---------------------------------------------------------------------------
-// 6b / 6c. Budget detail
+// 6b / 6c. Integration Manage page with the budget section folded in
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun BudgetDetailMock(d: BudgetDetail) {
-    val ext = LocalExtendedColors.current
-    MockScaffold(d.name, back = true) {
-        Column(Modifier.verticalScroll(rememberScrollState())) {
+private fun ManageMock(d: ManageData) {
+    MockScaffold(d.name, back = true, gear = true) {
+        Column(
+            Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+        ) {
             Spacer(Modifier.height(16.dp))
-            if (d.developer != null && d.iconLetter != null) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    AppIcon(d.iconLetter, RecipeBoxTint, size = 32)
-                    Spacer(Modifier.width(12.dp))
-                    Attribution(d.developer)
-                }
-            } else {
-                Text(
-                    "Built in to Rouse Context",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            Spacer(Modifier.height(12.dp))
-            Card(
-                Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = ext.warningContainer)
-            ) {
-                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.Top) {
-                    Icon(
-                        Icons.Default.Warning,
-                        contentDescription = null,
-                        tint = ext.onWarningContainer,
-                        modifier = Modifier.size(24.dp)
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text(
-                            "Misbehaving",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = ext.onWarningContainer
-                        )
-                        Text(
-                            d.headline,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = ext.onWarningContainer
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            d.explanation,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ext.onWarningContainer
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.height(20.dp))
-            SectionHeader("Last 20 calls")
-            Card(Modifier.fillMaxWidth()) {
-                Row(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)) {
-                    Text("", Modifier.weight(1f))
-                    Text(
-                        "Now",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.width(96.dp),
-                        textAlign = TextAlign.End
-                    )
-                    Text(
-                        "Budget",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.width(64.dp),
-                        textAlign = TextAlign.End
-                    )
-                }
-                d.lines.forEach { BudgetRow(it) }
-                Spacer(Modifier.height(8.dp))
-            }
-            Spacer(Modifier.height(20.dp))
-            SectionHeader("Last errors")
-            Card(Modifier.fillMaxWidth()) {
-                if (d.errors.isEmpty()) {
-                    Text(
-                        "No errors in the last 20 calls.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp)
-                    )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (d.thirdParty) AppIcon("R", RecipeBoxTint, size = 40)
+                if (d.builtInIcon != null) BuiltInIcon(d.builtInIcon, size = 40)
+                Spacer(Modifier.width(12.dp))
+                if (d.thirdParty) {
+                    SourceLine(SOURCE)
                 } else {
-                    d.errors.forEachIndexed { i, (time, msg) ->
-                        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                            Text(
-                                msg,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace
-                            )
-                            Text(
-                                time,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        if (i < d.errors.lastIndex) ListDivider()
-                    }
+                    Text(
+                        "Built in to Rouse Context",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(16.dp))
+            BudgetSection(d)
+            Spacer(Modifier.height(20.dp))
+            SectionHeader("Authorized Clients")
+            Card(Modifier.fillMaxWidth()) {
+                ClientRowMock("Claude Desktop", "Apr 2 · 2 hours ago")
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = {}) {
+                    Icon(
+                        Icons.Default.PersonAdd,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("Add AI Client")
+                }
+            }
+            if (d.thirdParty) {
+                Spacer(Modifier.height(8.dp))
+                SectionHeader("Privacy")
+                Card(Modifier.fillMaxWidth()) { ClientNameToggle() }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+        Spacer(Modifier.height(12.dp))
+        Button(
+            onClick = {},
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.error,
+                contentColor = MaterialTheme.colorScheme.onError
+            )
+        ) { Text("Disable Integration") }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun ClientRowMock(name: String, sub: String) {
+    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(name, style = MaterialTheme.typography.bodyLarge)
             Text(
-                "These numbers stay on this phone.",
+                sub,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Spacer(Modifier.height(16.dp))
         }
+        Text(
+            "Revoke",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.error
+        )
+    }
+}
+
+@Composable
+private fun BudgetSection(d: ManageData) {
+    val ext = LocalExtendedColors.current
+    Card(
+        Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = ext.warningContainer)
+    ) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.Top) {
+            Icon(
+                Icons.Default.Warning,
+                contentDescription = null,
+                tint = ext.onWarningContainer,
+                modifier = Modifier.size(24.dp)
+            )
+            Spacer(Modifier.width(12.dp))
+            Column {
+                Text(
+                    "Misbehaving",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = ext.onWarningContainer
+                )
+                Text(
+                    d.headline,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = ext.onWarningContainer
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    d.explanation,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ext.onWarningContainer
+                )
+            }
+        }
+    }
+    Spacer(Modifier.height(20.dp))
+    SectionHeader("Behavior · last 20 calls")
+    Card(Modifier.fillMaxWidth()) {
+        Row(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)) {
+            Spacer(Modifier.weight(1f))
+            Text(
+                "Now",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.width(96.dp),
+                textAlign = TextAlign.End
+            )
+            Text(
+                "Budget",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.width(64.dp),
+                textAlign = TextAlign.End
+            )
+        }
+        d.lines.forEach { BudgetRow(it) }
+        if (d.errors.isNotEmpty()) {
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                color = MaterialTheme.colorScheme.outlineVariant
+            )
+            Text(
+                "Last errors",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 16.dp, top = 8.dp)
+            )
+            d.errors.forEach { (time, msg) ->
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    Text(
+                        msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        time,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else {
+            Text(
+                "No errors in the last 20 calls.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 16.dp, top = 4.dp)
+            )
+        }
+        Text(
+            "These numbers stay on this phone.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(16.dp)
+        )
     }
 }
 
 @Composable
 private fun BudgetRow(line: BudgetLine) {
     val ext = LocalExtendedColors.current
-    val valueColor = if (line.over) ext.warningAccent else MaterialTheme.colorScheme.onSurface
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
@@ -1386,7 +1514,7 @@ private fun BudgetRow(line: BudgetLine) {
             line.value,
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = if (line.over) FontWeight.Bold else FontWeight.Normal,
-            color = valueColor,
+            color = if (line.over) ext.warningAccent else MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.width(96.dp),
             textAlign = TextAlign.End
         )
@@ -1401,7 +1529,7 @@ private fun BudgetRow(line: BudgetLine) {
 }
 
 // ---------------------------------------------------------------------------
-// 8b. Signing changed
+// 8b. Signing changed: disable, then re-add
 // ---------------------------------------------------------------------------
 
 @Composable
@@ -1420,7 +1548,7 @@ private fun SigningChangedMock() {
                 Column {
                     Text(APP, style = MaterialTheme.typography.headlineSmall)
                     Spacer(Modifier.height(4.dp))
-                    Attribution(DEV)
+                    SourceLine(SOURCE)
                 }
             }
             Spacer(Modifier.height(16.dp))
@@ -1445,8 +1573,7 @@ private fun SigningChangedMock() {
                         Spacer(Modifier.height(4.dp))
                         Text(
                             "The app installed as $APP is now signed with a different " +
-                                "certificate. It's paused, and AI clients get an error from it, " +
-                                "until you decide.",
+                                "certificate. It's paused, and AI clients get an error from it.",
                             style = MaterialTheme.typography.bodySmall,
                             color = ext.onWarningContainer
                         )
@@ -1455,25 +1582,32 @@ private fun SigningChangedMock() {
             }
             Spacer(Modifier.height(20.dp))
             SectionHeader("Signing certificate (SHA-256)")
-            KeyValue("When you enabled it", FP_SHORT, mono = true)
+            KeyValue("When you added it", FP_SHORT, mono = true)
             Spacer(Modifier.height(8.dp))
             KeyValue("Now", FP_NEW_SHORT, mono = true)
             Spacer(Modifier.height(8.dp))
             KeyValue("Package", PKG, mono = true)
+            Spacer(Modifier.height(8.dp))
+            KeyValue("Install source", SOURCE.long)
             Spacer(Modifier.height(16.dp))
             Text(
-                "This is normal if $DEV moved to a new signing key, or you installed $APP " +
-                    "from a different store. If you didn't expect it, keep it paused and " +
-                    "uninstall the app.",
+                "Rouse can't tell whether this is the same app with a new key or a " +
+                    "different app using the same name. To keep using it, disable it here, " +
+                    "then add it again from Add Integration and check the new certificate.",
                 style = MaterialTheme.typography.bodyMedium
             )
-            Spacer(Modifier.height(12.dp))
-            NotUsCard()
         }
         Spacer(Modifier.height(16.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            OutlinedButton(onClick = {}, modifier = Modifier.weight(1f)) { Text("Keep paused") }
-            Button(onClick = {}, modifier = Modifier.weight(1f)) { Text("Trust new key") }
+            OutlinedButton(onClick = {}, modifier = Modifier.weight(1f)) { Text("Leave paused") }
+            Button(
+                onClick = {},
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                )
+            ) { Text("Disable") }
         }
         Spacer(Modifier.height(16.dp))
     }
