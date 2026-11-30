@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Level};
 
 use super::account::{ensure_account, load_or_create_account_key, ExternalAccountBinding};
 use super::jws::{acme_post, jwk_thumbprint};
@@ -172,6 +172,15 @@ impl RealAcmeClient {
                 .await?
             {
                 OrderOutcome::Issued(cert_pem) => {
+                    // The one place a certificate leaves this client: never
+                    // return one that is not for this CSR's key, whichever
+                    // path (fresh finalize or an order an earlier attempt
+                    // finalized) produced it.
+                    if !cert_matches_csr_key(&cert_pem, &csr_der) {
+                        return Err(AcmeError::ChallengeFailed(
+                            "issued certificate is not for this CSR's key (order was finalized by an earlier attempt with a different key)".to_string(),
+                        ));
+                    }
                     info!(fqdn = %fqdn, cert_len = cert_pem.len(), "Certificate issued");
                     return Ok(CertificateBundle {
                         cert_pem,
@@ -236,15 +245,10 @@ impl RealAcmeClient {
     ) -> Result<OrderOutcome, AcmeError> {
         match order.status.as_str() {
             "valid" => {
-                // Already finalized by an earlier attempt. Its certificate is
-                // only usable if it was issued for this CSR's key.
+                // Already finalized by an earlier attempt. The caller checks
+                // its certificate is for this CSR's key.
                 info!(order_url = %order_url, "Order already valid; downloading its certificate");
                 let cert_pem = self.download_certificate(kid, nonce, order).await?;
-                if !cert_matches_csr_key(&cert_pem, csr_der) {
-                    return Err(AcmeError::ChallengeFailed(
-                        "order was already finalized with a different key".to_string(),
-                    ));
-                }
                 return Ok(OrderOutcome::Issued(cert_pem));
             }
             "processing" => {
@@ -317,7 +321,7 @@ impl RealAcmeClient {
             "pending" => {}
             other => {
                 warn!(authz_url = %authz_url, status = %other, "Authorization is not usable");
-                log_challenge_details(&auth);
+                log_challenge_details(&auth, Level::WARN);
                 return Ok(AuthzOutcome::Stale);
             }
         }
@@ -345,13 +349,13 @@ impl RealAcmeClient {
                 if auth.status == "valid" {
                     Ok(AuthzOutcome::Valid)
                 } else {
-                    log_challenge_details(&auth);
+                    log_challenge_details(&auth, Level::WARN);
                     Ok(AuthzOutcome::Stale)
                 }
             }
             other => {
                 warn!(authz_url = %authz_url, challenge_status = %other, "Challenge is not usable");
-                log_challenge_details(&auth);
+                log_challenge_details(&auth, Level::WARN);
                 Ok(AuthzOutcome::Stale)
             }
         }
@@ -472,7 +476,7 @@ impl RealAcmeClient {
 
         let auth = self.await_authorization(kid, nonce, authz_url).await?;
         if auth.status != "valid" {
-            log_challenge_details(&auth);
+            log_challenge_details(&auth, Level::ERROR);
             return Err(AcmeError::ChallengeFailed(format!(
                 "authorization status: {}",
                 auth.status
@@ -611,26 +615,38 @@ enum AuthzOutcome {
     Stale,
 }
 
-fn log_challenge_details(auth: &AcmeAuthorization) {
+/// Log each challenge of an unusable authorization. `Level::WARN` for a
+/// stale authorization a fresh order can recover from, `Level::ERROR` for a
+/// validation this attempt started that failed.
+fn log_challenge_details(auth: &AcmeAuthorization, level: Level) {
     for c in &auth.challenges {
         let error_detail = c
             .error
             .as_ref()
             .map(|e| e.to_string())
             .unwrap_or_else(|| "none".to_string());
-        error!(
-            authz_status = %auth.status,
-            challenge_type = %c.challenge_type,
-            challenge_status = c.status.as_deref().unwrap_or("unknown"),
-            challenge_url = %c.url,
-            error = %error_detail,
-            "Challenge detail in failed authorization"
-        );
+        macro_rules! detail {
+            ($mac:ident) => {
+                $mac!(
+                    authz_status = %auth.status,
+                    challenge_type = %c.challenge_type,
+                    challenge_status = c.status.as_deref().unwrap_or("unknown"),
+                    challenge_url = %c.url,
+                    error = %error_detail,
+                    "Challenge detail in failed authorization"
+                )
+            };
+        }
+        if level == Level::ERROR {
+            detail!(error);
+        } else {
+            detail!(warn);
+        }
     }
 }
 
 /// Whether the leaf certificate in `cert_pem` carries the public key of the
-/// CSR. Used before reusing a certificate from an already-valid order.
+/// CSR. Every certificate is checked before it is returned.
 fn cert_matches_csr_key(cert_pem: &str, csr_der: &[u8]) -> bool {
     use x509_parser::certification_request::X509CertificationRequest;
     use x509_parser::prelude::FromDer;
