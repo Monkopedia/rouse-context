@@ -48,6 +48,8 @@ impl Authz {
 struct Order {
     authz_id: u32,
     finalized: bool,
+    /// CSR submitted at finalize; the cert is issued for its key.
+    csr: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -58,15 +60,25 @@ struct Inner {
     order_authz: Vec<u32>,
     authz: HashMap<u32, Authz>,
     orders: HashMap<u32, Order>,
-    /// If set, every new order is created already `valid` with this cert.
-    valid_order_cert: Option<String>,
+    /// If set, every new order was already finalized by an earlier attempt:
+    /// `newOrder` returns it with this status (`valid` or `processing`), it
+    /// reads `valid` afterwards, and it serves this cert.
+    preexisting_order: Option<(&'static str, String)>,
+    /// The challenge POST loses a race: the validation it asks for is
+    /// already under way (and succeeds), but the POST itself gets the
+    /// "Only pending" 400.
+    chall_race: bool,
+    /// Our own challenge answer fails validation.
+    chall_fails: bool,
+    /// Deactivation is accepted but has no effect; the authz keeps being
+    /// reused.
+    ignore_deactivate: bool,
     calls: Vec<String>,
 }
 
 #[derive(Clone)]
 struct Mock {
     base_url: String,
-    cert_pem: String,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -118,7 +130,7 @@ fn authz_json(base: &str, id: u32, a: &Authz) -> serde_json::Value {
 }
 
 fn order_status(inner: &Inner, order: &Order) -> &'static str {
-    if inner.valid_order_cert.is_some() || order.finalized {
+    if inner.preexisting_order.is_some() || order.finalized {
         return "valid";
     }
     match inner.authz[&order.authz_id].status.as_str() {
@@ -185,9 +197,16 @@ async fn new_order(State(s): State<Mock>) -> Response {
         Order {
             authz_id,
             finalized: false,
+            csr: None,
         },
     );
-    let body = order_json(&s.base_url, order_id, &g);
+    let mut body = order_json(&s.base_url, order_id, &g);
+    if let Some((status, _)) = &g.preexisting_order {
+        body["status"] = (*status).into();
+        if *status != "valid" {
+            body.as_object_mut().unwrap().remove("certificate");
+        }
+    }
     let mut h = nonce_headers();
     h.insert(
         "location",
@@ -199,10 +218,13 @@ async fn new_order(State(s): State<Mock>) -> Response {
 async fn authz_handler(State(s): State<Mock>, Path(id): Path<u32>, body: Bytes) -> Response {
     let payload = jws_payload(&body);
     let mut g = s.inner.lock().unwrap();
+    let ignore_deactivate = g.ignore_deactivate;
     let a = g.authz.get_mut(&id).expect("known authz");
     if payload.contains("deactivated") {
-        a.status = "deactivated".to_string();
-        let v = authz_json(&s.base_url, id, a);
+        if !ignore_deactivate {
+            a.status = "deactivated".to_string();
+        }
+        let v = authz_json(&s.base_url, id, g.authz.get(&id).unwrap());
         g.calls.push(format!("deactivate/{id}"));
         return (StatusCode::OK, nonce_headers(), axum::Json(v)).into_response();
     }
@@ -222,7 +244,22 @@ async fn authz_handler(State(s): State<Mock>, Path(id): Path<u32>, body: Bytes) 
 async fn chall(State(s): State<Mock>, Path(id): Path<u32>) -> Response {
     let mut g = s.inner.lock().unwrap();
     g.calls.push(format!("chall/{id}"));
+    let (race, fails) = (g.chall_race, g.chall_fails);
     let a = g.authz.get_mut(&id).expect("known authz");
+    if race && a.chall_status == "pending" {
+        a.chall_status = "valid".to_string();
+        a.status = "valid".to_string();
+    }
+    if fails && a.chall_status == "pending" {
+        a.chall_status = "invalid".to_string();
+        a.status = "invalid".to_string();
+        return (
+            StatusCode::OK,
+            nonce_headers(),
+            axum::Json(serde_json::json!({"type": "dns-01", "status": "processing"})),
+        )
+            .into_response();
+    }
     if a.chall_status != "pending" {
         // Exactly what GTS returned in production (#841).
         return (
@@ -249,7 +286,11 @@ async fn chall(State(s): State<Mock>, Path(id): Path<u32>) -> Response {
         .into_response()
 }
 
-async fn finalize(State(s): State<Mock>, Path(id): Path<u32>) -> Response {
+async fn finalize(State(s): State<Mock>, Path(id): Path<u32>, body: Bytes) -> Response {
+    let payload: serde_json::Value = serde_json::from_str(&jws_payload(&body)).unwrap();
+    let csr = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload["csr"].as_str().unwrap())
+        .unwrap();
     let mut g = s.inner.lock().unwrap();
     g.calls.push(format!("finalize/{id}"));
     if order_status(&g, &g.orders[&id]) != "ready" {
@@ -263,7 +304,9 @@ async fn finalize(State(s): State<Mock>, Path(id): Path<u32>) -> Response {
         )
             .into_response();
     }
-    g.orders.get_mut(&id).unwrap().finalized = true;
+    let o = g.orders.get_mut(&id).unwrap();
+    o.finalized = true;
+    o.csr = Some(csr);
     let v = order_json(&s.base_url, id, &g);
     (StatusCode::OK, nonce_headers(), axum::Json(v)).into_response()
 }
@@ -278,7 +321,10 @@ async fn order(State(s): State<Mock>, Path(id): Path<u32>) -> Response {
 async fn cert(State(s): State<Mock>, Path(id): Path<u32>) -> Response {
     let mut g = s.inner.lock().unwrap();
     g.calls.push(format!("cert/{id}"));
-    let pem = g.valid_order_cert.clone().unwrap_or(s.cert_pem.clone());
+    let pem = match &g.preexisting_order {
+        Some((_, pem)) => pem.clone(),
+        None => sign_csr(g.orders[&id].csr.as_ref().expect("finalized")),
+    };
     let mut h = nonce_headers();
     h.insert(
         "content-type",
@@ -309,6 +355,20 @@ impl DnsChallengeProvider for StubDns {
     }
 }
 
+/// Issue a cert for the CSR's public key, as a real CA would.
+fn sign_csr(csr_der: &[u8]) -> String {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let der = rustls::pki_types::CertificateSigningRequestDer::from(csr_der.to_vec());
+    rcgen::CertificateSigningRequestParams::from_der(&der)
+        .unwrap()
+        .signed_by(&ca, &ca_key)
+        .unwrap()
+        .pem()
+}
+
 fn self_signed(key: &rcgen::KeyPair) -> String {
     let mut params = rcgen::CertificateParams::new(vec!["*.sub.example.com".to_string()]).unwrap();
     params.distinguished_name = rcgen::DistinguishedName::new();
@@ -320,7 +380,6 @@ async fn spawn(order_authz: Vec<u32>, authz: Vec<(u32, Authz)>) -> Mock {
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let mock = Mock {
         base_url,
-        cert_pem: self_signed(&rcgen::KeyPair::generate().unwrap()),
         inner: Arc::new(Mutex::new(Inner {
             order_authz,
             authz: authz.into_iter().collect(),
@@ -467,7 +526,7 @@ async fn already_valid_order_with_matching_key_downloads_cert() {
     let csr = params.serialize_request(&key).unwrap().der().to_vec();
 
     let mock = spawn(vec![1], vec![(1, Authz::new("valid", "valid"))]).await;
-    mock.inner.lock().unwrap().valid_order_cert = Some(leaf.clone());
+    mock.inner.lock().unwrap().preexisting_order = Some(("valid", leaf.clone()));
     let dns = Arc::new(StubDns::default());
     let bundle = client(&mock, dns)
         .issue_certificate("sub", Some(&csr))
@@ -476,4 +535,122 @@ async fn already_valid_order_with_matching_key_downloads_cert() {
     assert_eq!(bundle.cert_pem, leaf);
     assert_eq!(mock.count("chall/"), 0, "calls: {:?}", mock.calls());
     assert_eq!(mock.count("finalize/"), 0, "calls: {:?}", mock.calls());
+}
+
+fn device_csr(key: &rcgen::KeyPair) -> Vec<u8> {
+    let mut params = rcgen::CertificateParams::new(vec!["*.sub.example.com".to_string()]).unwrap();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params.serialize_request(key).unwrap().der().to_vec()
+}
+
+/// An order an earlier attempt finalized: `status` as returned by
+/// `newOrder`, serving a cert for `cert_key`.
+async fn spawn_preexisting(status: &'static str, cert_key: &rcgen::KeyPair) -> Mock {
+    let mock = spawn(vec![1], vec![(1, Authz::new("valid", "valid"))]).await;
+    mock.inner.lock().unwrap().preexisting_order = Some((status, self_signed(cert_key)));
+    mock
+}
+
+/// Never hand a device a cert that is not for its key: an already-`valid`
+/// order finalized with a different key is an error.
+#[tokio::test]
+async fn already_valid_order_with_other_key_is_rejected() {
+    let device_key = rcgen::KeyPair::generate().unwrap();
+    let other_key = rcgen::KeyPair::generate().unwrap();
+    let mock = spawn_preexisting("valid", &other_key).await;
+    let result = client(&mock, Arc::new(StubDns::default()))
+        .issue_certificate("sub", Some(&device_csr(&device_key)))
+        .await;
+    assert!(result.is_err(), "mismatched cert must not be returned");
+    assert_eq!(mock.count("finalize/"), 0, "calls: {:?}", mock.calls());
+}
+
+/// The order is still `processing` (finalized by an earlier attempt):
+/// poll it and return its cert when it is for this key.
+#[tokio::test]
+async fn processing_order_with_matching_key_returns_cert() {
+    let device_key = rcgen::KeyPair::generate().unwrap();
+    let mock = spawn_preexisting("processing", &device_key).await;
+    let bundle = client(&mock, Arc::new(StubDns::default()))
+        .issue_certificate("sub", Some(&device_csr(&device_key)))
+        .await
+        .expect("cert for this key should be returned");
+    assert!(bundle.cert_pem.contains("BEGIN CERTIFICATE"));
+    assert_eq!(mock.count("finalize/"), 0, "calls: {:?}", mock.calls());
+    assert!(mock.count("order/1") >= 1, "calls: {:?}", mock.calls());
+}
+
+/// ... and is an error when that earlier attempt used a different key.
+#[tokio::test]
+async fn processing_order_with_other_key_is_rejected() {
+    let device_key = rcgen::KeyPair::generate().unwrap();
+    let other_key = rcgen::KeyPair::generate().unwrap();
+    let mock = spawn_preexisting("processing", &other_key).await;
+    let result = client(&mock, Arc::new(StubDns::default()))
+        .issue_certificate("sub", Some(&device_csr(&device_key)))
+        .await;
+    assert!(result.is_err(), "mismatched cert must not be returned");
+}
+
+/// Relay-generated key (no device CSR): a pre-existing order's cert can
+/// never be for the fresh key, so it is rejected rather than returned
+/// alongside a private key it does not match.
+#[tokio::test]
+async fn preexisting_order_without_device_csr_is_rejected() {
+    for status in ["valid", "processing"] {
+        let other_key = rcgen::KeyPair::generate().unwrap();
+        let mock = spawn_preexisting(status, &other_key).await;
+        let result = client(&mock, Arc::new(StubDns::default()))
+            .issue_certificate("sub", None)
+            .await;
+        assert!(
+            result.is_err(),
+            "{status}: mismatched cert must not be returned"
+        );
+    }
+}
+
+/// The authz read `pending`, but the challenge POST gets the "Only
+/// pending" 400 because the validation is already under way: poll instead
+/// of failing.
+#[tokio::test]
+async fn challenge_post_race_falls_through_to_polling() {
+    let mock = spawn(vec![1], vec![(1, Authz::new("pending", "pending"))]).await;
+    mock.inner.lock().unwrap().chall_race = true;
+    let bundle = client(&mock, Arc::new(StubDns::default()))
+        .issue_certificate("sub", None)
+        .await
+        .expect("issuance should succeed after the race");
+    assert!(bundle.cert_pem.contains("BEGIN CERTIFICATE"));
+    assert_eq!(mock.count_exact("chall/1"), 1, "calls: {:?}", mock.calls());
+    assert_eq!(mock.count("newOrder"), 1);
+}
+
+/// A validation we started ourselves that fails is a real failure (e.g.
+/// DNS): no fresh order, no extra quota.
+#[tokio::test]
+async fn own_failed_validation_makes_no_new_order() {
+    let mock = spawn(vec![1], vec![(1, Authz::new("pending", "pending"))]).await;
+    mock.inner.lock().unwrap().chall_fails = true;
+    let err = client(&mock, Arc::new(StubDns::default()))
+        .issue_certificate("sub", None)
+        .await
+        .expect_err("failed validation must fail issuance");
+    assert!(err.to_string().contains("invalid"), "{err}");
+    assert_eq!(mock.count("newOrder"), 1, "calls: {:?}", mock.calls());
+}
+
+/// A server that keeps reusing an unusable authz even after deactivation
+/// costs at most 4 orders before giving up.
+#[tokio::test]
+async fn stale_authz_retries_are_capped_at_four_orders() {
+    let mock = spawn(vec![1; 10], vec![(1, Authz::new("invalid", "invalid"))]).await;
+    mock.inner.lock().unwrap().ignore_deactivate = true;
+    let err = client(&mock, Arc::new(StubDns::default()))
+        .issue_certificate("sub", None)
+        .await
+        .expect_err("must give up");
+    assert!(err.to_string().contains("after 4 orders"), "{err}");
+    assert_eq!(mock.count("newOrder"), 4, "calls: {:?}", mock.calls());
+    assert_eq!(mock.count_exact("chall/1"), 0, "calls: {:?}", mock.calls());
 }
