@@ -22,6 +22,7 @@ import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import io.mockk.verify
 import kotlin.time.Duration
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
@@ -30,6 +31,8 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -540,6 +543,29 @@ class TunnelForegroundServiceLifecycleTest {
 
     @Test
     @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `periodic budget checkpoint is written off the main thread`() {
+        // Review on #848: the checkpoint is a disk commit every 60s, and this
+        // fix exists because of main-thread latency. Only the one-off session
+        // open may write on Main.
+        startConnectedService()
+        assertEquals(
+            "session open saved once, on Main",
+            listOf(true),
+            budgetStore.savedOnMain.toList()
+        )
+
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(61))
+        runBlocking { withTimeout(5_000) { budgetStore.offMainSave.await() } }
+
+        assertEquals(
+            "every checkpoint save must run off Main: ${budgetStore.savedOnMain}",
+            listOf(true),
+            budgetStore.savedOnMain.filter { it }
+        )
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
     fun `specialUse service is not stopped by the dataSync budget`() {
         fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         budgetStore.record = budgetStore.record.copy(totalRuntimeMs = BUDGET_LIMIT_MS)
@@ -681,10 +707,21 @@ class TunnelForegroundServiceLifecycleTest {
     }
 
     private class InMemoryBudgetStore : DataSyncBudgetStore {
+        @Volatile
         var record = DataSyncBudgetRecord()
+
+        /** Per save: true when it ran on the main thread. */
+        val savedOnMain: MutableList<Boolean> = java.util.Collections.synchronizedList(
+            mutableListOf()
+        )
+        val offMainSave = CompletableDeferred<Unit>()
+
         override fun load(): DataSyncBudgetRecord = record
         override fun save(record: DataSyncBudgetRecord) {
             this.record = record
+            val onMain = Looper.myLooper() == Looper.getMainLooper()
+            savedOnMain.add(onMain)
+            if (!onMain) offMainSave.complete(Unit)
         }
     }
 

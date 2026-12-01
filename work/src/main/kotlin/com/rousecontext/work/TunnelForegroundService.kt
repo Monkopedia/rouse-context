@@ -25,6 +25,7 @@ import com.rousecontext.tunnel.TunnelClient
 import com.rousecontext.tunnel.TunnelState
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -100,6 +101,11 @@ class TunnelForegroundService : LifecycleService() {
             return
         }
 
+        // Straight after startForeground(): the platform starts counting inside
+        // that call, so opening our session any later under-counts every
+        // session by the rest of onCreate (review on #848).
+        beginBudgetTracking()
+
         NotificationChannels.createAll(this)
 
         // Launch observer coroutines exactly once. These collect StateFlows and
@@ -116,7 +122,7 @@ class TunnelForegroundService : LifecycleService() {
 
         // Last, so the observers above exist even if the budget is already
         // spent and this stops the service immediately.
-        startBudgetTracking()
+        if (budgetTracked) lifecycleScope.launch { enforceBudget() }
     }
 
     /**
@@ -124,8 +130,15 @@ class TunnelForegroundService : LifecycleService() {
      * [onTimeout] reaching the main thread inside the platform's crash grace
      * (#826). Only applies when this instance really is time-limited: a foss
      * `specialUse` start, or any start below API 35, has no limit to stop for.
+     *
+     * [DataSyncBudget.noteStart] writes synchronously on Main on purpose: it is
+     * one write per session, and the open segment must be on disk before
+     * anything else can kill the process, or a dead session goes uncounted.
+     * The same holds for [DataSyncBudget.noteStop] in [onDestroy], where an
+     * `apply()` would be flushed on Main by the framework's service-stop
+     * handling anyway.
      */
-    private fun startBudgetTracking() {
+    private fun beginBudgetTracking() {
         val fgsType = startedFgsType ?: return
         if (!DataSyncBudget.isTimeLimited(fgsType, Build.VERSION.SDK_INT)) return
         dataSyncBudget.lastOnTimeout()?.let { crashReporter.log("previous ${it.toBreadcrumb()}") }
@@ -135,7 +148,6 @@ class TunnelForegroundService : LifecycleService() {
             "fgs_budget_start usedMs=${dataSyncBudget.usedMs()} " +
                 "limitMs=${dataSyncBudget.limitMs} marginMs=${dataSyncBudget.marginMs}"
         )
-        lifecycleScope.launch { enforceBudget() }
     }
 
     private suspend fun enforceBudget() {
@@ -148,7 +160,12 @@ class TunnelForegroundService : LifecycleService() {
             // Uptime-based delay, the same clock the platform's own timeout
             // uses. Checkpoints bound what a process death can lose.
             delay(minOf(untilStop, dataSyncBudget.checkpointIntervalMs))
-            dataSyncBudget.checkpoint()
+            // The periodic write is a disk commit: keep it off Main, which is
+            // the thread whose latency this whole mechanism exists to absorb.
+            // Fire-and-forget rather than withContext, so IO-pool latency can
+            // never push the stop deadline back. A checkpoint that lands after
+            // the session closed is a no-op (DataSyncBudget.checkpoint).
+            lifecycleScope.launch(Dispatchers.IO) { dataSyncBudget.checkpoint() }
         }
     }
 
