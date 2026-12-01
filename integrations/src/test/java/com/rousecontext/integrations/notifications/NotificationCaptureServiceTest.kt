@@ -10,6 +10,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import javax.crypto.IllegalBlockSizeException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -348,6 +349,73 @@ class NotificationCaptureServiceTest {
         coVerify { failingDao.findByPackageAndTime(any(), any()) }
 
         failController.destroy()
+    }
+
+    /**
+     * #840: an AndroidKeyStore `Cipher.doFinal` failure while encrypting one
+     * notification crashed the whole app (OPPO, Android 11). The failing
+     * notification must be dropped, and the listener must keep capturing.
+     */
+    @Test
+    fun `onNotificationPosted survives encryptor failure and keeps capturing`() =
+        runBlocking<Unit> {
+            val enc = mockk<FieldEncryptor>()
+            every { enc.encrypt("poison") } throws IllegalBlockSizeException()
+            every { enc.encrypt(match<String> { it != "poison" }) } answers { firstArg() }
+            every { enc.encrypt(null) } returns null
+
+            stopKoin()
+            startKoin {
+                modules(
+                    module {
+                        single<NotificationDao> { dao }
+                        single<FieldEncryptor> { enc }
+                    }
+                )
+            }
+            val encController = Robolectric.buildService(NotificationCaptureService::class.java)
+            val encService = encController.create().get()
+
+            // Must not throw.
+            encService.onNotificationPosted(
+                mockSbn(pkg = "com.slack.android", title = "poison", postTime = 1L)
+            )
+            encService.joinCaptureWork()
+            assertEquals(0, dao.countInRange(0L, Long.MAX_VALUE))
+
+            encService.onNotificationPosted(
+                mockSbn(pkg = "com.slack.android", title = "fine", text = "ok", postTime = 2L)
+            )
+            dao.awaitInsert()
+
+            val records = dao.search()
+            assertEquals(1, records.size)
+            assertEquals("fine", records[0].title)
+            assertEquals(2L, records[0].postedAt)
+
+            encController.destroy()
+        }
+
+    /** A FieldEncryptor whose construction itself fails must not crash capture either. */
+    @Test
+    fun `onNotificationPosted survives encryptor resolution failure`() = runBlocking<Unit> {
+        stopKoin()
+        startKoin {
+            modules(
+                module {
+                    single<NotificationDao> { dao }
+                    single<FieldEncryptor> { throw IllegalStateException("keystore unavailable") }
+                }
+            )
+        }
+        val encController = Robolectric.buildService(NotificationCaptureService::class.java)
+        val encService = encController.create().get()
+
+        encService.onNotificationPosted(mockSbn(pkg = "com.slack.android"))
+        encService.joinCaptureWork()
+        assertEquals(0, dao.countInRange(0L, Long.MAX_VALUE))
+
+        encController.destroy()
     }
 
     @Test

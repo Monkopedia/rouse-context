@@ -2,8 +2,11 @@ package com.rousecontext.integrations.notifications
 
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
 import androidx.annotation.VisibleForTesting
 import com.rousecontext.notifications.FieldEncryptor
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -86,21 +89,44 @@ class NotificationCaptureService : NotificationListenerService() {
         if (isOwnPackage(sbn.packageName)) return
 
         val extras = sbn.notification.extras
-        val record = NotificationRecord(
-            packageName = sbn.packageName,
-            title = encryptor.encrypt(extras.getCharSequence("android.title")?.toString()),
-            text = encryptor.encrypt(extras.getCharSequence("android.text")?.toString()),
-            postedAt = sbn.postTime,
-            category = sbn.notification.category,
-            ongoing = sbn.isOngoing
-        )
+        // Encryption stays on the listener thread, serial as before, so a burst
+        // of notifications adds no parallel keystore load. It sits inside the
+        // guard (#840): a keystore failure drops this one notification instead
+        // of the whole app.
+        val record = try {
+            NotificationRecord(
+                packageName = sbn.packageName,
+                title = encryptor.encrypt(extras.getCharSequence("android.title")?.toString()),
+                text = encryptor.encrypt(extras.getCharSequence("android.text")?.toString()),
+                postedAt = sbn.postTime,
+                category = sbn.notification.category,
+                ongoing = sbn.isOngoing
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logEncryptFailureOnce(e)
+            return
+        }
 
         serviceScope.launch {
             try {
                 dao.insert(record)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Best-effort persistence - don't crash the listener service
             }
+        }
+    }
+
+    /**
+     * Warns once per process: a dead key fails every notification, and one
+     * line is enough to diagnose it. Never logs title/text, only the type.
+     */
+    private fun logEncryptFailureOnce(e: Exception) {
+        if (encryptFailureLogged.compareAndSet(false, true)) {
+            Log.w(TAG, "Skipping notification capture: encryption failed (${e.javaClass.name})")
         }
     }
 
@@ -166,6 +192,9 @@ class NotificationCaptureService : NotificationListenerService() {
 
     companion object {
         private const val OWN_PACKAGE_PREFIX = "com.rousecontext"
+        private const val TAG = "NotificationCapture"
+
+        private val encryptFailureLogged = AtomicBoolean(false)
 
         /**
          * Reference to the connected service instance, if any.
