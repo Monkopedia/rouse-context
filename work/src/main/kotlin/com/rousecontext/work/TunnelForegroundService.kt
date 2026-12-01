@@ -226,6 +226,13 @@ class TunnelForegroundService : LifecycleService() {
                 "Posting user notification and stopping service.",
             e
         )
+        if (DataSyncBudget.isTimeLimited(fgsType, Build.VERSION.SDK_INT) &&
+            e.message?.contains(DataSyncBudget.TIME_LIMIT_REFUSAL_MARKER) == true
+        ) {
+            // Android only refuses this once it has recorded a timeout, even if
+            // its onTimeout never reached us: end any hybrid override.
+            dataSyncBudget.notePlatformRefusal()
+        }
         FgsLimitNotifier.postLimitReachedNotification(this)
         false
     }

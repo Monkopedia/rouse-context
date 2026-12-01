@@ -1,5 +1,6 @@
 package com.rousecontext.work
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -585,6 +586,58 @@ class TunnelForegroundServiceLifecycleTest {
             )
             verify(exactly = 0) { FgsLimitNotifier.postLimitReachedNotification(any()) }
             assertTrue("accounting still runs", budget.usedMs() > BUDGET_LIMIT_MS)
+        } finally {
+            unmockkObject(FgsLimitNotifier)
+        }
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `Android refusing a start for the time limit records a platform timeout`() {
+        budgetStore.record = budgetStore.record.copy(
+            totalRuntimeMs = BUDGET_LIMIT_MS - BUDGET_MARGIN_MS,
+            earlyStopSuppressed = true
+        )
+        mockkObject(FgsLimitNotifier)
+        every { FgsLimitNotifier.postLimitReachedNotification(any()) } returns Unit
+        try {
+            val controller = Robolectric.buildService(TunnelForegroundService::class.java)
+            shadowOf(controller.get()).setThrowInStartForeground(
+                ForegroundServiceStartNotAllowedException(
+                    "Time limit already exhausted for foreground service type dataSync"
+                )
+            )
+            controller.create()
+            drainMain()
+
+            assertTrue("refusal marks the timeout", budgetStore.record.platformTimedOut)
+            assertTrue("and ends the override", !budget.isEarlyStopSuppressed())
+            verify(exactly = 1) { FgsLimitNotifier.postLimitReachedNotification(any()) }
+        } finally {
+            unmockkObject(FgsLimitNotifier)
+        }
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `a start refusal that is not the time limit leaves the budget alone`() {
+        budgetStore.record = budgetStore.record.copy(earlyStopSuppressed = true)
+        mockkObject(FgsLimitNotifier)
+        every { FgsLimitNotifier.postLimitReachedNotification(any()) } returns Unit
+        try {
+            val controller = Robolectric.buildService(TunnelForegroundService::class.java)
+            shadowOf(controller.get()).setThrowInStartForeground(
+                ForegroundServiceStartNotAllowedException(
+                    "startForeground() not allowed due to mAllowStartForeground false"
+                )
+            )
+            controller.create()
+            drainMain()
+
+            assertTrue(
+                "a background-start refusal is not evidence of a recorded timeout",
+                !budgetStore.record.platformTimedOut
+            )
         } finally {
             unmockkObject(FgsLimitNotifier)
         }

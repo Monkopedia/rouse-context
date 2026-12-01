@@ -295,6 +295,24 @@ class DataSyncBudgetTest {
     }
 
     @Test
+    fun `a platform start refusal counts as a recorded timeout`() {
+        // Review on #848: if onTimeout is never delivered, the override must
+        // not stay stuck. Android refuses a time-limited start only once it has
+        // recorded a timeout, so the refusal carries the same information.
+        val b = budget()
+        exhaust(b)
+        b.onAppForeground()
+        assertTrue(b.isEarlyStopSuppressed())
+
+        b.notePlatformRefusal()
+
+        assertFalse("override cleared", b.isEarlyStopSuppressed())
+        assertFalse("wakes refuse until the app is opened", b.canStart())
+        b.onAppForeground()
+        assertEquals("next app open resets, as after onTimeout", 0L, b.usedMs())
+    }
+
+    @Test
     fun `the 24h reset clears the override`() {
         val b = budget()
         exhaust(b)

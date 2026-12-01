@@ -50,7 +50,8 @@ import android.provider.Settings
  *    a persisted override allows the next start and suppresses the early stop
  *    ([isEarlyStopSuppressed]), so that session runs into Android's own limit
  *    and `onTimeout`. Accounting keeps running throughout.
- * 3. `onTimeout` ([noteOnTimeout]) clears the override, so wakes refuse again
+ * 3. `onTimeout` ([noteOnTimeout]), or Android refusing a start for the limit
+ *    ([notePlatformRefusal]), clears the override, so wakes refuse again
  *    until the next app open, and the next [onAppForeground] resets the total,
  *    mirroring the platform's "TOP after a recorded timeout" reset.
  *
@@ -198,6 +199,17 @@ class DataSyncBudget(
         return report
     }
 
+    /**
+     * Android refused a time-limited `startForeground` because its limit is
+     * spent. It only does that once it has recorded a timeout, so this marks
+     * the same state as [noteOnTimeout]: the override ends, and the next app
+     * open resets. Keeps a lost `onTimeout` from leaving the override stuck.
+     */
+    @Synchronized
+    fun notePlatformRefusal() {
+        save(effectiveRecord().copy(earlyStopSuppressed = false, platformTimedOut = true))
+    }
+
     fun lastOnTimeout(): OnTimeoutReport? = store.load().lastOnTimeout
 
     private fun save(record: DataSyncBudgetRecord) {
@@ -277,6 +289,14 @@ class DataSyncBudget(
 
         /** AOSP resets when the previous session started more than 24h ago. */
         const val RESET_WINDOW_MS = 24 * 60 * 60_000L
+
+        /**
+         * AOSP's message when it refuses a start because the time limit was
+         * recorded as exhausted (ActiveServices, android15/16-release). The
+         * same exception type is also thrown for background-start
+         * restrictions, which say nothing about the time limit.
+         */
+        const val TIME_LIMIT_REFUSAL_MARKER = "Time limit already exhausted"
 
         /** First API level that enforces the `dataSync` limit (Android 15). */
         const val FIRST_LIMITED_SDK = 35

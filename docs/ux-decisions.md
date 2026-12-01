@@ -68,6 +68,18 @@ stalled process misses it. Stopping first removes that dependency.
 - **Residual risk:** the session after the user opens the app depends on
   Android's `onTimeout` arriving in time, the same exposure as before this
   change, but now limited to once per pause rather than every heavy day.
+- After the app open that sets the override, Android itself pushes its timeout
+  back to 6h after the app was last on screen. So wakes can keep running for up
+  to about 6h after that open, and the one `onTimeout` race can land at the
+  start of a later session, right after a possibly cold start. It is still one
+  race per pause.
+- If `onTimeout` is never delivered at all, Android refusing the next start for
+  its time limit is treated the same way, so the override cannot stay stuck.
+- Rouse is stricter than Android in two rare cases, both in the safe direction:
+  a wake that arrives while the app is on screen, after the budget ran out with
+  the user already in the app (no fresh app open has happened, so Rouse
+  refuses, while Android would reset); and an early stop when the app was on
+  screen within the last 6h (Android would have pushed its deadline back).
 - If the process dies between the app open and the next wake, Android may not
   reset at that start (its "was on screen" record is per process). Android then
   refuses the start and Rouse shows the same paused notification.
