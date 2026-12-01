@@ -3,7 +3,6 @@ package com.rousecontext.notifications
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import android.util.Log
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.ProviderException
@@ -17,15 +16,9 @@ import javax.crypto.spec.GCMParameterSpec
  * Supplies the AES key [FieldEncryptor] uses. Production is
  * [AndroidKeystoreFieldKeySource]; tests substitute software keys.
  */
-internal interface FieldKeySource {
+internal fun interface FieldKeySource {
     /** Returns the existing key, creating it on first use. */
     fun getOrCreate(): SecretKey
-
-    /**
-     * Discards the current key and creates a new one. Everything encrypted
-     * under the old key becomes permanently unreadable.
-     */
-    fun regenerate(): SecretKey
 }
 
 /**
@@ -35,51 +28,44 @@ internal interface FieldKeySource {
  * The encrypted output is base64-encoded: `iv:ciphertext` where both parts are
  * base64url-encoded. The IV is 12 bytes (AES-GCM standard).
  *
- * ## Unusable keys (#840)
+ * ## Keystore failures (#840)
  *
- * AndroidKeyStore keys can become permanently unusable (vendor keystore bugs,
- * an invalidated key blob), after which every `Cipher.doFinal` throws, e.g.
- * `IllegalBlockSizeException`. [encrypt] still throws on failure so callers
- * can choose to skip the write — it never returns plaintext or null in place
- * of ciphertext. After [REGENERATE_AFTER_FAILURES] consecutive encrypt
- * failures with no success in between, the key is regenerated once per
- * instance (a process-wide Koin singleton) and the call retried. The guard
- * bounds the damage: a failing replacement key is never regenerated again in
- * the same process.
+ * AndroidKeyStore operations can fail transiently (Android 11 evicts in-flight
+ * operation handles under load: `KeyStoreException: Invalid operation handle`
+ * surfacing as `IllegalBlockSizeException` from `doFinal`). [encrypt] retries
+ * once with a fresh cipher, then throws so the caller can skip that write.
+ * It never returns null or plaintext in place of ciphertext, and the key is
+ * never regenerated here: replacing it would make every existing row
+ * permanently unreadable to recover from what is usually a transient fault.
  *
- * [decrypt] failures never count toward regeneration: a row this key cannot
- * read (legacy plaintext, malformed, written under an earlier key) says
- * nothing about whether the key still reads the rest of the history.
+ * The key is loaded lazily, so a keystore failure surfaces inside callers'
+ * guards rather than at dependency injection, and a failed load is retried on
+ * the next call.
  */
 class FieldEncryptor internal constructor(private val keySource: FieldKeySource) {
 
-    @Suppress("UnusedPrivateProperty", "UNUSED_PARAMETER")
+    @Suppress("UNUSED_PARAMETER")
     constructor(context: Context) : this(AndroidKeystoreFieldKeySource)
 
     private val lock = Any()
 
-    /** Loaded lazily so a keystore failure surfaces inside callers' guards, not at injection. */
     private var cachedKey: SecretKey? = null
-
-    private var consecutiveEncryptFailures = 0
-
-    private var regenerated = false
 
     /**
      * Encrypts a plaintext string. Returns a base64-encoded string containing
      * the IV and ciphertext, or null if the input is null.
      *
      * @throws GeneralSecurityException or [ProviderException] if the keystore
-     *   cannot encrypt, after any one-time key regeneration has been attempted.
+     *   fails twice in a row for this call.
      */
     fun encrypt(plaintext: String?): String? {
         if (plaintext == null) return null
         return try {
-            encryptWith(currentKey(), plaintext).also { onEncryptSuccess() }
+            encryptWith(currentKey(), plaintext)
         } catch (e: GeneralSecurityException) {
-            retryAfterFailure(plaintext, e)
+            retryOnce(plaintext, e)
         } catch (e: ProviderException) {
-            retryAfterFailure(plaintext, e)
+            retryOnce(plaintext, e)
         }
     }
 
@@ -104,45 +90,19 @@ class FieldEncryptor internal constructor(private val keySource: FieldKeySource)
         }
     }
 
-    /** Drops the cached key so the next operation reloads it from [keySource]. */
-    internal fun invalidateCachedKeyForTest() {
-        synchronized(lock) { cachedKey = null }
-    }
-
     private fun currentKey(): SecretKey = synchronized(lock) {
         cachedKey ?: keySource.getOrCreate().also { cachedKey = it }
     }
 
-    private fun onEncryptSuccess() {
-        synchronized(lock) { consecutiveEncryptFailures = 0 }
-    }
-
-    /**
-     * Records [failure]; on the threshold-th consecutive failure, regenerates
-     * the key once and retries. Otherwise rethrows [failure].
-     */
-    private fun retryAfterFailure(plaintext: String, failure: Exception): String {
-        val freshKey = synchronized(lock) {
-            consecutiveEncryptFailures++
-            if (regenerated || consecutiveEncryptFailures < REGENERATE_AFTER_FAILURES) {
-                null
-            } else {
-                // Set before regenerating so a throwing regenerate() cannot loop.
-                regenerated = true
-                consecutiveEncryptFailures = 0
-                Log.w(TAG, "Encryption key unusable; regenerating once", failure)
-                try {
-                    keySource.regenerate().also { cachedKey = it }
-                } catch (e: GeneralSecurityException) {
-                    failure.addSuppressed(e)
-                    null
-                } catch (e: ProviderException) {
-                    failure.addSuppressed(e)
-                    null
-                }
-            }
-        } ?: throw failure
-        return encryptWith(freshKey, plaintext).also { onEncryptSuccess() }
+    /** One retry with a fresh cipher; rethrows [first] (with the retry's failure suppressed). */
+    private fun retryOnce(plaintext: String, first: Exception): String = try {
+        encryptWith(currentKey(), plaintext)
+    } catch (e: GeneralSecurityException) {
+        first.addSuppressed(e)
+        throw first
+    } catch (e: ProviderException) {
+        first.addSuppressed(e)
+        throw first
     }
 
     private fun encryptWith(key: SecretKey, plaintext: String): String {
@@ -154,13 +114,9 @@ class FieldEncryptor internal constructor(private val keySource: FieldKeySource)
         return "${encoder.encodeToString(iv)}:${encoder.encodeToString(ciphertext)}"
     }
 
-    companion object {
-        private const val TAG = "FieldEncryptor"
-        private const val TRANSFORMATION = "AES/GCM/NoPadding"
-        private const val GCM_TAG_LENGTH = 128
-
-        /** Consecutive encrypt failures before the key is regenerated (once). */
-        internal const val REGENERATE_AFTER_FAILURES = 3
+    private companion object {
+        const val TRANSFORMATION = "AES/GCM/NoPadding"
+        const val GCM_TAG_LENGTH = 128
     }
 }
 
@@ -175,13 +131,6 @@ internal object AndroidKeystoreFieldKeySource : FieldKeySource {
         keyStore.load(null)
         val existingKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
         return existingKey ?: generate()
-    }
-
-    override fun regenerate(): SecretKey {
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE)
-        keyStore.load(null)
-        if (keyStore.containsAlias(KEY_ALIAS)) keyStore.deleteEntry(KEY_ALIAS)
-        return generate()
     }
 
     private fun generate(): SecretKey {

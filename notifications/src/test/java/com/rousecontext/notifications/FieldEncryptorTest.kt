@@ -3,27 +3,33 @@ package com.rousecontext.notifications
 import java.security.GeneralSecurityException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
-import javax.crypto.spec.SecretKeySpec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
 /**
- * #840: an AndroidKeyStore key can become permanently unusable (vendor keystore
- * bugs, invalid key blobs), after which every `Cipher.doFinal` throws. These
- * tests pin how [FieldEncryptor] behaves against a [FieldKeySource] seam backed
- * by software AES keys, so they run on the JVM without a real keystore.
+ * #840: AndroidKeyStore operations can fail transiently under load. These tests
+ * pin how [FieldEncryptor] rides that out, against a [FieldKeySource] seam
+ * backed by software AES keys so they run without a real keystore.
+ *
+ * Cipher failures are injected through [FlakyKey]: the SAME key object whose
+ * encoded bytes are unusable while it is failing, so `Cipher.init` throws
+ * (`InvalidKeyException`, a [GeneralSecurityException] like the field's
+ * `IllegalBlockSizeException`) and recovers without any key change. Exact
+ * failure counts use key-load failures, since one `Cipher.init` may query the
+ * key several times while trying providers.
  */
 @RunWith(RobolectricTestRunner::class)
 class FieldEncryptorTest {
 
     @Test
     fun `encrypt and decrypt round trip`() {
-        val encryptor = FieldEncryptor(FakeKeySource(initial = softwareKey()))
+        val encryptor = FieldEncryptor { softwareKey() }
 
         val ciphertext = encryptor.encrypt("hello")
 
@@ -32,111 +38,95 @@ class FieldEncryptorTest {
     }
 
     @Test
-    fun `a broken key is regenerated once after repeated encrypt failures`() {
-        val source = FakeKeySource(initial = brokenKey(), regenerated = listOf(softwareKey()))
+    fun `a transient failure episode leaves the key and existing rows intact`() {
+        val key = FlakyKey(softwareKey())
+        val source = CountingKeySource(key)
         val encryptor = FieldEncryptor(source)
+        val oldRow = encryptor.encrypt("written before the episode")
 
-        repeat(FieldEncryptor.REGENERATE_AFTER_FAILURES - 1) {
+        // A long episode: far more failures than any per-call retry absorbs.
+        key.failing = true
+        repeat(EPISODE_LENGTH) {
             assertThrows(GeneralSecurityException::class.java) { encryptor.encrypt("x") }
         }
-        assertEquals(0, source.regenerations)
+        key.failing = false
 
-        // The threshold-th consecutive failure regenerates and retries.
-        val ciphertext = encryptor.encrypt("recovered")
-
-        assertEquals(1, source.regenerations)
-        assertEquals("recovered", encryptor.decrypt(ciphertext))
+        assertEquals(1, source.loads)
+        assertSame(key, source.lastLoaded)
+        assertEquals("written before the episode", encryptor.decrypt(oldRow))
+        assertEquals("after", encryptor.decrypt(encryptor.encrypt("after")))
     }
 
     @Test
-    fun `regeneration happens at most once even if the new key also fails`() {
-        val source = FakeKeySource(
-            initial = brokenKey(),
-            regenerated = List(10) { brokenKey() }
-        )
-        val encryptor = FieldEncryptor(source)
-
-        repeat(FieldEncryptor.REGENERATE_AFTER_FAILURES * 5) {
-            assertThrows(GeneralSecurityException::class.java) { encryptor.encrypt("x") }
+    fun `a single keystore failure is absorbed by one retry`() {
+        val key = softwareKey()
+        var failLoads = 1
+        val encryptor = FieldEncryptor {
+            if (failLoads-- > 0) throw GeneralSecurityException("transient") else key
         }
 
-        assertEquals(1, source.regenerations)
+        assertEquals("ok", encryptor.decrypt(encryptor.encrypt("ok")))
     }
 
     @Test
-    fun `an intervening success resets the failure count`() {
-        val good = softwareKey()
-        val source = FakeKeySource(initial = good, regenerated = listOf(softwareKey()))
-        val encryptor = FieldEncryptor(source)
-
-        // Alternate failing and succeeding calls: never enough consecutive
-        // failures to justify throwing away the key.
-        repeat(FieldEncryptor.REGENERATE_AFTER_FAILURES * 3) {
-            source.current = brokenKey()
-            encryptor.invalidateCachedKeyForTest()
-            assertThrows(GeneralSecurityException::class.java) { encryptor.encrypt("x") }
-            source.current = good
-            encryptor.invalidateCachedKeyForTest()
-            assertNotNull(encryptor.encrypt("y"))
+    fun `two failures in one call throw, and the next call recovers`() {
+        val key = softwareKey()
+        var failLoads = 2
+        val encryptor = FieldEncryptor {
+            if (failLoads-- > 0) throw GeneralSecurityException("keystore down") else key
         }
 
-        assertEquals(0, source.regenerations)
+        assertThrows(GeneralSecurityException::class.java) { encryptor.encrypt("x") }
+        assertEquals("y", encryptor.decrypt(encryptor.encrypt("y")))
     }
 
     @Test
-    fun `decrypt failure returns null and never regenerates the key`() {
-        val source = FakeKeySource(initial = softwareKey(), regenerated = listOf(softwareKey()))
-        val encryptor = FieldEncryptor(source)
-        val foreign = FieldEncryptor(FakeKeySource(initial = softwareKey())).encrypt("other")
+    fun `decrypt failure returns null`() {
+        val encryptor = FieldEncryptor { softwareKey() }
+        val foreign = FieldEncryptor { softwareKey() }.encrypt("other")
 
-        // Rows this key cannot read (written under another key, legacy
-        // plaintext, malformed) must stay in the table untouched: decrypt
-        // reports "unreadable" and never destroys the key that may still read
-        // the rest of the history.
-        repeat(FieldEncryptor.REGENERATE_AFTER_FAILURES * 3) {
-            assertNull(encryptor.decrypt(foreign))
-            assertNull(encryptor.decrypt("legacy plaintext"))
-        }
-
-        assertEquals(0, source.regenerations)
+        assertNull(encryptor.decrypt(foreign))
+        assertNull(encryptor.decrypt("legacy plaintext"))
     }
 
     @Test
     fun `decrypt returns null when the key cannot be loaded`() {
-        val encryptor = FieldEncryptor(
-            object : FieldKeySource {
-                override fun getOrCreate(): SecretKey =
-                    throw GeneralSecurityException("keystore down")
-                override fun regenerate(): SecretKey =
-                    throw GeneralSecurityException("keystore down")
-            }
-        )
+        val encryptor = FieldEncryptor { throw GeneralSecurityException("keystore down") }
 
         assertNull(encryptor.decrypt("aaaa:bbbb"))
     }
 
-    private class FakeKeySource(initial: SecretKey, regenerated: List<SecretKey> = emptyList()) :
-        FieldKeySource {
-        var current: SecretKey = initial
-        private val pending = ArrayDeque(regenerated)
-        var regenerations = 0
+    private class CountingKeySource(private val key: SecretKey) : FieldKeySource {
+        var loads = 0
+            private set
+        var lastLoaded: SecretKey? = null
             private set
 
-        override fun getOrCreate(): SecretKey = current
-
-        override fun regenerate(): SecretKey {
-            regenerations++
-            current = pending.removeFirst()
-            return current
+        override fun getOrCreate(): SecretKey {
+            loads++
+            return key.also { lastLoaded = it }
         }
     }
 
+    /** Wraps a real key; while [failing], every `Cipher.init` sees an invalid key. */
+    private class FlakyKey(private val delegate: SecretKey) : SecretKey {
+        @Volatile
+        var failing = false
+
+        override fun getAlgorithm(): String = delegate.algorithm
+
+        override fun getFormat(): String = delegate.format
+
+        override fun getEncoded(): ByteArray =
+            if (failing) ByteArray(INVALID_AES_KEY_LENGTH) else delegate.encoded
+    }
+
     private companion object {
+        const val EPISODE_LENGTH = 20
+        const val INVALID_AES_KEY_LENGTH = 5
+
         fun softwareKey(): SecretKey = KeyGenerator.getInstance("AES").apply {
             init(256)
         }.generateKey()
-
-        /** Wrong length for AES, so `Cipher.init` rejects it like an unusable keystore key. */
-        fun brokenKey(): SecretKey = SecretKeySpec(ByteArray(5), "AES")
     }
 }
