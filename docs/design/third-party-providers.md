@@ -54,7 +54,7 @@ Each message is newline-delimited UTF-8 JSON-RPC, one message per line. This is 
 The transport adds what a long-lived app-to-app session needs and the SDK (0.11.1) does not provide:
 
 - **Cancellation.** Each incoming request runs in its own coroutine. A `notifications/cancelled` for request N is read and acted on while N is still running: N's handler is cancelled, and any response it still produces is dropped, as the spec requires. The SDK's `Protocol` handles requests inline and ignores `notifications/cancelled`, so a hung tool would otherwise block the whole session. Honouring cancellation is required of providers. With the library, the only thing a tool handler has to do is stay cancellable.
-- **Teardown on EOF.** At end of input, the transport closes. That cancels every in-flight handler and closes both streams, so the peer sees EOF too. A line left unterminated at EOF is reported as an error and is not delivered.
+- **Teardown on EOF, `close()` or parent cancellation.** At end of input, on `close()`, or when the parent scope is cancelled, the transport closes. A reader blocked in `read()` cannot see coroutine cancellation, so closing the streams is what wakes it. That cancels every in-flight handler and closes both streams, so the peer sees EOF too. A line left unterminated at EOF is reported as an error and is not delivered.
 - **A size bound.** A line longer than `maxMessageBytes` (32 MiB by default) is reported, and the session closes. Rouse's own 4 MiB response cap (#844) is enforced on the host side. It is a policy, not a framing rule.
 
 ## Provider library (`:provider`)
@@ -73,6 +73,7 @@ class MyProviderService : McpProviderService() {
 - calls `createServer()` once per connection;
 - runs `McpProviderSession.serve()` in `lifecycleScope` on `Dispatchers.IO`;
 - shuts the socket down when the session ends, which wakes any blocked read and gives Rouse EOF;
+- refuses a `connect()` that arrives after `onDestroy` (Rouse may still hold the binder proxy after an idle unbind): it closes the socket, so Rouse sees EOF, and throws `IllegalStateException`. The session coroutine starts `ATOMIC`, so the descriptors are closed even if the service is destroyed mid-`connect()`;
 - cancels every session when the service is destroyed.
 
 If a session fails, it is logged and turned into EOF. It never crashes the provider.
@@ -97,7 +98,7 @@ The provider's own uid is always trusted. Its UI and its instrumentation tests d
 - **Provider first, then Rouse.** This is fine and needs no reinstall. Until Rouse is installed, nobody holds the permission, so only the provider's own uid can bind. Once Rouse is installed and defines the permission, Rouse holds it. The check happens at bind time, so it applies immediately.
 - **Rouse first, then provider.** This is fine.
 - **Rouse uninstalled.** The definition disappears, nobody can bind, and `CallerPolicy` sees no definer and refuses.
-- **Permission squatting.** Suppose another app installed *before* Rouse defines `com.rousecontext.permission.BIND_MCP_PROVIDER` itself, at `normal` level or under its own key. It then holds the permission, and Android lets it bind every provider. Rouse could not even be installed afterwards (`INSTALL_FAILED_DUPLICATE_PERMISSION`, since a permission name can belong to only one signer). The manifest requirement alone cannot see this. The `connect()` check refuses because the definer is not a Rouse package. What remains is an app installed *as* `com.rousecontext` with a different key. That is an impostor of Rouse itself, which this check cannot defend against and which leaves the real Rouse uninstallable anyway.
+- **Permission squatting.** Suppose another app installed *before* Rouse defines `com.rousecontext.permission.BIND_MCP_PROVIDER` itself, at `normal` level or under its own key. It then holds the permission, and Android lets it bind every provider. Rouse could not even be installed afterwards (`INSTALL_FAILED_DUPLICATE_PERMISSION`, since a permission name can belong to only one signer). The manifest requirement alone cannot see this. The `connect()` check refuses because the definer is not a Rouse package. What remains is an app installed under one of the Rouse package names, `com.rousecontext` **or `com.rousecontext.debug`**, with a different key. `CallerPolicy` checks the package name, not the signing certificate, so on a device without Rouse such an impostor would pass. `com.rousecontext.debug` is the easier of the two to squat, because the project never publishes anything under it. Either impostor also makes the real Rouse uninstallable on that device (`INSTALL_FAILED_DUPLICATE_PERMISSION`). Whether to pin Rouse's signing certificates in the library is an open owner decision on #855.
 
 **Notes for the host side (#850).**
 

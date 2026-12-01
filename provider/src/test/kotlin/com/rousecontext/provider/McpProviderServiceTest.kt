@@ -9,6 +9,7 @@ import io.modelcontextprotocol.kotlin.sdk.types.Implementation
 import io.modelcontextprotocol.kotlin.sdk.types.ServerCapabilities
 import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.fail
 import org.junit.Test
@@ -31,7 +32,8 @@ class McpProviderServiceTest {
         }
     }
 
-    private val service = Robolectric.buildService(TestProviderService::class.java).create().get()
+    private val controller = Robolectric.buildService(TestProviderService::class.java).create()
+    private val service = controller.get()
 
     private fun bind(action: String?) = service.onBind(Intent(action))
 
@@ -66,6 +68,27 @@ class McpProviderServiceTest {
             ShadowBinder.reset()
             Binder.clearCallingIdentity()
         }
+        assertEquals(0, service.serversCreated)
+    }
+
+    @Test
+    fun `connect after the service is destroyed releases the socket and throws`() {
+        // Rouse can hold its binder proxy past an idle unbind, so connect() may
+        // land after onDestroy. The handed-over descriptor must be closed (so
+        // Rouse sees EOF) and the caller told, not silently leaked.
+        val provider = IMcpProvider.Stub.asInterface(bind(McpProviderContract.ACTION_MCP_PROVIDER))
+        val file = File.createTempFile("socket", null)
+        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE)
+        controller.destroy()
+
+        try {
+            provider.connect(pfd)
+            fail("connect after destroy should throw")
+        } catch (expected: IllegalStateException) {
+            // Expected: the service is gone.
+        }
+
+        assertFalse("descriptor was released", pfd.fileDescriptor.valid())
         assertEquals(0, service.serversCreated)
     }
 }

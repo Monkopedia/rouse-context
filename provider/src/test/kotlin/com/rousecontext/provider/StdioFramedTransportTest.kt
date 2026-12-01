@@ -15,21 +15,30 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.Timeout
 
 /**
  * Unit tests for the stdio framing adapter: newline-delimited UTF-8 JSON-RPC,
  * one message per line, over an arbitrary byte stream.
  */
 class StdioFramedTransportTest {
+
+    /** A regression in teardown must fail here, not hang the build. */
+    @get:Rule
+    val timeout: Timeout = Timeout.seconds(60)
 
     private fun line(message: JSONRPCMessage): String =
         McpJson.encodeToString(JSONRPCMessage.serializer(), message) + "\n"
@@ -303,5 +312,61 @@ class StdioFramedTransportTest {
             transport.awaitClosed()
         }
         coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun `multibyte UTF-8 split across reads is decoded intact`() = runBlocking {
+        // One byte per read guarantees every multibyte sequence (2-, 3- and
+        // 4-byte) straddles a read boundary. Decoding per chunk would mangle
+        // them into replacement characters.
+        val text = "caf\u00e9 \u2603 \ud83d\ude00 \u4e2d\u6587 \u00fc".repeat(50)
+        val message = JSONRPCNotification(
+            method = "notifications/test",
+            params = buildJsonObject { put("text", JsonPrimitive(text)) }
+        )
+        val received = Collections.synchronizedList(mutableListOf<JSONRPCMessage>())
+        val transport = StdioFramedTransport(
+            TrickleInputStream(line(message).toByteArray(Charsets.UTF_8)),
+            ByteArrayOutputStream(),
+            this
+        )
+        transport.onMessage { received += it }
+
+        transport.start()
+        withTimeout(5_000) { transport.awaitClosed() }
+
+        val params = (received.single() as JSONRPCNotification).params!!.jsonObject
+        assertEquals(text, params["text"]!!.jsonPrimitive.content)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun `cancelling the parent scope closes both streams and ends the reader`() = runBlocking {
+        val (local, peer) = LoopbackSockets.pair()
+        val closes = AtomicInteger()
+        lateinit var transport: StdioFramedTransport
+        val owner = launch {
+            transport = StdioFramedTransport(local.getInputStream(), local.getOutputStream(), this)
+            transport.onClose { closes.incrementAndGet() }
+            transport.start()
+            awaitCancellation()
+        }
+        // Let the reader park in a blocking read() on a silent peer.
+        yield()
+        delay(200)
+
+        owner.cancel()
+
+        withTimeout(5_000) {
+            // join() only returns once every child, including the reader
+            // blocked in read(), has finished.
+            owner.join()
+            transport.awaitClosed()
+        }
+        assertEquals(1, closes.get())
+        // The peer sees EOF: our output was closed too.
+        peer.soTimeout = 5_000
+        assertEquals(-1, peer.getInputStream().read())
+        peer.close()
     }
 }

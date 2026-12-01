@@ -26,7 +26,9 @@ import kotlinx.io.buffered
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.Timeout
 
 /**
  * End-to-end over real sockets: the SDK's own stdio CLIENT transport talks to
@@ -35,6 +37,10 @@ import org.junit.Test
  * MCP stdio framing rather than something merely self-consistent.
  */
 class McpProviderSessionTest {
+
+    /** A regression in teardown must fail here, not hang the build. */
+    @get:Rule
+    val timeout: Timeout = Timeout.seconds(60)
 
     private val hangStarted = CompletableDeferred<Unit>()
     private val hangCancelled = CompletableDeferred<Unit>()

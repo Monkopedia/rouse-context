@@ -29,13 +29,19 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.Timeout
 
 /**
  * Drives every sample tool through the real provider session path
  * ([McpProviderSession] over real sockets) with the SDK's stdio client.
  */
 class SampleToolsTest {
+
+    /** A regression in teardown must fail here, not hang the build. */
+    @get:Rule
+    val timeout: Timeout = Timeout.seconds(60)
 
     private val crashed = CompletableDeferred<Unit>()
     private val hangCancelled = CompletableDeferred<Unit>()

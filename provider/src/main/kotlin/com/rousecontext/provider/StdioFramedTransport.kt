@@ -22,10 +22,11 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -52,9 +53,13 @@ import kotlinx.serialization.SerializationException
  *    violation: it is reported through `onError` and the transport closes,
  *    rather than buffering without limit.
  *
- * All work runs in a child of [parentScope]; cancelling that scope tears the
- * transport down. Blocking reads run on [ioDispatcher]; [close] unblocks a
- * pending read by closing [input].
+ * All work runs in a child of [parentScope]. Cancelling that scope, or calling
+ * [close], tears the transport down: both streams are closed (which is what
+ * unblocks a reader parked in a blocking read and gives the peer EOF), every
+ * in-flight handler is cancelled, and onClose fires once. Blocking reads run
+ * on [ioDispatcher]. To also shut a socket down (not just close the
+ * descriptor), pass streams whose close() does that, as McpProviderService
+ * does.
  */
 class StdioFramedTransport(
     private val input: InputStream,
@@ -82,8 +87,21 @@ class StdioFramedTransport(
             size > MAX_REMEMBERED_CANCELLATIONS
     }
 
+    @OptIn(DelicateCoroutinesApi::class) // CoroutineStart.ATOMIC, see below
     override suspend fun start() {
         check(started.compareAndSet(false, true)) { "StdioFramedTransport already started" }
+        // Teardown watcher. A reader parked in a blocking read() cannot see
+        // coroutine cancellation, so when the parent scope is cancelled this
+        // closes both streams, which is what wakes the reader (and gives the
+        // peer EOF). ATOMIC: even if the scope is already cancelled, the
+        // finally still runs.
+        scope.launch(start = CoroutineStart.ATOMIC) {
+            try {
+                awaitCancellation()
+            } finally {
+                closeNow()
+            }
+        }
         scope.launch { readLoop() }
     }
 
@@ -114,6 +132,15 @@ class StdioFramedTransport(
     }
 
     override suspend fun close() {
+        closeNow()
+    }
+
+    /**
+     * Idempotent, non-suspending teardown: closes both streams (unblocking a
+     * pending read), cancels every in-flight handler and the transport's jobs,
+     * then fires onClose. Safe to call from a `finally` of a cancelled job.
+     */
+    private fun closeNow() {
         if (!closing.compareAndSet(false, true)) return
         // Closing the input is what unblocks a reader parked in read().
         closeQuietly(input)
@@ -139,7 +166,7 @@ class StdioFramedTransport(
             // that is not an error worth reporting.
             if (!closing.get()) _onError(e)
         } finally {
-            withContext(NonCancellable) { close() }
+            closeNow()
         }
     }
 

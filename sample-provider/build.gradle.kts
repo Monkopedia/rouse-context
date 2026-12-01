@@ -44,7 +44,8 @@ android {
 }
 
 tasks.withType<Test>().configureEach {
-    // A hung socket test must fail the build, not stall CI.
+    // Backstop behind the per-test JUnit Timeout rules: a hung socket test must
+    // fail the build, not stall CI.
     timeout.set(Duration.ofMinutes(10))
 }
 

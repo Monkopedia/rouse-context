@@ -17,7 +17,11 @@ import androidx.lifecycle.lifecycleScope
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -75,7 +79,14 @@ abstract class McpProviderService : LifecycleService() {
         return if (intent.action == McpProviderContract.ACTION_MCP_PROVIDER) binder else null
     }
 
+    @OptIn(DelicateCoroutinesApi::class) // CoroutineStart.ATOMIC, see below
     private fun startSession(socket: ParcelFileDescriptor) {
+        // Rouse may keep its binder proxy past an idle unbind, so connect() can
+        // arrive after onDestroy. Refuse it up front, releasing the socket so
+        // Rouse sees EOF and an exception rather than a silent dead session.
+        val alive = lifecycleScope.isActive
+        if (!alive) closeQuietly(socket)
+        check(alive) { "provider service is destroyed; rebind and retry" }
         // Take our own descriptors and release the one we were handed. Across
         // processes Binder already gave us a private copy, but an in-process
         // caller (e.g. the provider's own instrumentation) hands over ITS
@@ -92,8 +103,12 @@ abstract class McpProviderService : LifecycleService() {
             }
         }
         val output = ParcelFileDescriptor.AutoCloseOutputStream(writeSide)
-        lifecycleScope.launch(Dispatchers.IO) {
+        // ATOMIC: if the scope is cancelled between the check above and here,
+        // the body (and so the finally that closes both descriptors) still
+        // runs; serve() then fails fast on the cancelled context.
+        lifecycleScope.launch(Dispatchers.IO, start = CoroutineStart.ATOMIC) {
             try {
+                ensureActive()
                 McpProviderSession.serve(createServer(), input, output, maxMessageBytes)
             } catch (e: CancellationException) {
                 throw e

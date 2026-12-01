@@ -1,3 +1,5 @@
+import java.time.Duration
+
 // `:provider` — the library a third-party app links to expose an MCP server
 // to Rouse Context (issue #849, design #843).
 //
@@ -71,6 +73,12 @@ dependencies {
     testImplementation(libs.mcp.sdk.client)
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.test.core)
+}
+
+tasks.withType<Test>().configureEach {
+    // Backstop behind the per-test JUnit Timeout rules: a hung socket test must
+    // fail the build, not stall CI.
+    timeout.set(Duration.ofMinutes(10))
 }
 
 afterEvaluate {
