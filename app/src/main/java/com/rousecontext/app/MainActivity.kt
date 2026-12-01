@@ -24,12 +24,15 @@ import com.rousecontext.notifications.AuthRequestNotifier
 import com.rousecontext.notifications.PerToolCallNotifier
 import com.rousecontext.notifications.SessionSummaryNotifier
 import com.rousecontext.tunnel.CertificateStore
+import com.rousecontext.work.DataSyncBudget
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
 
 class MainActivity : ComponentActivity() {
     private val certStore: CertificateStore by inject()
     private val backgroundDelivery: BackgroundDelivery by inject()
+    private val dataSyncBudget: DataSyncBudget by inject()
 
     /**
      * Deep-link route delivered by [onNewIntent] when the activity is already
@@ -37,6 +40,18 @@ class MainActivity : ComponentActivity() {
      * navigates when it becomes non-null, then resets it to null.
      */
     internal var pendingNavRoute: String? by mutableStateOf(null)
+
+    /**
+     * The app is on screen (Android's TOP state). Feeds the dataSync budget's
+     * pause recovery (#826, hybrid approved 2026-12-01): after an early stop
+     * this lets the next wake run to Android's own limit, and after a platform
+     * timeout it resets the budget the way Android does. Off Main, since it
+     * may write SharedPreferences.
+     */
+    override fun onResume() {
+        super.onResume()
+        lifecycleScope.launch(Dispatchers.IO) { dataSyncBudget.onAppForeground() }
+    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)

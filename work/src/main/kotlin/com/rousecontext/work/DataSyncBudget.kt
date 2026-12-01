@@ -40,6 +40,20 @@ import android.provider.Settings
  * checkpoint plus one [checkpointIntervalMs] — the platform counted up to the
  * process death, which is at most that late.
  *
+ * ## Recovery after a pause (hybrid; owner, 2026-12-01)
+ *
+ * Android also resets when the app reaches the foreground after a *recorded*
+ * platform timeout. Our early stop means no timeout is ever recorded, so on
+ * its own that reset could never fire. Hence:
+ * 1. First exhaustion: stop at limit minus margin (the service's watchdog).
+ * 2. The user opens the app while the budget is spent ([onAppForeground]):
+ *    a persisted override allows the next start and suppresses the early stop
+ *    ([isEarlyStopSuppressed]), so that session runs into Android's own limit
+ *    and `onTimeout`. Accounting keeps running throughout.
+ * 3. `onTimeout` ([noteOnTimeout]) clears the override, so wakes refuse again
+ *    until the next app open, and the next [onAppForeground] resets the total,
+ *    mirroring the platform's "TOP after a recorded timeout" reset.
+ *
  * Callers on API < 35 or with a non-limited type must not consult this at all;
  * [isTimeLimited] is the gate.
  */
@@ -80,8 +94,43 @@ class DataSyncBudget(
     @Synchronized
     fun canStart(): Boolean {
         val record = effectiveRecord()
-        val total = if (isDueForReset(record)) 0L else record.totalRuntimeMs
-        return limitMs - total - marginMs > 0
+        if (isDueForReset(record)) return true
+        return record.earlyStopSuppressed || isUnspent(record)
+    }
+
+    /** True while the hybrid override lets the session run to Android's own limit. */
+    @Synchronized
+    fun isEarlyStopSuppressed(): Boolean = effectiveRecord().earlyStopSuppressed
+
+    /**
+     * The app came to the foreground (Android's TOP). After a recorded platform
+     * timeout this resets the budget, as the platform will at the next start;
+     * otherwise, if the budget is spent, it sets the override (step 2 above).
+     */
+    @Synchronized
+    fun onAppForeground() {
+        val record = effectiveRecord()
+        when {
+            record.platformTimedOut -> save(
+                record.copy(
+                    totalRuntimeMs = 0L,
+                    openSegmentStartUptimeMs = record.openSegmentStartUptimeMs?.let {
+                        clock.uptimeMs()
+                    },
+                    earlyStopSuppressed = false,
+                    platformTimedOut = false
+                )
+            )
+            !record.earlyStopSuppressed && !isUnspent(record) && !isDueForReset(record) ->
+                save(record.copy(earlyStopSuppressed = true))
+        }
+    }
+
+    private fun isUnspent(record: DataSyncBudgetRecord): Boolean {
+        val live = record.openSegmentStartUptimeMs
+            ?.let { (clock.uptimeMs() - it).coerceAtLeast(0) }
+            ?: 0L
+        return limitMs - record.totalRuntimeMs - live - marginMs > 0
     }
 
     /** Call right after a successful `startForeground` with a time-limited type. */
@@ -89,7 +138,11 @@ class DataSyncBudget(
     fun noteStart() {
         var record = closeOpenSegment(effectiveRecord(), clock.uptimeMs())
         if (isDueForReset(record)) {
-            record = record.copy(totalRuntimeMs = 0L)
+            record = record.copy(
+                totalRuntimeMs = 0L,
+                earlyStopSuppressed = false,
+                platformTimedOut = false
+            )
         }
         val now = clock.uptimeMs()
         save(
@@ -135,7 +188,13 @@ class DataSyncBudget(
             usedMs = used,
             deltaToLimitMs = used - limitMs
         )
-        save(effectiveRecord().copy(lastOnTimeout = report))
+        save(
+            effectiveRecord().copy(
+                lastOnTimeout = report,
+                earlyStopSuppressed = false,
+                platformTimedOut = true
+            )
+        )
         return report
     }
 
@@ -240,6 +299,10 @@ data class DataSyncBudgetRecord(
     val totalRuntimeMs: Long = 0L,
     val openSegmentStartUptimeMs: Long? = null,
     val lastCheckpointUptimeMs: Long? = null,
+    /** Hybrid step 2: the user opened the app while spent; run to Android's limit. */
+    val earlyStopSuppressed: Boolean = false,
+    /** Android called `onTimeout` since the last reset; the next app open resets. */
+    val platformTimedOut: Boolean = false,
     val lastOnTimeout: DataSyncBudget.OnTimeoutReport? = null
 )
 
@@ -294,6 +357,8 @@ class SharedPreferencesDataSyncBudgetStore(private val prefs: SharedPreferences)
             totalRuntimeMs = prefs.getLong(KEY_TOTAL, 0L),
             openSegmentStartUptimeMs = prefs.longOrNull(KEY_OPEN_START),
             lastCheckpointUptimeMs = prefs.longOrNull(KEY_CHECKPOINT),
+            earlyStopSuppressed = prefs.getBoolean(KEY_OVERRIDE, false),
+            platformTimedOut = prefs.getBoolean(KEY_TIMED_OUT, false),
             lastOnTimeout = timeoutUsed?.let {
                 DataSyncBudget.OnTimeoutReport(
                     elapsedRealtimeMs = prefs.getLong(KEY_TIMEOUT_ELAPSED, 0L),
@@ -317,6 +382,8 @@ class SharedPreferencesDataSyncBudgetStore(private val prefs: SharedPreferences)
         editor.putLong(KEY_TOTAL, record.totalRuntimeMs)
         editor.putLongOrRemove(KEY_OPEN_START, record.openSegmentStartUptimeMs)
         editor.putLongOrRemove(KEY_CHECKPOINT, record.lastCheckpointUptimeMs)
+        editor.putBoolean(KEY_OVERRIDE, record.earlyStopSuppressed)
+        editor.putBoolean(KEY_TIMED_OUT, record.platformTimedOut)
         val timeout = record.lastOnTimeout
         editor.putLongOrRemove(KEY_TIMEOUT_ELAPSED, timeout?.elapsedRealtimeMs)
         editor.putLongOrRemove(KEY_TIMEOUT_UPTIME, timeout?.uptimeMs)
@@ -339,6 +406,8 @@ class SharedPreferencesDataSyncBudgetStore(private val prefs: SharedPreferences)
         const val KEY_TOTAL = "total_runtime_ms"
         const val KEY_OPEN_START = "open_segment_start_uptime_ms"
         const val KEY_CHECKPOINT = "last_checkpoint_uptime_ms"
+        const val KEY_OVERRIDE = "early_stop_suppressed"
+        const val KEY_TIMED_OUT = "platform_timed_out"
         const val KEY_TIMEOUT_ELAPSED = "last_on_timeout_elapsed_ms"
         const val KEY_TIMEOUT_UPTIME = "last_on_timeout_uptime_ms"
         const val KEY_TIMEOUT_USED = "last_on_timeout_used_ms"

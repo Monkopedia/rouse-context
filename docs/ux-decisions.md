@@ -14,7 +14,7 @@ Newest entries on top.
 
 ---
 
-## 2026-12-01 — Pause a few minutes before Android's dataSync limit, not at it
+## 2026-12-01 — Pause a few minutes before Android's dataSync limit, with a hybrid recovery
 
 **Decision:** Rouse keeps its own persisted accounting of `dataSync`
 foreground-service time and stops the tunnel service 5 minutes BEFORE
@@ -23,10 +23,29 @@ it stops early it shows the existing "Rouse Context paused" notification
 (`FgsLimitNotifier`): same notification, same copy, same id, no new screen.
 Wakes that arrive while the budget is spent are refused before
 `startForegroundService` and show that same notification, as an
-Android-refused start already did. Only the timing is earlier.
+Android-refused start already did.
+
+Recovery after a pause is a hybrid:
+1. **First exhaustion:** stop at the budget minus 5 minutes and show the paused
+   notification.
+2. **The user opens the app while paused:** a persisted override lets the next
+   wake start, and that session is NOT stopped early. It runs into Android's own
+   limit, so Android's `onTimeout` fires (the hardened handler stops the
+   service and shows the same notification) and Android records a timeout.
+   Rouse's accounting keeps running.
+3. **After that platform timeout:** wakes are refused again until the user next
+   opens the app. Opening the app then resets Rouse's budget and clears the
+   override. This mirrors Android's own reset when an app comes to the
+   foreground after a recorded timeout (`ActiveServices`).
+
+Without the hybrid, opening the app would no longer bring Rouse back after a
+pause. Android's reset needs a *recorded* timeout, and the early stop means
+none is ever recorded, so recovery would wait up to 24h after the last session
+start.
 
 **Approved by:** Jason (owner), in session 2026-12-01: "Yes, probably stop
-early".
+early" (the early stop); then, choosing the recovery behaviour, "hybrid sounds
+better to me".
 
 **Context:** #826, a real user's crash (vivo, Android 16, v1.0.14):
 `ForegroundServiceDidNotStopInTimeException`. The `onTimeout` handler was
@@ -37,19 +56,30 @@ stalled process misses it. Stopping first removes that dependency.
 **Alternatives considered:**
 - **Harden `onTimeout` only** (`stopForeground(REMOVE)` before `stopSelf()`):
   done as well, but it cannot help when the callback itself arrives late.
-- **Distinct "paused early" copy**: same underlying condition and same user
+- **Pure early stop, no recovery on app open:** fully avoids racing
+  `onTimeout`, but a paused user who opens the app stays paused for up to 24h.
+- **Reset Rouse's budget on any app open:** Android would not reset (no recorded
+  timeout), so the next session would start with about 5 minutes of platform
+  budget left and race `onTimeout` anyway, with Rouse's numbers wrong.
+- **Distinct "paused early" copy:** same underlying condition and same user
   action, so a second message would be noise.
 
-**Trade-off accepted:** a heavy user loses up to 5 minutes of the 6h budget
-(1.4%). The accounting mirrors Android conservatively: it does not mirror
-Android's reset when a wake lands while the app is on screen, so in that rare
-case the pause can last until the 24h reset even though Android would have
-allowed a start. The `google` build always runs as `dataSync`; on `foss` the
-early stop does not apply when "Ignore daily time limit" runs the service as
-`specialUse`, which has no cap.
+**Trade-off accepted:**
+- **Residual risk:** the session after the user opens the app depends on
+  Android's `onTimeout` arriving in time, the same exposure as before this
+  change, but now limited to once per pause rather than every heavy day.
+- If the process dies between the app open and the next wake, Android may not
+  reset at that start (its "was on screen" record is per process). Android then
+  refuses the start and Rouse shows the same paused notification.
+- A heavy user loses up to 5 minutes of the 6h budget (1.4%) on the first
+  exhaustion.
+- The `google` build always runs as `dataSync`. On `foss`, none of this applies
+  when "Ignore daily time limit" runs the service as `specialUse`, which has no
+  cap.
 
-**Relevant:** #826 (crash and investigation), #450/#451 and the 2026-05-26
-entry below (the original `onTimeout` handler), #774 (wake-flood budgeting).
+**Relevant:** #826 (crash, investigation, PR #848 and its review), #450/#451
+and the 2026-05-26 entry below (the original `onTimeout` handler), #774
+(wake-flood budgeting).
 
 ---
 

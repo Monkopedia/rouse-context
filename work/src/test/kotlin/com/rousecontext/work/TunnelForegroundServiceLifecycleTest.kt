@@ -566,6 +566,32 @@ class TunnelForegroundServiceLifecycleTest {
 
     @Test
     @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `after an early stop and an app open the next session runs past budget minus margin`() {
+        // Hybrid (owner, 2026-12-01): first exhaustion stops early; once the
+        // user opens the app, the next session runs to Android's own limit so
+        // the platform records a timeout.
+        budgetStore.record =
+            budgetStore.record.copy(totalRuntimeMs = BUDGET_LIMIT_MS - BUDGET_MARGIN_MS)
+        budget.onAppForeground()
+        mockkObject(FgsLimitNotifier)
+        every { FgsLimitNotifier.postLimitReachedNotification(any()) } returns Unit
+        try {
+            val service = startConnectedService()
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMinutes(30))
+
+            assertTrue(
+                "no early stop while the override is set",
+                !shadowOf(service).isStoppedBySelf
+            )
+            verify(exactly = 0) { FgsLimitNotifier.postLimitReachedNotification(any()) }
+            assertTrue("accounting still runs", budget.usedMs() > BUDGET_LIMIT_MS)
+        } finally {
+            unmockkObject(FgsLimitNotifier)
+        }
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
     fun `specialUse service is not stopped by the dataSync budget`() {
         fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         budgetStore.record = budgetStore.record.copy(totalRuntimeMs = BUDGET_LIMIT_MS)

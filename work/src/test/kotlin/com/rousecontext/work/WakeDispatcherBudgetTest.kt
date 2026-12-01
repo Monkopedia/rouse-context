@@ -45,13 +45,14 @@ class WakeDispatcherBudgetTest {
         while (shadowOf(app).nextStartedService != null) Unit
     }
 
-    private fun budget(usedMs: Long): DataSyncBudget {
+    private fun budget(usedMs: Long, override: Boolean = false): DataSyncBudget {
         val store = object : DataSyncBudgetStore {
             var record = DataSyncBudgetRecord(
                 bootCount = 1,
                 savedAtElapsedMs = 1_000_000L,
                 sessionStartElapsedMs = 999_000L,
-                totalRuntimeMs = usedMs
+                totalRuntimeMs = usedMs,
+                earlyStopSuppressed = override
             )
             override fun load() = record
             override fun save(record: DataSyncBudgetRecord) {
@@ -84,6 +85,14 @@ class WakeDispatcherBudgetTest {
             shadowOf(app).nextStartedService
         )
         assertEquals(1, pausedNotices)
+    }
+
+    @Test
+    fun `wake with budget spent is allowed once the app was opened after the pause`() {
+        dispatcher(budget(usedMs = LIMIT - MARGIN, override = true), DATA_SYNC)
+            .dispatch(mapOf("type" to "wake"))
+        assertNotNull(shadowOf(app).nextStartedService)
+        assertEquals(0, pausedNotices)
     }
 
     @Test

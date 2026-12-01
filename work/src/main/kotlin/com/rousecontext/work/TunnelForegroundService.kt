@@ -152,7 +152,13 @@ class TunnelForegroundService : LifecycleService() {
 
     private suspend fun enforceBudget() {
         while (true) {
-            val untilStop = dataSyncBudget.msUntilEarlyStop()
+            val untilStop = if (dataSyncBudget.isEarlyStopSuppressed()) {
+                // Hybrid override: run into Android's own limit and onTimeout,
+                // so the platform records the timeout the next app open resets.
+                dataSyncBudget.checkpointIntervalMs
+            } else {
+                dataSyncBudget.msUntilEarlyStop()
+            }
             if (untilStop <= 0) {
                 stopForBudgetLimit()
                 return

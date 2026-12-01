@@ -195,6 +195,116 @@ class DataSyncBudgetTest {
         assertFalse("specialUse has no cap", DataSyncBudget.isTimeLimited(specialUse, sdkInt = 36))
     }
 
+    // -- Hybrid recovery after a pause (owner, 2026-12-01: "hybrid sounds better to me") --
+
+    private fun exhaust(b: DataSyncBudget) {
+        b.noteStart()
+        clock.advance(LIMIT - MARGIN)
+        b.noteStop()
+    }
+
+    @Test
+    fun `without an app open the spent budget keeps refusing`() {
+        val b = budget()
+        exhaust(b)
+        assertFalse(b.canStart())
+        assertFalse(b.isEarlyStopSuppressed())
+    }
+
+    @Test
+    fun `app open after an early stop allows the next start and suppresses the early stop`() {
+        val b = budget()
+        exhaust(b)
+
+        b.onAppForeground()
+
+        assertTrue("the next wake is allowed", b.canStart())
+        assertTrue("that session runs to Android's own limit", b.isEarlyStopSuppressed())
+        b.noteStart()
+        clock.advance(10 * MINUTE)
+        assertEquals("accounting keeps running", LIMIT - MARGIN + 10 * MINUTE, b.usedMs())
+    }
+
+    @Test
+    fun `app open with budget left sets no override`() {
+        val b = budget()
+        b.noteStart()
+        clock.advance(HOUR)
+        b.noteStop()
+
+        b.onAppForeground()
+
+        assertFalse(b.isEarlyStopSuppressed())
+        assertEquals(HOUR, b.usedMs())
+    }
+
+    @Test
+    fun `onTimeout ends the override so wakes refuse until the app is opened`() {
+        val b = budget()
+        exhaust(b)
+        b.onAppForeground()
+        b.noteStart()
+        clock.advance(MARGIN)
+        b.noteOnTimeout()
+        b.noteStop()
+
+        assertFalse("Android now refuses until the app is opened", b.canStart())
+        assertFalse(b.isEarlyStopSuppressed())
+    }
+
+    @Test
+    fun `app open after a platform timeout resets the budget and clears the override`() {
+        val b = budget()
+        exhaust(b)
+        b.onAppForeground()
+        b.noteStart()
+        clock.advance(MARGIN)
+        b.noteOnTimeout()
+        b.noteStop()
+
+        b.onAppForeground()
+
+        assertEquals(0L, b.usedMs())
+        assertFalse(b.isEarlyStopSuppressed())
+        assertTrue(b.canStart())
+        assertEquals(
+            "the early stop applies again",
+            LIMIT - MARGIN,
+            b.also {
+                it.noteStart()
+            }.msUntilEarlyStop()
+        )
+    }
+
+    @Test
+    fun `override and timeout flags survive a restart`() {
+        exhaust(budget())
+        budget().onAppForeground()
+        assertTrue("override persisted", budget().isEarlyStopSuppressed())
+        assertTrue(budget().canStart())
+
+        val run = budget()
+        run.noteStart()
+        clock.advance(MARGIN)
+        run.noteOnTimeout()
+        run.noteStop()
+        assertFalse("timeout persisted: refuses after restart", budget().canStart())
+
+        budget().onAppForeground()
+        assertEquals("reset persisted", 0L, budget().usedMs())
+    }
+
+    @Test
+    fun `the 24h reset clears the override`() {
+        val b = budget()
+        exhaust(b)
+        b.onAppForeground()
+        clock.advance(DAY)
+        b.noteStart()
+        assertFalse(b.isEarlyStopSuppressed())
+        assertEquals(0L, b.usedMs())
+    }
+
     private class FakeClock : DataSyncBudgetClock {
         var uptime = 1_000_000L
         var elapsed = 5_000_000L
