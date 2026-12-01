@@ -303,20 +303,19 @@ jobs:
         # one that matches nothing and passes everything.
         run: |
           set -euo pipefail
-          dex_has_sample_classes() {
-            local tmp
-            tmp=$(mktemp -d)
-            unzip -q -o "$1" 'classes*.dex' -d "$tmp"
-            grep -rqa 'Lcom/rousecontext/sampleprovider/' "$tmp"
-          }
+          pattern='Lcom/rousecontext/sampleprovider/'
           control=sample-provider/build/outputs/apk/debug/sample-provider-debug.apk
-          if ! dex_has_sample_classes "$control"; then
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          control_dex=$(mktemp -d)
+          apk_dex=$(mktemp -d)
+          unzip -q -o "$control" 'classes*.dex' -d "$control_dex"
+          unzip -q -o "$apk" 'classes*.dex' -d "$apk_dex"
+          if ! grep -rqa "$pattern" "$control_dex"; then
             echo "ERROR: positive control failed: pattern does not match $control" >&2
             exit 1
           fi
           echo "OK: positive control matches $control"
-          apk=app/build/outputs/apk/debug/app-debug.apk
-          if dex_has_sample_classes "$apk"; then
+          if grep -rqa "$pattern" "$apk_dex"; then
             echo "ERROR: $apk contains com.rousecontext.sampleprovider classes" >&2
             exit 1
           fi
