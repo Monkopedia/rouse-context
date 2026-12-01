@@ -16,7 +16,7 @@ Surfaces device notifications to AI clients via MCP. Two modes:
 Returns currently posted notifications.
 - **Params**: `filter` (optional, app package pattern)
 - **Returns**: Array of `{id, package, title, text, time, actions: [{label, id}], ongoing, category}`
-- Excludes notifications from `com.rousecontext.*`
+- Includes Rouse Context's own notifications (`com.rousecontext.*`) as context; actions and dismissal on them are refused (see below). Owner decision 2026-04-10 (41840a4f), reaffirmed 2026-11-30 (#783).
 
 ### `perform_notification_action`
 Executes an action on an active notification.
