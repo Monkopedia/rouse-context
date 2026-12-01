@@ -2,6 +2,7 @@ package com.rousecontext.integrations.notifications
 
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
 import androidx.annotation.VisibleForTesting
 import com.rousecontext.notifications.FieldEncryptor
 import kotlinx.coroutines.CoroutineScope
@@ -86,16 +87,30 @@ class NotificationCaptureService : NotificationListenerService() {
         if (isOwnPackage(sbn.packageName)) return
 
         val extras = sbn.notification.extras
-        val record = NotificationRecord(
-            packageName = sbn.packageName,
-            title = encryptor.encrypt(extras.getCharSequence("android.title")?.toString()),
-            text = encryptor.encrypt(extras.getCharSequence("android.text")?.toString()),
-            postedAt = sbn.postTime,
-            category = sbn.notification.category,
-            ongoing = sbn.isOngoing
-        )
+        val title = extras.getCharSequence("android.title")?.toString()
+        val text = extras.getCharSequence("android.text")?.toString()
+        val packageName = sbn.packageName
+        val postedAt = sbn.postTime
+        val category = sbn.notification.category
+        val ongoing = sbn.isOngoing
 
         serviceScope.launch {
+            // Encryption runs inside the guard (#840): an AndroidKeyStore
+            // failure drops this one notification instead of the whole app.
+            val record = try {
+                NotificationRecord(
+                    packageName = packageName,
+                    title = encryptor.encrypt(title),
+                    text = encryptor.encrypt(text),
+                    postedAt = postedAt,
+                    category = category,
+                    ongoing = ongoing
+                )
+            } catch (e: Exception) {
+                // Never log title/text: only the failure type.
+                Log.w(TAG, "Dropping notification: encryption failed (${e.javaClass.name})")
+                return@launch
+            }
             try {
                 dao.insert(record)
             } catch (_: Exception) {
@@ -166,6 +181,7 @@ class NotificationCaptureService : NotificationListenerService() {
 
     companion object {
         private const val OWN_PACKAGE_PREFIX = "com.rousecontext"
+        private const val TAG = "NotificationCapture"
 
         /**
          * Reference to the connected service instance, if any.
