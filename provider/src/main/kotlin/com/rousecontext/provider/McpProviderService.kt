@@ -3,6 +3,7 @@ package com.rousecontext.provider
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.PermissionInfo
+import android.content.pm.Signature
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -16,6 +17,7 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import java.io.IOException
+import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.DelicateCoroutinesApi
@@ -125,17 +127,48 @@ abstract class McpProviderService : LifecycleService() {
 
     /**
      * Whether [uid] may connect. Default: [CallerPolicy] against the live package
-     * manager. Override only to make it stricter.
+     * manager, including the pinned Rouse signing certificates. Override only to
+     * make it stricter.
      */
-    protected open fun isTrustedCaller(uid: Int): Boolean = CallerPolicy.isTrusted(
-        callingUid = uid,
-        myUid = Process.myUid(),
-        callerHoldsPermission = checkCallingPermission(
-            McpProviderContract.PERMISSION_BIND_MCP_PROVIDER
-        ) == PackageManager.PERMISSION_GRANTED,
-        definition = permissionDefinition(),
-        callerPackages = packageManager.getPackagesForUid(uid)?.toList().orEmpty()
-    )
+    protected open fun isTrustedCaller(uid: Int): Boolean {
+        val definition = permissionDefinition()
+        return CallerPolicy.isTrusted(
+            callingUid = uid,
+            myUid = Process.myUid(),
+            callerHoldsPermission = checkCallingPermission(
+                McpProviderContract.PERMISSION_BIND_MCP_PROVIDER
+            ) == PackageManager.PERMISSION_GRANTED,
+            definition = definition,
+            callerPackages = packageManager.getPackagesForUid(uid)?.toList().orEmpty(),
+            definerSigning = definition?.let { signingCerts(it.packageName) }
+        )
+    }
+
+    private fun signingCerts(packageName: String): SigningCerts? = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = packageManager.getPackageInfo(
+                packageName,
+                PackageManager.GET_SIGNING_CERTIFICATES
+            ).signingInfo ?: return null
+            if (info.hasMultipleSigners()) {
+                SigningCerts(info.apkContentsSigners.map { sha256(it) }, hasMultipleSigners = true)
+            } else {
+                SigningCerts(
+                    info.signingCertificateHistory.map { sha256(it) },
+                    hasMultipleSigners = false
+                )
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val signatures = packageManager.getPackageInfo(
+                packageName,
+                PackageManager.GET_SIGNATURES
+            ).signatures.orEmpty()
+            SigningCerts(signatures.map { sha256(it) }, hasMultipleSigners = signatures.size > 1)
+        }
+    } catch (_: PackageManager.NameNotFoundException) {
+        null
+    }
 
     private fun permissionDefinition(): PermissionDefinition? {
         val info = try {
@@ -157,6 +190,10 @@ abstract class McpProviderService : LifecycleService() {
 
     private companion object {
         const val TAG = "McpProviderService"
+
+        fun sha256(signature: Signature): String = MessageDigest.getInstance("SHA-256")
+            .digest(signature.toByteArray())
+            .joinToString("") { "%02x".format(it) }
 
         fun shutdownQuietly(fd: ParcelFileDescriptor) {
             try {

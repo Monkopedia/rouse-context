@@ -29,6 +29,7 @@ interface IMcpProvider {
 | `ACTION_MCP_PROVIDER` | `com.rousecontext.action.MCP_PROVIDER` |
 | `PERMISSION_BIND_MCP_PROVIDER` | `com.rousecontext.permission.BIND_MCP_PROVIDER` |
 | `ROUSE_PACKAGE_NAMES` | `com.rousecontext`, `com.rousecontext.debug` |
+| `ROUSE_SIGNING_CERT_SHA256` | The pinned Rouse signing certificates (see "Pinned signing certificates") |
 | `MAX_RESPONSE_BYTES_CEILING` | 4 MiB (the global cap from #844) |
 
 ### Service meta-data
@@ -87,7 +88,8 @@ The library depends on the MCP Kotlin SDK (`kotlin-sdk-server`, the same version
 1. it holds the permission;
 2. the permission's defining package is one of `ROUSE_PACKAGE_NAMES`;
 3. the permission is defined at `signature` protection;
-4. the calling uid *is* that defining package, not just another app signed with the same key.
+4. the calling uid *is* that defining package, not just another app signed with the same key;
+5. that package is signed by a **pinned Rouse signing certificate** (owner decision on #855, 2026-12-01: pin the keys in addition to the signature permission).
 
 The provider's own uid is always trusted. Its UI and its instrumentation tests depend on that.
 
@@ -98,7 +100,32 @@ The provider's own uid is always trusted. Its UI and its instrumentation tests d
 - **Provider first, then Rouse.** This is fine and needs no reinstall. Until Rouse is installed, nobody holds the permission, so only the provider's own uid can bind. Once Rouse is installed and defines the permission, Rouse holds it. The check happens at bind time, so it applies immediately.
 - **Rouse first, then provider.** This is fine.
 - **Rouse uninstalled.** The definition disappears, nobody can bind, and `CallerPolicy` sees no definer and refuses.
-- **Permission squatting.** Suppose another app installed *before* Rouse defines `com.rousecontext.permission.BIND_MCP_PROVIDER` itself, at `normal` level or under its own key. It then holds the permission, and Android lets it bind every provider. Rouse could not even be installed afterwards (`INSTALL_FAILED_DUPLICATE_PERMISSION`, since a permission name can belong to only one signer). The manifest requirement alone cannot see this. The `connect()` check refuses because the definer is not a Rouse package. What remains is an app installed under one of the Rouse package names, `com.rousecontext` **or `com.rousecontext.debug`**, with a different key. `CallerPolicy` checks the package name, not the signing certificate, so on a device without Rouse such an impostor would pass. `com.rousecontext.debug` is the easier of the two to squat, because the project never publishes anything under it. Either impostor also makes the real Rouse uninstallable on that device (`INSTALL_FAILED_DUPLICATE_PERMISSION`). Whether to pin Rouse's signing certificates in the library is an open owner decision on #855.
+- **Permission squatting.** Suppose another app installed *before* Rouse defines `com.rousecontext.permission.BIND_MCP_PROVIDER` itself, at `normal` level or under its own key. It then holds the permission, and Android lets it bind every provider. Rouse could not even be installed afterwards (`INSTALL_FAILED_DUPLICATE_PERMISSION`, since a permission name can belong to only one signer). The manifest requirement alone cannot see this. The `connect()` check refuses because the definer is not a Rouse package. An impostor published under one of the Rouse package names, `com.rousecontext` **or `com.rousecontext.debug`**, with a different key, is refused by the certificate pin. Without the pin it would pass on a device where the real Rouse is not installed. `com.rousecontext.debug` is the easier of the two names to squat, because the project never publishes anything under it. Either impostor also makes the real Rouse uninstallable on that device (`INSTALL_FAILED_DUPLICATE_PERMISSION`).
+
+### Pinned signing certificates
+
+`McpProviderContract.ROUSE_SIGNING_CERT_SHA256` lists the lowercase hex SHA-256 fingerprints of the certificates that may sign Rouse:
+
+| Key | SHA-256 | Source |
+|---|---|---|
+| Release (FOSS APK, F-Droid, and the Google build's upload key) | `7cc8d2d568eb3d20a5e190e77baa97b3bde80782dd2576f29088a16c4ce47850` | `apksigner verify --print-certs` on the published v1.0.15 `-foss.apk` and `-google.apk` |
+| Debug (`com.rousecontext.debug`) | `66b58631fcbbe06258e4caafca7b5251ea04eb7126901618ba586c9277dc4eb5` | `keytool -list` (read-only) on `.signing/debug.keystore` |
+| Google Play app signing | **TODO (#855): not yet pinned** | Play Console > App integrity > App signing. It is not in any repo artifact, and the Publisher API is reachable only through the CI service account. |
+
+Until the Play key is pinned, Rouse installed from Google Play cannot connect to providers. `PinnedSigningKeysTest` stays red until it is.
+
+How the library reads and checks the signer:
+
+- **API 28 and up:** it reads `GET_SIGNING_CERTIFICATES` / `SigningInfo`.
+  - **Single signer:** the whole proven lineage (`signingCertificateHistory`) is checked, and any pinned entry is enough.
+  - **Multiple signers** (`hasMultipleSigners`): every signer must be pinned.
+- **Below API 28:** it reads `GET_SIGNATURES`. A single signature must be pinned, or every signature if there are several.
+
+**Rotating a key:**
+
+- A rotation done with an APK Signature Scheme v3 lineage that starts from a pinned key keeps working with no library change, because the pinned key stays in the proven history.
+- Any other new key needs its fingerprint added to the set and a new release of the provider library. Providers then have to pick that release up before they will accept the re-keyed Rouse.
+- This applies to the Play key too, if Google ever rotates it.
 
 **Notes for the host side (#850).**
 

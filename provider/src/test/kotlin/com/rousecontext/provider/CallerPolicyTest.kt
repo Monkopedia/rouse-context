@@ -12,31 +12,37 @@ class CallerPolicyTest {
         packageName = "com.rousecontext",
         isSignatureLevel = true
     )
+    private val releaseKey = McpProviderContract.ROUSE_RELEASE_CERT_SHA256
+    private val debugKey = McpProviderContract.ROUSE_DEBUG_CERT_SHA256
+    private val strangerKey = "00".repeat(32)
 
     private fun trusted(
         callingUid: Int = rouseUid,
         holdsPermission: Boolean = true,
         definition: PermissionDefinition? = rouseDefinition,
-        callerPackages: List<String> = listOf("com.rousecontext")
+        callerPackages: List<String> = listOf("com.rousecontext"),
+        signing: SigningCerts? = SigningCerts(listOf(releaseKey), hasMultipleSigners = false)
     ) = CallerPolicy.isTrusted(
         callingUid = callingUid,
         myUid = myUid,
         callerHoldsPermission = holdsPermission,
         definition = definition,
-        callerPackages = callerPackages
+        callerPackages = callerPackages,
+        definerSigning = signing
     )
 
     @Test
-    fun `Rouse holding its own signature permission is trusted`() {
+    fun `Rouse signed with the pinned release key is trusted`() {
         assertTrue(trusted())
     }
 
     @Test
-    fun `the debug build of Rouse is trusted`() {
+    fun `the debug build of Rouse signed with the pinned debug key is trusted`() {
         assertTrue(
             trusted(
                 definition = PermissionDefinition("com.rousecontext.debug", true),
-                callerPackages = listOf("com.rousecontext.debug")
+                callerPackages = listOf("com.rousecontext.debug"),
+                signing = SigningCerts(listOf(debugKey), hasMultipleSigners = false)
             )
         )
     }
@@ -48,9 +54,48 @@ class CallerPolicyTest {
                 callingUid = myUid,
                 holdsPermission = false,
                 definition = null,
-                callerPackages = emptyList()
+                callerPackages = emptyList(),
+                signing = null
             )
         )
+    }
+
+    @Test
+    fun `a Rouse package name signed with an unpinned key is rejected`() {
+        // An impostor published as com.rousecontext(.debug) under its own key,
+        // on a device without the real Rouse, passes every check but this one.
+        assertFalse(trusted(signing = SigningCerts(listOf(strangerKey), false)))
+        assertFalse(
+            trusted(
+                definition = PermissionDefinition("com.rousecontext.debug", true),
+                callerPackages = listOf("com.rousecontext.debug"),
+                signing = SigningCerts(listOf(strangerKey), false)
+            )
+        )
+    }
+
+    @Test
+    fun `rejected when the signing certificates cannot be read`() {
+        assertFalse(trusted(signing = null))
+        assertFalse(trusted(signing = SigningCerts(emptyList(), false)))
+    }
+
+    @Test
+    fun `a rotated key whose lineage includes a pinned key is trusted`() {
+        // Single signer, v3 rotation: history is oldest-first, current last.
+        assertTrue(trusted(signing = SigningCerts(listOf(releaseKey, strangerKey), false)))
+    }
+
+    @Test
+    fun `multiple signers are trusted only if every signer is pinned`() {
+        assertFalse(trusted(signing = SigningCerts(listOf(releaseKey, strangerKey), true)))
+        assertTrue(trusted(signing = SigningCerts(listOf(releaseKey, debugKey), true)))
+    }
+
+    @Test
+    fun `fingerprints compare case-insensitively and ignore colons`() {
+        val colonUpper = releaseKey.uppercase().chunked(2).joinToString(":")
+        assertTrue(trusted(signing = SigningCerts(listOf(colonUpper), false)))
     }
 
     @Test
@@ -65,8 +110,6 @@ class CallerPolicyTest {
 
     @Test
     fun `rejected when another app squatted the permission name before Rouse was installed`() {
-        // The squatter defines it (any protection level), grants it to itself,
-        // and binds. Android enforced only "caller holds the permission".
         assertFalse(
             trusted(
                 definition = PermissionDefinition("com.evil.squatter", isSignatureLevel = false),

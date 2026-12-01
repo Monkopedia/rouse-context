@@ -39,6 +39,42 @@ object McpProviderContract {
      */
     val ROUSE_PACKAGE_NAMES: Set<String> = setOf("com.rousecontext", "com.rousecontext.debug")
 
+    /**
+     * SHA-256 of the certificate that signs Rouse Context release builds: the
+     * GitHub/F-Droid FOSS APK and the Google build's upload key. Verified with
+     * `apksigner verify --print-certs` on the published v1.0.15 APKs.
+     */
+    const val ROUSE_RELEASE_CERT_SHA256: String =
+        "7cc8d2d568eb3d20a5e190e77baa97b3bde80782dd2576f29088a16c4ce47850"
+
+    /** SHA-256 of the certificate that signs Rouse Context debug builds. */
+    const val ROUSE_DEBUG_CERT_SHA256: String =
+        "66b58631fcbbe06258e4caafca7b5251ea04eb7126901618ba586c9277dc4eb5"
+
+    /**
+     * SHA-256 of Google Play's app-signing certificate for `com.rousecontext`:
+     * builds installed from Play are re-signed with it, not the upload key.
+     *
+     * TODO(#855): not yet obtained. It is not in any repo artifact (the GitHub
+     * release assets are upload-key signed) and the Android Publisher API was
+     * not reachable without the CI service account. Until it is pinned,
+     * Play-installed Rouse cannot connect to providers.
+     */
+    val ROUSE_PLAY_APP_SIGNING_CERT_SHA256: String? = null
+
+    /**
+     * Rouse's pinned signing certificates (lowercase hex SHA-256). A caller of
+     * [IMcpProvider.connect] must be signed by one of these, in addition to
+     * holding [PERMISSION_BIND_MCP_PROVIDER]. Rotating a Rouse key WITHOUT a v3
+     * signing lineage from a pinned key requires a new library release; see
+     * docs/design/third-party-providers.md.
+     */
+    val ROUSE_SIGNING_CERT_SHA256: Set<String> = setOfNotNull(
+        ROUSE_RELEASE_CERT_SHA256,
+        ROUSE_DEBUG_CERT_SHA256,
+        ROUSE_PLAY_APP_SIGNING_CERT_SHA256
+    )
+
     // ---- <meta-data> keys on the provider's <service> element ----
 
     private const val META_PREFIX = "com.rousecontext.provider."
