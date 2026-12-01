@@ -33,6 +33,12 @@ api_token_env = "CF_API_TOKEN"
 token_env = "GITHUB_CRASH_TOKEN"
 # api_base_url = "https://api.github.com"   # override only for testing
 
+[provider_blocklist]
+# Hand-edited list of blocked third-party provider signing certificates served
+# at GET /provider-blocklist (issue #852). Missing file = nothing blocked. See
+# README.md "Provider blocklist" for the format.
+# path = "/etc/rouse-relay/provider-blocklist.toml"
+
 [acme]
 # ACME provider directory URL. Default (when omitted) is Google Trust Services
 # production: https://dv.acme-v02.api.pki.goog/directory — 100 new orders/hour

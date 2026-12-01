@@ -9,7 +9,13 @@ import androidx.work.WorkManager
 import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
+import com.rousecontext.tunnel.BlockedProviderCert
 import com.rousecontext.tunnel.CertificateStore
+import com.rousecontext.tunnel.FileProviderBlocklistStore
+import com.rousecontext.tunnel.ProviderBlocklist
+import com.rousecontext.tunnel.ProviderBlocklistFetcher
+import com.rousecontext.tunnel.ProviderBlocklistResponse
+import com.rousecontext.tunnel.RelayApiResult
 import com.rousecontext.tunnel.RenewalResult
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -386,12 +392,92 @@ class CertRenewalWorkerTest {
         return worker.doWork()
     }
 
+    // --- Provider blocklist piggyback (#852) ---
+
+    private class CountingFetcher(var result: RelayApiResult<ProviderBlocklistResponse>) :
+        ProviderBlocklistFetcher {
+        var calls = 0
+        override suspend fun fetchProviderBlocklist(): RelayApiResult<ProviderBlocklistResponse> {
+            calls++
+            return result
+        }
+    }
+
+    private fun newBlocklist(fetcher: ProviderBlocklistFetcher, clock: () -> Long) =
+        ProviderBlocklist(
+            fetcher = fetcher,
+            store = FileProviderBlocklistStore(
+                java.io.File(context.cacheDir, "blocklist-${System.nanoTime()}.json")
+            ),
+            clock = clock
+        )
+
+    @Test
+    fun `worker refreshes the provider blocklist even when the cert needs no renewal`() =
+        runBlocking {
+            val now = 1_000_000L
+            val fp = "ab".repeat(32)
+            val fetcher = CountingFetcher(
+                RelayApiResult.Success(
+                    ProviderBlocklistResponse("v1", listOf(BlockedProviderCert(fp, "bad")))
+                )
+            )
+            val list = newBlocklist(fetcher) { now }
+            val worker = buildWorker(
+                renewer = FakeRenewer(),
+                store = FakeCertificateStore(expiry = now + 60 * MS_PER_DAY),
+                auth = RecordingAuthProvider(null),
+                clock = { now },
+                blocklist = list
+            )
+
+            assertEquals(Result.success(), worker.doWork())
+            assertEquals(1, fetcher.calls)
+            assertTrue(list.isBlocked(fp))
+        }
+
+    @Test
+    fun `worker refreshes the provider blocklist at most once a day`() = runBlocking {
+        val now = 1_000_000L
+        val fetcher = CountingFetcher(RelayApiResult.Success(ProviderBlocklistResponse("v1")))
+        val list = newBlocklist(fetcher) { now }
+        repeat(3) {
+            buildWorker(
+                renewer = FakeRenewer(),
+                store = FakeCertificateStore(expiry = now + 60 * MS_PER_DAY),
+                auth = RecordingAuthProvider(null),
+                clock = { now },
+                blocklist = list
+            ).doWork()
+        }
+        assertEquals(1, fetcher.calls)
+    }
+
+    @Test
+    fun `a blocklist fetch failure does not change the renewal outcome`() = runBlocking {
+        val now = 1_000_000L
+        val fetcher = CountingFetcher(RelayApiResult.Error(500, "internal"))
+        val renewer = FakeRenewer(mtlsResult = RenewalResult.Success)
+        val worker = buildWorker(
+            renewer = renewer,
+            store = FakeCertificateStore(expiry = now + 5 * MS_PER_DAY),
+            auth = RecordingAuthProvider(null),
+            clock = { now },
+            blocklist = newBlocklist(fetcher) { now }
+        )
+
+        assertEquals(Result.success(), worker.doWork())
+        assertEquals(1, fetcher.calls)
+        assertTrue("renewal still runs", renewer.mtlsAttempted)
+    }
+
     private fun buildWorker(
         renewer: CertRenewer,
         store: CertificateStore,
         auth: RenewalAuthProvider,
         clock: () -> Long,
-        onReschedule: (Long) -> Unit = {}
+        onReschedule: (Long) -> Unit = {},
+        blocklist: ProviderBlocklist? = null
     ): CertRenewalWorker {
         val worker = TestListenableWorkerBuilder<CertRenewalWorker>(context).build()
         worker.renewer = renewer
@@ -402,6 +488,7 @@ class CertRenewalWorkerTest {
         worker.rescheduleWithDelay = onReschedule
         worker.renewalWindowDays = CertRenewalWorker.DEFAULT_RENEWAL_WINDOW_DAYS
         worker.preferences = renewalPrefs
+        worker.providerBlocklist = blocklist
         return worker
     }
 }

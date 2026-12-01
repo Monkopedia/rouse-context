@@ -3,6 +3,7 @@ package com.rousecontext.tunnel
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.client.request.get
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
@@ -22,7 +23,7 @@ class RelayApiClient(
     private val baseUrl: String,
     private val httpClient: HttpClient = createDefaultClient(),
     private val subdomainPrefix: String? = null
-) {
+) : ProviderBlocklistFetcher {
 
     /**
      * Reserve a subdomain (single-word-preferred, per issue #92) before
@@ -254,6 +255,14 @@ class RelayApiClient(
             )
         }
     }
+
+    /**
+     * Download the whole third-party provider blocklist (#852). A bare GET with
+     * no query and no body: the list is checked locally by [ProviderBlocklist],
+     * so the request carries nothing about the apps installed on the phone.
+     */
+    override suspend fun fetchProviderBlocklist(): RelayApiResult<ProviderBlocklistResponse> =
+        executeRequest { httpClient.get("$baseUrl/provider-blocklist") }
 
     private fun base64(bytes: ByteArray): String =
         java.util.Base64.getEncoder().encodeToString(bytes)

@@ -25,6 +25,8 @@ pub struct RelayConfig {
     pub acme: AcmeConfig,
     pub device_ca: DeviceCaConfig,
     pub github: GitHubConfig,
+    /// Third-party provider signing-certificate blocklist (issue #852).
+    pub provider_blocklist: ProviderBlocklistConfig,
     /// Known integration names. Each device gets a per-integration secret
     /// in the format `{adjective}-{integration}`.
     pub integrations: Vec<String>,
@@ -41,6 +43,7 @@ impl Default for RelayConfig {
             acme: AcmeConfig::default(),
             device_ca: DeviceCaConfig::default(),
             github: GitHubConfig::default(),
+            provider_blocklist: ProviderBlocklistConfig::default(),
             integrations: default_integrations(),
         }
     }
@@ -86,6 +89,27 @@ impl GitHubConfig {
         match std::env::var(&self.token_env) {
             Ok(v) if !v.is_empty() => Some(v),
             _ => None,
+        }
+    }
+}
+
+/// Where `GET /provider-blocklist` reads its list from (issue #852).
+///
+/// The file is hand-edited TOML; see [`crate::provider_blocklist`] for the
+/// format. It is re-read on every request, so an edit takes effect without a
+/// restart. A missing file (or an empty `path`) serves an empty list.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ProviderBlocklistConfig {
+    /// Path to the blocklist file. Default:
+    /// `/etc/rouse-relay/provider-blocklist.toml`.
+    pub path: String,
+}
+
+impl Default for ProviderBlocklistConfig {
+    fn default() -> Self {
+        Self {
+            path: "/etc/rouse-relay/provider-blocklist.toml".to_string(),
         }
     }
 }

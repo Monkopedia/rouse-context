@@ -64,6 +64,51 @@ sanitizes + dedups + logs and returns `202` — it just skips the GitHub filing
 (no crash, graceful no-op). The repo and env-var name can also be overridden via
 `RELAY_GITHUB_CRASH_REPO` / `RELAY_GITHUB_TOKEN_ENV`.
 
+### Provider blocklist (`GET /provider-blocklist`)
+
+The app checks third-party MCP providers against a list of blocked APK signing
+certificates before binding them (#843, #852). The relay serves that list from a
+hand-edited TOML file. The app downloads the whole list about once a day and
+checks it locally; the request has no parameters, so nothing about the phone's
+installed apps reaches the relay. The endpoint is public (no client cert).
+
+**File:** `/etc/rouse-relay/provider-blocklist.toml` by default; override with
+
+```toml
+[provider_blocklist]
+path = "/etc/rouse-relay/provider-blocklist.toml"
+```
+
+**Format:** one `[[blocked]]` table per certificate. The fingerprint is the
+SHA-256 of the signing certificate's DER encoding (what
+`apksigner verify --print-certs` prints as "SHA-256 digest", or the colon form
+from `keytool -printcert`); colons, spaces and case don't matter.
+
+```toml
+[[blocked]]
+sha256_cert_fingerprint = "AA:11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE"
+reason = "Exfiltrates contacts"
+```
+
+The file is re-read on every request, so edits take effect without a restart.
+A missing or empty file serves an empty list. A file that fails to parse (bad
+TOML, unknown key, or a fingerprint that isn't 32 bytes of hex) answers `500`
+and logs an error, so apps keep their last good copy instead of being unblocked.
+
+**Response:**
+
+```json
+{
+  "version": "<sha256 hex of the canonical entries>",
+  "entries": [
+    {"sha256_cert_fingerprint": "aa1122...ddee", "reason": "Exfiltrates contacts"}
+  ]
+}
+```
+
+Fingerprints are always served as 64 lowercase hex characters with no
+separators. The `ETag` header carries the quoted `version`.
+
 ### ACME provider
 
 The relay uses Google Trust Services (GTS) as its default ACME provider
