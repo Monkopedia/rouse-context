@@ -5,6 +5,7 @@ import android.service.notification.StatusBarNotification
 import android.util.Log
 import androidx.annotation.VisibleForTesting
 import com.rousecontext.notifications.FieldEncryptor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -106,6 +107,8 @@ class NotificationCaptureService : NotificationListenerService() {
                     category = category,
                     ongoing = ongoing
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // Never log title/text: only the failure type.
                 Log.w(TAG, "Dropping notification: encryption failed (${e.javaClass.name})")
@@ -113,6 +116,8 @@ class NotificationCaptureService : NotificationListenerService() {
             }
             try {
                 dao.insert(record)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Best-effort persistence - don't crash the listener service
             }
