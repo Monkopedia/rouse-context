@@ -2,12 +2,14 @@ package com.rousecontext.work
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import com.rousecontext.mcp.core.ProviderRegistry
+import com.rousecontext.notifications.FgsLimitNotifier
 
 /**
  * Flavor-agnostic handler for an incoming wake/renew push payload.
@@ -23,10 +25,21 @@ import com.rousecontext.mcp.core.ProviderRegistry
  *
  * Wake/renew requests are silently ignored when no integrations are enabled,
  * avoiding unnecessary foreground-service starts and ACME cert quota usage.
+ *
+ * A wake that arrives once Rouse's own `dataSync` budget ([DataSyncBudget]) is
+ * spent does not start the service at all (#826): it posts the existing
+ * "paused" notification, the same one shown when Android itself refuses the
+ * start. This is the only production caller of `startForegroundService`, so it
+ * is the one place the check is needed.
  */
 class WakeDispatcher(
     private val context: Context,
     private val providerRegistry: ProviderRegistry,
+    private val budget: DataSyncBudget,
+    private val fgsTypeSelector: FgsTypeSelector,
+    private val onBudgetExhausted: (
+        Context
+    ) -> Unit = FgsLimitNotifier::postLimitReachedNotification,
     private val registryReadyTimeoutMs: Long = REGISTRY_READY_TIMEOUT_MS
 ) {
 
@@ -70,6 +83,12 @@ class WakeDispatcher(
     }
 
     private fun startTunnelService() {
+        val fgsType = fgsTypeSelector.foregroundServiceType()
+        if (DataSyncBudget.isTimeLimited(fgsType, Build.VERSION.SDK_INT) && !budget.canStart()) {
+            Log.w(TAG, "Ignoring wake: dataSync budget spent (${budget.usedMs()}ms used)")
+            onBudgetExhausted(context)
+            return
+        }
         val intent = Intent(context, TunnelForegroundService::class.java)
         ContextCompat.startForegroundService(context, intent)
     }

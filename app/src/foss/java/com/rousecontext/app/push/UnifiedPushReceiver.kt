@@ -7,6 +7,8 @@ import android.util.Log
 import androidx.annotation.VisibleForTesting
 import com.rousecontext.app.delivery.UnifiedPushBackgroundDelivery
 import com.rousecontext.mcp.core.ProviderRegistry
+import com.rousecontext.work.DataSyncBudget
+import com.rousecontext.work.FgsTypeSelector
 import com.rousecontext.work.WakeDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +58,8 @@ open class UnifiedPushReceiver :
     KoinComponent {
 
     private val providerRegistry: ProviderRegistry by inject()
+    private val dataSyncBudget: DataSyncBudget by inject()
+    private val fgsTypeSelector: FgsTypeSelector by inject()
     private val delivery: UnifiedPushBackgroundDelivery by inject()
     private val appScope: CoroutineScope by inject(named("appScope"))
 
@@ -108,7 +112,12 @@ open class UnifiedPushReceiver :
     override fun onMessage(context: Context, message: ByteArray, instance: String) {
         val data = UnifiedPushPayload.parse(message)
         Log.d(TAG, "UnifiedPush message received: type=${data["type"]}")
-        WakeDispatcher(context, providerRegistry).dispatch(data)
+        WakeDispatcher(
+            context = context,
+            providerRegistry = providerRegistry,
+            budget = dataSyncBudget,
+            fgsTypeSelector = fgsTypeSelector
+        ).dispatch(data)
     }
 
     override fun onNewEndpoint(context: Context, endpoint: String, instance: String) {

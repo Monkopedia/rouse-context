@@ -5,34 +5,36 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 /**
- * In-memory, synchronously-readable mirror of the persisted
+ * Synchronously-readable view of the persisted
  * [AppStatePreferences.ignoreDailyTimeLimit] flag.
  *
  * [TunnelForegroundService][com.rousecontext.work.TunnelForegroundService] must
  * decide its foreground-service type synchronously inside `onCreate`/
  * `startForeground` (the call must be the first non-trivial work, with no
- * suspension). DataStore reads are async, so we collect the flag on the
- * long-lived app scope into a [Volatile] field and expose a non-suspending
- * [isEnabled].
+ * suspension). DataStore reads are async, so the initial value comes from
+ * [AppStatePreferences.ignoreDailyTimeLimitSnapshot], a SharedPreferences
+ * mirror, and the DataStore flow is then collected on the long-lived app scope
+ * to track changes and keep that mirror seeded.
  *
- * The "ignore daily time limit" use case is a legitimately long, *active* day,
- * during which the process is warm and this cache is populated; the brief
- * cold-start window where the cache still holds its `false` default before the
- * first emission is harmless (the service simply starts as `dataSync`, as it
- * always did).
+ * Before #826 the initial value was a hard `false` until DataStore's first
+ * emission. A push-woken cold start (the common case) reads the type in that
+ * window, so an opted-in user ran every such session as `dataSync`, under the
+ * 6h cap they had opted out of.
  */
 class IgnoreDailyTimeLimitState(
-    appStatePreferences: AppStatePreferences,
+    private val appStatePreferences: AppStatePreferences,
     appScope: CoroutineScope
 ) {
 
     @Volatile
-    private var enabled: Boolean = false
+    private var enabled: Boolean = appStatePreferences.ignoreDailyTimeLimitSnapshot()
 
     init {
         appScope.launch {
             appStatePreferences.observeIgnoreDailyTimeLimit().collect { value ->
                 enabled = value
+                // Seeds the mirror for installs that set the flag before it existed.
+                appStatePreferences.mirrorIgnoreDailyTimeLimit(value)
             }
         }
     }

@@ -93,7 +93,30 @@ class AppStatePreferences(private val context: Context) {
         dataStore.edit { prefs ->
             prefs[KEY_IGNORE_DAILY_TIME_LIMIT] = value
         }
+        mirrorIgnoreDailyTimeLimit(value)
     }
+
+    /**
+     * Synchronous read of [ignoreDailyTimeLimit] for the foreground-service
+     * type decision, which happens in `onCreate` where nothing may suspend
+     * (#826). Backed by a SharedPreferences mirror that [setIgnoreDailyTimeLimit]
+     * writes and that [com.rousecontext.app.work.IgnoreDailyTimeLimitState]
+     * re-seeds from DataStore, so a cold, push-woken process sees the stored
+     * value instead of a default. DataStore stays the source of truth.
+     */
+    fun ignoreDailyTimeLimitSnapshot(): Boolean =
+        syncMirror.getBoolean(KEY_IGNORE_DAILY_TIME_LIMIT.name, false)
+
+    /** Bring the synchronous mirror in line with [value] (a no-op when equal). */
+    fun mirrorIgnoreDailyTimeLimit(value: Boolean) {
+        val key = KEY_IGNORE_DAILY_TIME_LIMIT.name
+        if (!syncMirror.contains(key) || syncMirror.getBoolean(key, false) != value) {
+            syncMirror.edit().putBoolean(key, value).apply()
+        }
+    }
+
+    private val syncMirror
+        get() = context.getSharedPreferences(SYNC_MIRROR_FILE, Context.MODE_PRIVATE)
 
     /**
      * Whether the user has turned crash reporting ON. Default OFF: on the FOSS
@@ -152,10 +175,14 @@ class AppStatePreferences(private val context: Context) {
             prefs.remove(KEY_CRASH_REPORTING_OPT_IN)
             prefs.remove(KEY_CRASH_REPORTING_CONSENT_ASKED)
         }
+        syncMirror.edit().clear().commit()
     }
 
     companion object {
         const val DEFAULT_INTERVAL_HOURS = 12
+
+        /** SharedPreferences file holding synchronously-readable mirrors (#826). */
+        private const val SYNC_MIRROR_FILE = "app_state_sync_mirror"
 
         /** Default idle timeout in minutes. Mirrors the historical `IDLE_TIMEOUT_MS` (5 min). */
         const val DEFAULT_IDLE_TIMEOUT_MINUTES = 5

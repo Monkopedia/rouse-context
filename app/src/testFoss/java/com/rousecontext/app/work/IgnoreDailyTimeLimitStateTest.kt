@@ -49,4 +49,28 @@ class IgnoreDailyTimeLimitStateTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun `cold start reads a persisted ON synchronously before DataStore emits`() = runBlocking {
+        // A previous process stored ON.
+        prefs.setIgnoreDailyTimeLimit(true)
+
+        // New process, FCM/UnifiedPush cold wake: the service reads the flag in
+        // onCreate before the app-scope collector has produced anything. A
+        // cancelled scope models "DataStore has not emitted yet" exactly (#826).
+        val notYetCollecting = CoroutineScope(Job().apply { cancel() })
+        val state = IgnoreDailyTimeLimitState(prefs, notYetCollecting)
+
+        assertTrue("persisted ON must be visible synchronously at service start", state.isEnabled())
+    }
+
+    @Test
+    fun `cold start after turning the flag OFF reads OFF`() = runBlocking {
+        prefs.setIgnoreDailyTimeLimit(true)
+        prefs.setIgnoreDailyTimeLimit(false)
+
+        val state = IgnoreDailyTimeLimitState(prefs, CoroutineScope(Job().apply { cancel() }))
+
+        assertFalse(state.isEnabled())
+    }
 }

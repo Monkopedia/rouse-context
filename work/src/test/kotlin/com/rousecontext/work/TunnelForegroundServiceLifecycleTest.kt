@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -62,6 +63,16 @@ class TunnelForegroundServiceLifecycleTest {
     private lateinit var idleTimeoutManager: IdleTimeoutManager
     private lateinit var providerRegistry: ProviderRegistry
 
+    /** FGS type the service is bound to start as (#826 tests flip it to specialUse). */
+    private var fgsType: Int = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+
+    /** Persisted budget record; a test pre-loads it to put the budget near its end. */
+    private val budgetStore = InMemoryBudgetStore()
+    private lateinit var budget: DataSyncBudget
+
+    /** Breadcrumbs the service hands to the crash reporter. */
+    private val crashLogs = mutableListOf<String>()
+
     @Before
     fun setUp() {
         fakeTunnelClient = FakeTunnelClient()
@@ -88,6 +99,14 @@ class TunnelForegroundServiceLifecycleTest {
         mockkObject(NotificationChannels)
         every { NotificationChannels.createAll(any()) } returns Unit
 
+        budget = DataSyncBudget(
+            store = budgetStore,
+            clock = RobolectricBudgetClock,
+            limitMs = BUDGET_LIMIT_MS,
+            marginMs = BUDGET_MARGIN_MS,
+            checkpointIntervalMs = BUDGET_CHECKPOINT_MS
+        )
+
         runCatching { stopKoin() }
         startKoinWith(fakeTunnelClient)
     }
@@ -109,7 +128,15 @@ class TunnelForegroundServiceLifecycleTest {
                     single { mockk<SessionSummaryNotifier>(relaxed = true) }
                     single { mockk<SecurityCheckPreferences>(relaxed = true) }
                     single<String>(named("relayUrl")) { "wss://test.rousecontext.com" }
-                    single<CrashReporter> { CrashReporter.NoOp }
+                    single<CrashReporter> {
+                        object : CrashReporter {
+                            override fun logCaughtException(throwable: Throwable) = Unit
+                            override fun log(message: String) {
+                                crashLogs.add(message)
+                            }
+                            override fun setCollectionEnabled(enabled: Boolean) = Unit
+                        }
+                    }
                     // Per-connect push sync seam (issue #476). Production binds a
                     // flavor impl (FCM token push / UnifiedPush no-op); the
                     // lifecycle tests only need it to resolve.
@@ -117,11 +144,10 @@ class TunnelForegroundServiceLifecycleTest {
                     // FGS type seam: production binds a flavor impl (google
                     // dataSync constant / foss specialUse-when-opted-in). Tests
                     // only need it to resolve; dataSync is the lifecycle default.
-                    single<FgsTypeSelector> {
-                        FgsTypeSelector {
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                        }
-                    }
+                    single<FgsTypeSelector> { FgsTypeSelector { fgsType } }
+                    // Rouse's own dataSync budget (#826), in-memory so each
+                    // test controls how much of it is already spent.
+                    single { budget }
                 }
             )
         }
@@ -393,6 +419,159 @@ class TunnelForegroundServiceLifecycleTest {
         )
     }
 
+    // -- #826: onTimeout ordering, breadcrumb, and stopping before Android's limit --
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `onTimeout removes the foreground and stops before posting the paused notification`() {
+        // stopForeground(REMOVE) drops the time-limited type synchronously even
+        // if destruction is deferred; the notification is posted only after both
+        // stop calls so nothing delays them (#826).
+        val service = startConnectedService()
+        val shadow = shadowOf(service)
+        var stoppedForegroundAtNotify = false
+        var removedAtNotify = false
+        var stoppedSelfAtNotify = false
+        mockkObject(FgsLimitNotifier)
+        every { FgsLimitNotifier.postLimitReachedNotification(any()) } answers {
+            stoppedForegroundAtNotify = shadow.isForegroundStopped
+            removedAtNotify = shadow.notificationShouldRemoved
+            stoppedSelfAtNotify = shadow.isStoppedBySelf
+        }
+        try {
+            service.onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            drainMain()
+
+            verify(exactly = 1) { FgsLimitNotifier.postLimitReachedNotification(any()) }
+            assertTrue("stopForeground before the notification", stoppedForegroundAtNotify)
+            assertTrue("STOP_FOREGROUND_REMOVE, not DETACH", removedAtNotify)
+            assertTrue("stopSelf before the notification", stoppedSelfAtNotify)
+        } finally {
+            unmockkObject(FgsLimitNotifier)
+        }
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `onTimeout leaves a breadcrumb with its distance from our own budget`() {
+        mockkObject(FgsLimitNotifier)
+        every { FgsLimitNotifier.postLimitReachedNotification(any()) } returns Unit
+        try {
+            val service = startConnectedService()
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMinutes(10))
+
+            service.onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            drainMain()
+
+            val crumb = crashLogs.firstOrNull { it.contains("fgs_onTimeout") }
+            assertNotNull("onTimeout must leave a crash-report breadcrumb. Saw: $crashLogs", crumb)
+            assertTrue(
+                "breadcrumb carries the delta to our limit: $crumb",
+                "deltaToLimitMs=" in crumb!!
+            )
+            val report = budget.lastOnTimeout()
+            assertNotNull("onTimeout must be persisted", report)
+            assertTrue("used at least the 10 min that ran", report!!.usedMs >= 10 * 60_000L)
+        } finally {
+            unmockkObject(FgsLimitNotifier)
+        }
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `service stops itself at budget minus margin and posts the paused notification`() {
+        // 3 minutes of budget left before our own stop point.
+        budgetStore.record = budgetStore.record.copy(
+            totalRuntimeMs = BUDGET_LIMIT_MS - BUDGET_MARGIN_MS - 3 * 60_000L
+        )
+        mockkObject(FgsLimitNotifier)
+        every { FgsLimitNotifier.postLimitReachedNotification(any()) } returns Unit
+        try {
+            val service = startConnectedService()
+
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMinutes(2))
+            assertTrue("not yet at the early-stop point", !shadowOf(service).isStoppedBySelf)
+
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMinutes(2))
+            assertTrue("must stop at limit - margin", shadowOf(service).isStoppedBySelf)
+            assertTrue("foreground removed", shadowOf(service).isForegroundStopped)
+            assertTrue("no reconnect after the budget stop", service.intentionalDisconnect)
+            verify(exactly = 1) { FgsLimitNotifier.postLimitReachedNotification(any()) }
+            assertTrue("budget closed: nothing left", !budget.canStart())
+        } finally {
+            unmockkObject(FgsLimitNotifier)
+        }
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `service started with the budget spent stops right after startForeground`() {
+        budgetStore.record = budgetStore.record.copy(totalRuntimeMs = BUDGET_LIMIT_MS)
+        mockkObject(FgsLimitNotifier)
+        every { FgsLimitNotifier.postLimitReachedNotification(any()) } returns Unit
+        try {
+            val controller = Robolectric.buildService(TunnelForegroundService::class.java)
+            val service = controller.get()
+            controller.create()
+            drainMain()
+
+            // startForeground still happened first (a startForegroundService()
+            // start must call it), then the budget check stopped the service.
+            assertEquals(
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                service.foregroundServiceType
+            )
+            assertTrue(shadowOf(service).isForegroundStopped)
+            assertTrue(shadowOf(service).isStoppedBySelf)
+            verify(exactly = 1) { FgsLimitNotifier.postLimitReachedNotification(any()) }
+
+            // The start command queued behind onCreate must not connect.
+            controller.startCommand(0, 1)
+            drainMain()
+            assertEquals(
+                "no relay connect after a time-limit stop",
+                0,
+                fakeTunnelClient.connectCount
+            )
+        } finally {
+            unmockkObject(FgsLimitNotifier)
+        }
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `specialUse service is not stopped by the dataSync budget`() {
+        fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        budgetStore.record = budgetStore.record.copy(totalRuntimeMs = BUDGET_LIMIT_MS)
+        mockkObject(FgsLimitNotifier)
+        every { FgsLimitNotifier.postLimitReachedNotification(any()) } returns Unit
+        try {
+            val service = startConnectedService()
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMinutes(30))
+
+            assertTrue(
+                "specialUse has no cap to stop early for",
+                !shadowOf(service).isStoppedBySelf
+            )
+            verify(exactly = 0) { FgsLimitNotifier.postLimitReachedNotification(any()) }
+        } finally {
+            unmockkObject(FgsLimitNotifier)
+        }
+    }
+
+    private fun startConnectedService(): TunnelForegroundService {
+        fakeTunnelClient.stateFlow.value = TunnelState.DISCONNECTED
+        val controller = Robolectric.buildService(TunnelForegroundService::class.java)
+        val service = controller.get()
+        controller.create()
+        drainMain()
+        controller.startCommand(0, 1)
+        drainMain()
+        fakeTunnelClient.stateFlow.value = TunnelState.CONNECTED
+        drainMain()
+        return service
+    }
+
     // -- Helpers --
 
     /** Process all pending tasks on the main looper so lifecycleScope coroutines run. */
@@ -501,6 +680,21 @@ class TunnelForegroundServiceLifecycleTest {
         }
     }
 
+    private class InMemoryBudgetStore : DataSyncBudgetStore {
+        var record = DataSyncBudgetRecord()
+        override fun load(): DataSyncBudgetRecord = record
+        override fun save(record: DataSyncBudgetRecord) {
+            this.record = record
+        }
+    }
+
+    /** Robolectric shadows SystemClock, so looper idleFor() advances this clock. */
+    private object RobolectricBudgetClock : DataSyncBudgetClock {
+        override fun uptimeMs(): Long = android.os.SystemClock.uptimeMillis()
+        override fun elapsedRealtimeMs(): Long = android.os.SystemClock.elapsedRealtime()
+        override fun bootCount(): Int? = null
+    }
+
     private class FakeWakeLockHandle : WakeLockHandle {
         override var isHeld: Boolean = false
         override fun acquire() {
@@ -509,5 +703,11 @@ class TunnelForegroundServiceLifecycleTest {
         override fun release() {
             isHeld = false
         }
+    }
+
+    private companion object {
+        const val BUDGET_LIMIT_MS = 6 * 60 * 60_000L
+        const val BUDGET_MARGIN_MS = 5 * 60_000L
+        const val BUDGET_CHECKPOINT_MS = 60_000L
     }
 }
