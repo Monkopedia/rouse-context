@@ -115,6 +115,9 @@ val coveredProjects = listOf(
     ":notifications",
     ":work",
     ":integrations",
+    // Third-party provider library (#849). `:sample-provider` is a test
+    // fixture app, deliberately not covered.
+    ":provider",
 )
 
 dependencies {

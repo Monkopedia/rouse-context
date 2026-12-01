@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Rouse Sample Provider</string>
+    <string name="provider_name">Sample Provider</string>
+    <string name="provider_description">A test app that exposes deliberately awkward MCP tools (slow, huge, failing, hanging, crashing) to exercise Rouse Context\'s third-party provider support.</string>
+    <string name="main_text">This is the Rouse Context sample MCP provider.\n\nIt is a test app, not a product. Install Rouse Context, then enable \"Sample Provider\" from Add Integration to reach these tools:\n\n• echo: returns your text\n• slow_count: counts for N seconds with progress\n• get_image: a generated PNG\n• read_big_text: ranged reads over ~10 MB of text\n• fail: returns a tool error\n• hang: never returns until cancelled\n• oversize: a response over 4 MB\n• crash: kills this app mid-call\n\nThere is nothing to configure here.</string>
+    <!-- Declared per-tool response limits ("tool=bytes"; "*" is the default). -->
+    <string-array name="tool_limits" translatable="false">
+        <item>*=1048576</item>
+        <item>read_big_text=1048576</item>
+        <item>get_image=2097152</item>
+        <item>oversize=4194304</item>
+    </string-array>
+</resources>

@@ -401,4 +401,4 @@ When the relay returns `rate_limited` for cert issuance: notification "Certifica
 
 ## Still Needs Design
 
-- **Third-party provider discovery** — bound-service intent filter, verification, trust UI. Not v1.
+- **Third-party provider discovery** — bound-service intent filter, verification, trust UI. In progress: see [third-party-providers.md](third-party-providers.md) (#843).
