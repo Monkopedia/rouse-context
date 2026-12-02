@@ -109,9 +109,11 @@ The provider's own uid is always trusted. Its UI and its instrumentation tests d
 | Key | SHA-256 | Source |
 |---|---|---|
 | Release (FOSS APK, F-Droid, and the Google build's upload key) | `7cc8d2d568eb3d20a5e190e77baa97b3bde80782dd2576f29088a16c4ce47850` | `apksigner verify --print-certs` on the published v1.0.15 `-foss.apk` and `-google.apk` |
-| Debug (`com.rousecontext.debug`), **debug builds of the library only** | `66b58631fcbbe06258e4caafca7b5251ea04eb7126901618ba586c9277dc4eb5` | `keytool -list` (read-only) on `.signing/debug.keystore`. It lives in `provider/src/debug/.../VariantPins.kt`. The release variant is empty, so the published artifact trusts only the release and Play keys (owner decision, 2026-12-02). A provider's debug build therefore accepts debug Rouse, and its release build does not. CI greps the release AAR and the sources jar for this fingerprint, using the debug AAR as a positive control. |
+| Debug (`com.rousecontext.debug`), **debug builds of the library only** | `66b58631fcbbe06258e4caafca7b5251ea04eb7126901618ba586c9277dc4eb5` | `keytool -list` (read-only) on `.signing/debug.keystore`. It lives in `provider/src/debug/.../VariantPins.kt`. The release variant is empty, so the published artifact trusts only the release and Play keys (owner decision, 2026-12-02). Only `:provider`'s own debug variant pins it, as used by in-repo consumers like `:sample-provider`. Third-party providers consume the published release variant in all their build types, so they accept only release or Play Rouse. CI greps the release AAR and the sources jar for this fingerprint, using the debug AAR as a positive control. |
 | Google Play app signing (builds installed from Play) | `331e0482dd6893077fa1bf01d61977b94adf839d7ffc0cce14105a09384703b1` | Play Console > App integrity > App signing. The same page lists the upload key as the release key above. |
 
+
+**Provider authors testing against debug Rouse.** The published library (`com.rousecontext:provider`) is release-only: Gradle resolves it to the release variant in every one of your build types, so even your debug build refuses a debug-signed Rouse (`com.rousecontext.debug`). To test against debug Rouse, build `:provider` from this repository in its debug variant and depend on that, as `:sample-provider` does with `implementation(project(":provider"))`. Otherwise, test against a release or Play-installed Rouse.
 
 How the library reads and checks the signer:
 
