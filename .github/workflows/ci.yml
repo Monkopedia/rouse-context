@@ -320,9 +320,11 @@ jobs:
           unzip -q -o "$release_aar" -d "$release_dir"
           unzip -q -o "$release_dir/classes.jar" -d "$release_dir/classes"
           # AGP writes each source file into the sources jar twice (same data,
-          # two directory entries), which unzip >= 6.0-28 flags as a "zip
-          # bomb". The archive is our own build output, so extract it anyway.
-          UNZIP_DISABLE_ZIPBOMB_DETECTION=TRUE unzip -q -o "$sources_jar" -d "$sources_dir"
+          # two directory entries), which unzip rejects as a possible "zip
+          # bomb" (and the runner's unzip ignores the opt-out variable). The
+          # JDK's `jar` extracts it as-is.
+          sources_abs=$(realpath "$sources_jar")
+          (cd "$sources_dir" && jar xf "$sources_abs")
           if ! grep -rqa "$debug_fp" "$debug_dir/classes"; then
             echo "ERROR: positive control failed: debug fingerprint not found in $debug_aar" >&2
             exit 1
