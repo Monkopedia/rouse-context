@@ -24,12 +24,10 @@ class PinnedSigningKeysTest {
     }
 
     @Test
-    fun `the pinned set contains release, debug and Play app-signing keys`() {
+    fun `every build pins the release and Play app-signing keys`() {
         val pinned = McpProviderContract.ROUSE_SIGNING_CERT_SHA256
         assertTrue(McpProviderContract.ROUSE_RELEASE_CERT_SHA256 in pinned)
-        assertTrue(McpProviderContract.ROUSE_DEBUG_CERT_SHA256 in pinned)
         assertTrue(McpProviderContract.ROUSE_PLAY_APP_SIGNING_CERT_SHA256 in pinned)
-        assertEquals(3, pinned.size)
     }
 
     @Test

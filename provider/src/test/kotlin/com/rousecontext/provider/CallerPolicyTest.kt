@@ -13,7 +13,7 @@ class CallerPolicyTest {
         isSignatureLevel = true
     )
     private val releaseKey = McpProviderContract.ROUSE_RELEASE_CERT_SHA256
-    private val debugKey = McpProviderContract.ROUSE_DEBUG_CERT_SHA256
+    private val playKey = McpProviderContract.ROUSE_PLAY_APP_SIGNING_CERT_SHA256
     private val strangerKey = "00".repeat(32)
 
     private fun trusted(
@@ -37,12 +37,18 @@ class CallerPolicyTest {
     }
 
     @Test
-    fun `the debug build of Rouse signed with the pinned debug key is trusted`() {
+    fun `Rouse installed from Play, signed with the pinned app-signing key, is trusted`() {
+        assertTrue(trusted(signing = SigningCerts(listOf(playKey), hasMultipleSigners = false)))
+    }
+
+    @Test
+    fun `the debug package signed with a key pinned in this build is trusted`() {
+        // Variant-agnostic: whichever keys this build pins, a pinned one works
+        // for the debug package name too. Debug-key specifics are in testDebug.
         assertTrue(
             trusted(
                 definition = PermissionDefinition("com.rousecontext.debug", true),
-                callerPackages = listOf("com.rousecontext.debug"),
-                signing = SigningCerts(listOf(debugKey), hasMultipleSigners = false)
+                callerPackages = listOf("com.rousecontext.debug")
             )
         )
     }
@@ -89,7 +95,7 @@ class CallerPolicyTest {
     @Test
     fun `multiple signers are trusted only if every signer is pinned`() {
         assertFalse(trusted(signing = SigningCerts(listOf(releaseKey, strangerKey), true)))
-        assertTrue(trusted(signing = SigningCerts(listOf(releaseKey, debugKey), true)))
+        assertTrue(trusted(signing = SigningCerts(listOf(releaseKey, playKey), true)))
     }
 
     @Test

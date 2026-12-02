@@ -294,6 +294,45 @@ jobs:
         # on-device test that drives a real socketpair through connect(). Like
         # `:device-tests`, that test needs a device and is not run here.
         run: ./gradlew :sample-provider:assembleDebug :sample-provider:assembleDebugAndroidTest
+      - name: "Published provider library does not pin the debug key (issue #849)"
+        # Owner decision on #855: the Rouse DEBUG signing-cert pin lives only in
+        # `:provider`'s debug source set. The release variant's own unit tests
+        # assert its pinned set, and this reads the built release artifacts
+        # (AAR classes and the sources jar that would be published) for the
+        # fingerprint. Positive control first (the #579 pattern): the debug AAR
+        # MUST contain it, or the grep below could pass by matching nothing.
+        run: |
+          set -euo pipefail
+          ./gradlew :provider:testReleaseUnitTest :provider:assembleDebug :provider:assembleRelease :provider:releaseSourcesJar
+          debug_fp=66b58631fcbbe06258e4caafca7b5251ea04eb7126901618ba586c9277dc4eb5
+          debug_aar=provider/build/outputs/aar/provider-debug.aar
+          release_aar=provider/build/outputs/aar/provider-release.aar
+          sources_jar=$(find provider/build/libs -name '*-sources.jar' -print -quit)
+          if [[ -z "$sources_jar" ]]; then
+            echo "ERROR: release sources jar not found under provider/build/libs" >&2
+            exit 1
+          fi
+          debug_dir=$(mktemp -d)
+          release_dir=$(mktemp -d)
+          sources_dir=$(mktemp -d)
+          unzip -q -o "$debug_aar" classes.jar -d "$debug_dir"
+          unzip -q -o "$debug_dir/classes.jar" -d "$debug_dir/classes"
+          unzip -q -o "$release_aar" -d "$release_dir"
+          unzip -q -o "$release_dir/classes.jar" -d "$release_dir/classes"
+          # AGP writes each source file into the sources jar twice (same data,
+          # two directory entries), which unzip >= 6.0-28 flags as a "zip
+          # bomb". The archive is our own build output, so extract it anyway.
+          UNZIP_DISABLE_ZIPBOMB_DETECTION=TRUE unzip -q -o "$sources_jar" -d "$sources_dir"
+          if ! grep -rqa "$debug_fp" "$debug_dir/classes"; then
+            echo "ERROR: positive control failed: debug fingerprint not found in $debug_aar" >&2
+            exit 1
+          fi
+          echo "OK: positive control: $debug_aar pins the debug key"
+          if grep -rqa "$debug_fp" "$release_dir" "$sources_dir"; then
+            echo "ERROR: the debug signing-cert fingerprint is in the release provider artifacts" >&2
+            exit 1
+          fi
+          echo "OK: no debug fingerprint in $release_aar or $sources_jar"
       - name: "FOSS APK does not contain the sample provider (issue #849)"
         # The sample provider must never ship inside Rouse Context. It is not a
         # dependency of `:app`; this reads the APK built above to prove it.

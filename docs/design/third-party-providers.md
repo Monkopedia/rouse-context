@@ -109,7 +109,7 @@ The provider's own uid is always trusted. Its UI and its instrumentation tests d
 | Key | SHA-256 | Source |
 |---|---|---|
 | Release (FOSS APK, F-Droid, and the Google build's upload key) | `7cc8d2d568eb3d20a5e190e77baa97b3bde80782dd2576f29088a16c4ce47850` | `apksigner verify --print-certs` on the published v1.0.15 `-foss.apk` and `-google.apk` |
-| Debug (`com.rousecontext.debug`) | `66b58631fcbbe06258e4caafca7b5251ea04eb7126901618ba586c9277dc4eb5` | `keytool -list` (read-only) on `.signing/debug.keystore` |
+| Debug (`com.rousecontext.debug`), **debug builds of the library only** | `66b58631fcbbe06258e4caafca7b5251ea04eb7126901618ba586c9277dc4eb5` | `keytool -list` (read-only) on `.signing/debug.keystore`. It lives in `provider/src/debug/.../VariantPins.kt`. The release variant is empty, so the published artifact trusts only the release and Play keys (owner decision, 2026-12-02). A provider's debug build therefore accepts debug Rouse, and its release build does not. CI greps the release AAR and the sources jar for this fingerprint, using the debug AAR as a positive control. |
 | Google Play app signing (builds installed from Play) | `331e0482dd6893077fa1bf01d61977b94adf839d7ffc0cce14105a09384703b1` | Play Console > App integrity > App signing. The same page lists the upload key as the release key above. |
 
 
@@ -123,6 +123,7 @@ How the library reads and checks the signer:
 **Rotating a key:**
 
 - A rotation done with an APK Signature Scheme v3 lineage that starts from a pinned key keeps working with no library change, because the pinned key stays in the proven history.
+- That same property cuts the other way. A key Rouse has rotated **away from** stays trusted until a library release drops its pin, because the old key still appears in the history of anything it signed. So retiring a compromised key means a library release, and providers then have to adopt it.
 - Any other new key needs its fingerprint added to the set and a new release of the provider library. Providers then have to pick that release up before they will accept the re-keyed Rouse.
 - This applies to the Play key too, if Google ever rotates it.
 

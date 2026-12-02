@@ -47,10 +47,6 @@ object McpProviderContract {
     const val ROUSE_RELEASE_CERT_SHA256: String =
         "7cc8d2d568eb3d20a5e190e77baa97b3bde80782dd2576f29088a16c4ce47850"
 
-    /** SHA-256 of the certificate that signs Rouse Context debug builds. */
-    const val ROUSE_DEBUG_CERT_SHA256: String =
-        "66b58631fcbbe06258e4caafca7b5251ea04eb7126901618ba586c9277dc4eb5"
-
     /**
      * SHA-256 of Google Play's app-signing certificate for `com.rousecontext`:
      * builds installed from Play are re-signed with it, not the upload key.
@@ -62,7 +58,10 @@ object McpProviderContract {
         "331e0482dd6893077fa1bf01d61977b94adf839d7ffc0cce14105a09384703b1"
 
     /**
-     * Rouse's pinned signing certificates (lowercase hex SHA-256). A caller of
+     * Rouse's pinned signing certificates (lowercase hex SHA-256): the release
+     * and Play app-signing keys, plus, in DEBUG builds of this library only, the
+     * Rouse debug key (see `src/debug/.../VariantPins.kt`; the published release
+     * artifact never contains it). A caller of
      * [IMcpProvider.connect] must be signed by one of these, in addition to
      * holding [PERMISSION_BIND_MCP_PROVIDER]. Rotating a Rouse key WITHOUT a v3
      * signing lineage from a pinned key requires a new library release; see
@@ -70,9 +69,8 @@ object McpProviderContract {
      */
     val ROUSE_SIGNING_CERT_SHA256: Set<String> = setOf(
         ROUSE_RELEASE_CERT_SHA256,
-        ROUSE_DEBUG_CERT_SHA256,
         ROUSE_PLAY_APP_SIGNING_CERT_SHA256
-    )
+    ) + VariantPins.EXTRA_SIGNING_CERT_SHA256
 
     // ---- <meta-data> keys on the provider's <service> element ----
 
