@@ -25,6 +25,17 @@
             </intent-filter>
         </receiver>
         <!--
+          Debug-only: shortens Rouse's own dataSync budget (#826) for on-device
+          repros. See DebugDataSyncBudgetReceiver for the adb command.
+        -->
+        <receiver
+            android:name=".debug.DebugDataSyncBudgetReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.rousecontext.debug.SET_DATASYNC_BUDGET" />
+            </intent-filter>
+        </receiver>
+        <!--
           Debug-only: fires the production "Security Alert" notification on
           demand so maintainers can screenshot it for the user-facing docs.
           See DebugSecurityAlertReceiver for the adb command.

@@ -1,6 +1,7 @@
 package com.rousecontext.app.di
 
 import android.app.NotificationManager
+import android.content.Context
 import android.os.PowerManager
 import android.util.Log
 import com.rousecontext.api.IntegrationStateStore
@@ -99,6 +100,7 @@ import com.rousecontext.tunnel.SelfCertVerifier
 import com.rousecontext.tunnel.TunnelClient
 import com.rousecontext.tunnel.TunnelClientImpl
 import com.rousecontext.tunnel.createMtlsRelayHttpClient
+import com.rousecontext.work.AndroidDataSyncBudgetClock
 import com.rousecontext.work.AndroidKeystoreSigner
 import com.rousecontext.work.CertRenewalFlowRenewer
 import com.rousecontext.work.CertRenewalPreferences
@@ -106,6 +108,7 @@ import com.rousecontext.work.CertRenewalWorker
 import com.rousecontext.work.CertRenewer
 import com.rousecontext.work.CtLogMonitorSource
 import com.rousecontext.work.DataStoreSpuriousWakeRecorder
+import com.rousecontext.work.DataSyncBudget
 import com.rousecontext.work.DeviceKeystoreSigner
 import com.rousecontext.work.FcmTokenRegistrar
 import com.rousecontext.work.IdleTimeoutManager
@@ -116,6 +119,7 @@ import com.rousecontext.work.SecurityCheckScheduler
 import com.rousecontext.work.SecurityCheckSource
 import com.rousecontext.work.SessionActivityAuditListener
 import com.rousecontext.work.SessionActivityTracker
+import com.rousecontext.work.SharedPreferencesDataSyncBudgetStore
 import com.rousecontext.work.SpuriousWakePreferences
 import com.rousecontext.work.SpuriousWakeRecorder
 import com.rousecontext.work.StoredCertVerifierSource
@@ -164,6 +168,14 @@ internal val EXPECTED_CERT_ISSUERS: Set<String> = setOf(
     "C=US, O=Let's Encrypt, CN=E8",
     "C=US, O=Let's Encrypt, CN=E9"
 )
+
+/**
+ * Debug-only overrides for the dataSync budget (#826), written by
+ * `DebugDataSyncBudgetReceiver` and read once per process. Release builds
+ * ignore them.
+ */
+internal const val DEBUG_BUDGET_LIMIT_KEY = "debug_limit_override_ms"
+internal const val DEBUG_BUDGET_MARGIN_KEY = "debug_margin_override_ms"
 
 /**
  * Root Koin module that wires all app dependencies.
@@ -632,6 +644,32 @@ val appModule = module {
             "rousecontext:tunnel"
         )
         WakelockManager(RealWakeLockHandle(wakeLock))
+    }
+
+    // Rouse's own accounting of Android's dataSync FGS limit (#826): the tunnel
+    // service stops a few minutes before the platform's limit, and wakes are
+    // refused once it is spent. Debug builds accept a shorter limit/margin
+    // (DebugDataSyncBudgetReceiver) so the path can be exercised on a device.
+    single {
+        val prefs = androidContext().getSharedPreferences(
+            DataSyncBudget.PREFS_NAME,
+            Context.MODE_PRIVATE
+        )
+        val debug = BuildConfig.DEBUG
+        DataSyncBudget(
+            store = SharedPreferencesDataSyncBudgetStore(prefs),
+            clock = AndroidDataSyncBudgetClock(androidContext()),
+            limitMs = if (debug) {
+                prefs.getLong(DEBUG_BUDGET_LIMIT_KEY, DataSyncBudget.DEFAULT_LIMIT_MS)
+            } else {
+                DataSyncBudget.DEFAULT_LIMIT_MS
+            },
+            marginMs = if (debug) {
+                prefs.getLong(DEBUG_BUDGET_MARGIN_KEY, DataSyncBudget.DEFAULT_MARGIN_MS)
+            } else {
+                DataSyncBudget.DEFAULT_MARGIN_MS
+            }
+        )
     }
 
     single<SpuriousWakeRecorder> {

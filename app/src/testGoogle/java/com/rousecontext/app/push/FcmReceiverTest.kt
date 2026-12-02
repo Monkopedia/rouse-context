@@ -1,11 +1,16 @@
 package com.rousecontext.app.push
 
 import android.app.Application
+import android.content.pm.ServiceInfo
 import androidx.test.core.app.ApplicationProvider
 import com.google.firebase.messaging.RemoteMessage
 import com.rousecontext.mcp.core.McpServerProvider
 import com.rousecontext.mcp.core.ProviderRegistry
+import com.rousecontext.work.AndroidDataSyncBudgetClock
+import com.rousecontext.work.DataSyncBudget
 import com.rousecontext.work.FcmTokenRegistrar
+import com.rousecontext.work.FgsTypeSelector
+import com.rousecontext.work.SharedPreferencesDataSyncBudgetStore
 import com.rousecontext.work.TunnelForegroundService
 import io.mockk.mockk
 import java.util.concurrent.CountDownLatch
@@ -55,6 +60,23 @@ class FcmReceiverTest {
                     // FcmReceiver also injects FcmTokenRegistrar but only uses
                     // it inside onNewToken, which these tests don't exercise.
                     single { mockk<FcmTokenRegistrar>(relaxed = true) }
+                    // Wake gate (#826): a fresh, unspent dataSync budget, so
+                    // these tests exercise the registry gating unchanged. The
+                    // budget refusal has its own test (WakeDispatcherBudgetTest).
+                    single {
+                        DataSyncBudget(
+                            store = SharedPreferencesDataSyncBudgetStore(
+                                ApplicationProvider.getApplicationContext<Application>()
+                                    .getSharedPreferences("fcm_test_budget", 0)
+                            ),
+                            clock = AndroidDataSyncBudgetClock(
+                                ApplicationProvider.getApplicationContext<Application>()
+                            )
+                        )
+                    }
+                    single<FgsTypeSelector> {
+                        FgsTypeSelector { ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC }
+                    }
                 }
             )
         }

@@ -4,7 +4,9 @@ import android.util.Log
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.rousecontext.mcp.core.ProviderRegistry
+import com.rousecontext.work.DataSyncBudget
 import com.rousecontext.work.FcmTokenRegistrar
+import com.rousecontext.work.FgsTypeSelector
 import com.rousecontext.work.TunnelForegroundService
 import com.rousecontext.work.WakeDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -35,10 +37,17 @@ class FcmReceiver : FirebaseMessagingService() {
 
     private val tokenRegistrar: FcmTokenRegistrar by inject()
     private val providerRegistry: ProviderRegistry by inject()
+    private val dataSyncBudget: DataSyncBudget by inject()
+    private val fgsTypeSelector: FgsTypeSelector by inject()
 
     override fun onMessageReceived(message: RemoteMessage) {
         Log.d(TAG, "FCM received: type=${message.data["type"]}")
-        WakeDispatcher(this, providerRegistry).dispatch(message.data)
+        WakeDispatcher(
+            context = this,
+            providerRegistry = providerRegistry,
+            budget = dataSyncBudget,
+            fgsTypeSelector = fgsTypeSelector
+        ).dispatch(message.data)
     }
 
     override fun onNewToken(token: String) {

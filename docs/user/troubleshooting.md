@@ -18,7 +18,7 @@ Common problems and how to fix them.
 
 ## "Rouse Context paused" notification
 
-**What it is:** Android 15+ restricts how long an app can run a foreground service in a given window. On busy days — many AI connections in a short period — the app may hit the limit. The notification reads _Rouse Context paused — Rouse Context hit Android's 6-hour daily service limit…_.
+**What it is:** Android 15+ restricts how long an app can run a foreground service in a given window. On busy days — many AI connections in a short period — the app may hit the limit. The notification reads _Rouse Context paused — Rouse Context hit Android's 6-hour daily service limit…_. Rouse pauses itself a few minutes before Android's limit, so Android never has to stop it.
 
 **What to do:**
 

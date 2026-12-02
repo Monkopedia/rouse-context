@@ -7,6 +7,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.app.ServiceCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import androidx.work.ExistingWorkPolicy
@@ -24,6 +25,7 @@ import com.rousecontext.tunnel.TunnelClient
 import com.rousecontext.tunnel.TunnelState
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -56,12 +58,26 @@ class TunnelForegroundService : LifecycleService() {
     private val crashReporter: CrashReporter by inject()
     private val connectPushReporter: ConnectPushReporter by inject()
     private val fgsTypeSelector: FgsTypeSelector by inject()
+    private val dataSyncBudget: DataSyncBudget by inject()
 
     /** Set true when idle timeout fires or user explicitly stops - suppresses reconnect. */
     @Volatile
     var intentionalDisconnect = false
 
     private var reconnectJob: Job? = null
+
+    /** FGS type passed to the successful startForeground(), or null if it failed. */
+    private var startedFgsType: Int? = null
+
+    /** True while this instance has an open session in [dataSyncBudget]. */
+    private var budgetTracked = false
+
+    /**
+     * Set once this instance has stopped itself for the time limit. A start
+     * command delivered after that (the one queued behind onCreate, or a wake
+     * racing the stop) must not reset [intentionalDisconnect] and reconnect.
+     */
+    private var stoppedForTimeLimit = false
 
     override fun onCreate() {
         super.onCreate()
@@ -80,9 +96,15 @@ class TunnelForegroundService : LifecycleService() {
             // FGS daily time-limit exhausted. User notification already posted;
             // stop the service. The next FCM wake will naturally retry
             // startForeground when the 24h rolling budget gives us time back.
+            stoppedForTimeLimit = true
             stopSelf()
             return
         }
+
+        // Straight after startForeground(): the platform starts counting inside
+        // that call, so opening our session any later under-counts every
+        // session by the rest of onCreate (review on #848).
+        beginBudgetTracking()
 
         NotificationChannels.createAll(this)
 
@@ -97,6 +119,77 @@ class TunnelForegroundService : LifecycleService() {
         lifecycleScope.launch { observeStateChanges() }
 
         Log.i(TAG, "TunnelForegroundService created")
+
+        // Last, so the observers above exist even if the budget is already
+        // spent and this stops the service immediately.
+        if (budgetTracked) lifecycleScope.launch { enforceBudget() }
+    }
+
+    /**
+     * Stop a few minutes BEFORE Android's `dataSync` limit instead of relying on
+     * [onTimeout] reaching the main thread inside the platform's crash grace
+     * (#826). Only applies when this instance really is time-limited: a foss
+     * `specialUse` start, or any start below API 35, has no limit to stop for.
+     *
+     * [DataSyncBudget.noteStart] writes synchronously on Main on purpose: it is
+     * one write per session, and the open segment must be on disk before
+     * anything else can kill the process, or a dead session goes uncounted.
+     * The same holds for [DataSyncBudget.noteStop] in [onDestroy], where an
+     * `apply()` would be flushed on Main by the framework's service-stop
+     * handling anyway.
+     */
+    private fun beginBudgetTracking() {
+        val fgsType = startedFgsType ?: return
+        if (!DataSyncBudget.isTimeLimited(fgsType, Build.VERSION.SDK_INT)) return
+        dataSyncBudget.lastOnTimeout()?.let { crashReporter.log("previous ${it.toBreadcrumb()}") }
+        dataSyncBudget.noteStart()
+        budgetTracked = true
+        crashReporter.log(
+            "fgs_budget_start usedMs=${dataSyncBudget.usedMs()} " +
+                "limitMs=${dataSyncBudget.limitMs} marginMs=${dataSyncBudget.marginMs}"
+        )
+    }
+
+    private suspend fun enforceBudget() {
+        while (true) {
+            val untilStop = if (dataSyncBudget.isEarlyStopSuppressed()) {
+                // Hybrid override: run into Android's own limit and onTimeout,
+                // so the platform records the timeout the next app open resets.
+                dataSyncBudget.checkpointIntervalMs
+            } else {
+                dataSyncBudget.msUntilEarlyStop()
+            }
+            if (untilStop <= 0) {
+                stopForBudgetLimit()
+                return
+            }
+            // Uptime-based delay, the same clock the platform's own timeout
+            // uses. Checkpoints bound what a process death can lose.
+            delay(minOf(untilStop, dataSyncBudget.checkpointIntervalMs))
+            // The periodic write is a disk commit: keep it off Main, which is
+            // the thread whose latency this whole mechanism exists to absorb.
+            // Fire-and-forget rather than withContext, so IO-pool latency can
+            // never push the stop deadline back. A checkpoint that lands after
+            // the session closed is a no-op (DataSyncBudget.checkpoint).
+            lifecycleScope.launch(Dispatchers.IO) { dataSyncBudget.checkpoint() }
+        }
+    }
+
+    /** Our own early stop: same notification and teardown as [onTimeout]. */
+    private fun stopForBudgetLimit() {
+        Log.w(TAG, "dataSync budget nearly spent (${dataSyncBudget.usedMs()}ms); stopping early")
+        stoppedForTimeLimit = true
+        intentionalDisconnect = true
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        endBudgetTracking()
+        FgsLimitNotifier.postLimitReachedNotification(this)
+    }
+
+    private fun endBudgetTracking() {
+        if (!budgetTracked) return
+        budgetTracked = false
+        dataSyncBudget.noteStop()
     }
 
     /**
@@ -106,42 +199,50 @@ class TunnelForegroundService : LifecycleService() {
      */
     private fun startForegroundSafely(): Boolean {
         val notification = ForegroundNotifier.build(this, "Connecting...")
+        val fgsType = fgsTypeSelector.foregroundServiceType()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            return startForegroundApi31OrHigher(notification)
+            return startForegroundApi31OrHigher(notification, fgsType)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                fgsTypeSelector.foregroundServiceType()
-            )
+            startForeground(NOTIFICATION_ID, notification, fgsType)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        startedFgsType = fgsType
         return true
     }
 
-    private fun startForegroundApi31OrHigher(notification: android.app.Notification): Boolean =
-        try {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                fgsTypeSelector.foregroundServiceType()
-            )
-            true
-        } catch (e: ForegroundServiceStartNotAllowedException) {
-            Log.w(
-                TAG,
-                "startForeground blocked — FGS daily time limit exhausted. " +
-                    "Posting user notification and stopping service.",
-                e
-            )
-            FgsLimitNotifier.postLimitReachedNotification(this)
-            false
+    private fun startForegroundApi31OrHigher(
+        notification: android.app.Notification,
+        fgsType: Int
+    ): Boolean = try {
+        startForeground(NOTIFICATION_ID, notification, fgsType)
+        startedFgsType = fgsType
+        true
+    } catch (e: ForegroundServiceStartNotAllowedException) {
+        Log.w(
+            TAG,
+            "startForeground blocked — FGS daily time limit exhausted. " +
+                "Posting user notification and stopping service.",
+            e
+        )
+        if (DataSyncBudget.isTimeLimited(fgsType, Build.VERSION.SDK_INT) &&
+            e.message?.contains(DataSyncBudget.TIME_LIMIT_REFUSAL_MARKER) == true
+        ) {
+            // Android only refuses this once it has recorded a timeout, even if
+            // its onTimeout never reached us: end any hybrid override.
+            dataSyncBudget.notePlatformRefusal()
         }
+        FgsLimitNotifier.postLimitReachedNotification(this)
+        false
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        if (stoppedForTimeLimit) {
+            Log.i(TAG, "Ignoring start command: service is stopping for the time limit")
+            return START_NOT_STICKY
+        }
 
         // Reset flags from any previous service instance — Koin singletons
         // and this service's own state may carry over from an idle-timeout stop.
@@ -331,14 +432,29 @@ class TunnelForegroundService : LifecycleService() {
      * This is the run-time mirror of the start-time
      * `ForegroundServiceStartNotAllowedException` already handled in
      * [startForegroundSafely]: post the same user-visible notification, suppress
-     * reconnect, and stop. The next FCM wake retries once the rolling window
-     * frees the budget back up.
+     * reconnect, and stop. The next FCM wake retries once the platform frees
+     * the budget back up.
+     *
+     * With [enforceBudget] stopping us first, this should not fire at all.
+     * When it does (#826), the order matters: `stopForeground(REMOVE)` drops the
+     * time-limited type synchronously even if destruction is deferred, then
+     * `stopSelf()`, and only then the bookkeeping and the notification, so
+     * nothing delays the two calls that cancel the platform's crash timer. The
+     * timestamps are read first, and the breadcrumb records how far this was
+     * from our own computed limit.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
-        Log.w(TAG, "FGS dataSync time limit reached (fgsType=$fgsType); stopping service")
+        val elapsedRealtimeMs = SystemClock.elapsedRealtime()
+        val uptimeMs = SystemClock.uptimeMillis()
+        stoppedForTimeLimit = true
         intentionalDisconnect = true
-        FgsLimitNotifier.postLimitReachedNotification(this)
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
+        val report = dataSyncBudget.noteOnTimeout(elapsedRealtimeMs, uptimeMs)
+        Log.w(TAG, "FGS time limit reached (fgsType=$fgsType); ${report.toBreadcrumb()}")
+        crashReporter.log("${report.toBreadcrumb()} fgsType=$fgsType")
+        endBudgetTracking()
+        FgsLimitNotifier.postLimitReachedNotification(this)
     }
 
     override fun onDestroy() {
@@ -346,6 +462,7 @@ class TunnelForegroundService : LifecycleService() {
         intentionalDisconnect = true
         reconnectJob?.cancel()
         reconnectJob = null
+        endBudgetTracking()
         lifecycleScope.launch {
             gracefulTunnelShutdown(mcpSession, tunnelClient)
         }
