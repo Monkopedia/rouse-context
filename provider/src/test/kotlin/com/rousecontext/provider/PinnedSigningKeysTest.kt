@@ -1,7 +1,6 @@
 package com.rousecontext.provider
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -29,15 +28,16 @@ class PinnedSigningKeysTest {
         val pinned = McpProviderContract.ROUSE_SIGNING_CERT_SHA256
         assertTrue(McpProviderContract.ROUSE_RELEASE_CERT_SHA256 in pinned)
         assertTrue(McpProviderContract.ROUSE_DEBUG_CERT_SHA256 in pinned)
-        // DELIBERATELY RED until the Play app-signing certificate is pinned
-        // (#855). Play-installed Rouse is signed by Google's app-signing key,
-        // not the upload key; without it, Play installs cannot bind providers.
-        val play = McpProviderContract.ROUSE_PLAY_APP_SIGNING_CERT_SHA256
-        assertNotNull(
-            "TODO(#855): pin the Play App Signing certificate SHA-256 " +
-                "(Play Console > Test and release > App integrity > App signing)",
-            play
+        assertTrue(McpProviderContract.ROUSE_PLAY_APP_SIGNING_CERT_SHA256 in pinned)
+        assertEquals(3, pinned.size)
+    }
+
+    @Test
+    fun `Play app-signing key is the one Play Console shows for com_rousecontext`() {
+        // Play Console > App integrity > App signing, "App signing key" card.
+        assertEquals(
+            "331e0482dd6893077fa1bf01d61977b94adf839d7ffc0cce14105a09384703b1",
+            McpProviderContract.ROUSE_PLAY_APP_SIGNING_CERT_SHA256
         )
-        assertTrue(play in pinned)
     }
 }

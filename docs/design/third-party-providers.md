@@ -110,9 +110,8 @@ The provider's own uid is always trusted. Its UI and its instrumentation tests d
 |---|---|---|
 | Release (FOSS APK, F-Droid, and the Google build's upload key) | `7cc8d2d568eb3d20a5e190e77baa97b3bde80782dd2576f29088a16c4ce47850` | `apksigner verify --print-certs` on the published v1.0.15 `-foss.apk` and `-google.apk` |
 | Debug (`com.rousecontext.debug`) | `66b58631fcbbe06258e4caafca7b5251ea04eb7126901618ba586c9277dc4eb5` | `keytool -list` (read-only) on `.signing/debug.keystore` |
-| Google Play app signing | **TODO (#855): not yet pinned** | Play Console > App integrity > App signing. It is not in any repo artifact, and the Publisher API is reachable only through the CI service account. |
+| Google Play app signing (builds installed from Play) | `331e0482dd6893077fa1bf01d61977b94adf839d7ffc0cce14105a09384703b1` | Play Console > App integrity > App signing. The same page lists the upload key as the release key above. |
 
-Until the Play key is pinned, Rouse installed from Google Play cannot connect to providers. `PinnedSigningKeysTest` stays red until it is.
 
 How the library reads and checks the signer:
 
