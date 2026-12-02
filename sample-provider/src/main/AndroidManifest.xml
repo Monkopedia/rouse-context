@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name"
+        android:icon="@android:drawable/sym_def_app_icon"
+        android:theme="@android:style/Theme.Material.Light">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            The provider service. android:permission names the permission Rouse
+            Context defines at signature level; only Rouse can hold it, so only
+            Rouse can bind. This app does not define or request it. See
+            docs/design/third-party-providers.md for the install-order notes.
+        -->
+        <service
+            android:name=".SampleProviderService"
+            android:exported="true"
+            android:permission="com.rousecontext.permission.BIND_MCP_PROVIDER">
+            <intent-filter>
+                <action android:name="com.rousecontext.action.MCP_PROVIDER" />
+            </intent-filter>
+            <meta-data
+                android:name="com.rousecontext.provider.NAME"
+                android:value="@string/provider_name" />
+            <meta-data
+                android:name="com.rousecontext.provider.DESCRIPTION"
+                android:value="@string/provider_description" />
+            <meta-data
+                android:name="com.rousecontext.provider.ICON"
+                android:resource="@android:drawable/sym_def_app_icon" />
+            <meta-data
+                android:name="com.rousecontext.provider.SETTINGS_ACTIVITY"
+                android:value="com.rousecontext.sampleprovider.MainActivity" />
+            <meta-data
+                android:name="com.rousecontext.provider.PROTOCOL_VERSION"
+                android:value="1" />
+            <meta-data
+                android:name="com.rousecontext.provider.TOOL_LIMITS"
+                android:resource="@array/tool_limits" />
+            <meta-data
+                android:name="com.rousecontext.provider.CAPABILITIES"
+                android:value="tools" />
+        </service>
+    </application>
+</manifest>

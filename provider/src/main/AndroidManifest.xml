@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!--
+        Merged into every provider app. Package visibility (Android 11+): lets
+        the provider's connect-time caller check resolve who defines
+        BIND_MCP_PROVIDER and which packages the calling uid holds. A bound
+        caller is usually visible to the service anyway; this makes it explicit.
+    -->
+    <queries>
+        <package android:name="com.rousecontext" />
+        <package android:name="com.rousecontext.debug" />
+    </queries>
+</manifest>

@@ -556,4 +556,4 @@ See those module test directories for the authoritative list of scenarios. Per-f
 
 ## Still Needs Design
 
-1. **Third-party provider discovery** — bound service intent filter, verification, trust UI (future, not v1)
+1. **Third-party provider discovery** — bound service intent filter, verification, trust UI — in progress: see [third-party-providers.md](third-party-providers.md) (#843)

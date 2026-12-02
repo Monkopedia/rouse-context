@@ -131,6 +131,8 @@ jobs:
             :notifications:testDebugUnitTest \
             :work:testDebugUnitTest \
             :integrations:testDebugUnitTest \
+            :provider:testDebugUnitTest \
+            :sample-provider:testDebugUnitTest \
             :app:testDebugUnitTest
           ./gradlew :app:testDebugUnitTest -Pgoogle
       - name: Integration tests (relay)

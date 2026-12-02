@@ -213,6 +213,9 @@ jobs:
   build:
     name: Build & Test
     runs-on: ubuntu-latest
+    # A hung test must surface as a red run that names the job, not as the
+    # 360-minute default (#855 review). Typical green runtime is ~13 minutes.
+    timeout-minutes: 45
     steps:
       - name: Debounce
         run: sleep 60
@@ -284,6 +287,80 @@ jobs:
         # is what converts "never looked at" into "known to build" — the gap
         # #549 describes — and it costs seconds.
         run: ./gradlew :device-tests:compileTestKotlin :e2e:compileTestKotlin
+      - name: "Sample provider app and its instrumented tests build (issue #849)"
+        # `:sample-provider` is a separate, sideloadable test app for the
+        # third-party provider contract. Its unit tests run in the step above
+        # (root `testDebugUnitTest`); this builds the APK and compiles the
+        # on-device test that drives a real socketpair through connect(). Like
+        # `:device-tests`, that test needs a device and is not run here.
+        run: ./gradlew :sample-provider:assembleDebug :sample-provider:assembleDebugAndroidTest
+      - name: "Published provider library does not pin the debug key (issue #849)"
+        # Owner decision on #855: the Rouse DEBUG signing-cert pin lives only in
+        # `:provider`'s debug source set. The release variant's own unit tests
+        # assert its pinned set, and this reads the built release artifacts
+        # (AAR classes and the sources jar that would be published) for the
+        # fingerprint. Positive control first (the #579 pattern): the debug AAR
+        # MUST contain it, or the grep below could pass by matching nothing.
+        run: |
+          set -euo pipefail
+          ./gradlew :provider:testReleaseUnitTest :provider:assembleDebug :provider:assembleRelease :provider:releaseSourcesJar
+          debug_fp=66b58631fcbbe06258e4caafca7b5251ea04eb7126901618ba586c9277dc4eb5
+          debug_aar=provider/build/outputs/aar/provider-debug.aar
+          release_aar=provider/build/outputs/aar/provider-release.aar
+          sources_jar=$(find provider/build/libs -name '*-sources.jar' -print -quit)
+          if [[ -z "$sources_jar" ]]; then
+            echo "ERROR: release sources jar not found under provider/build/libs" >&2
+            exit 1
+          fi
+          debug_dir=$(mktemp -d)
+          release_dir=$(mktemp -d)
+          sources_dir=$(mktemp -d)
+          unzip -q -o "$debug_aar" classes.jar -d "$debug_dir"
+          unzip -q -o "$debug_dir/classes.jar" -d "$debug_dir/classes"
+          unzip -q -o "$release_aar" -d "$release_dir"
+          unzip -q -o "$release_dir/classes.jar" -d "$release_dir/classes"
+          # AGP writes each source file into the sources jar twice (same data,
+          # two directory entries), which unzip rejects as a possible "zip
+          # bomb" (and the runner's unzip ignores the opt-out variable). The
+          # JDK's `jar` extracts it as-is.
+          sources_abs=$(realpath "$sources_jar")
+          (cd "$sources_dir" && jar xf "$sources_abs")
+          if ! grep -rqa "$debug_fp" "$debug_dir/classes"; then
+            echo "ERROR: positive control failed: debug fingerprint not found in $debug_aar" >&2
+            exit 1
+          fi
+          echo "OK: positive control: $debug_aar pins the debug key"
+          if grep -rqa "$debug_fp" "$release_dir" "$sources_dir"; then
+            echo "ERROR: the debug signing-cert fingerprint is in the release provider artifacts" >&2
+            exit 1
+          fi
+          echo "OK: no debug fingerprint in $release_aar or $sources_jar"
+      - name: "FOSS APK does not contain the sample provider (issue #849)"
+        # The sample provider must never ship inside Rouse Context. It is not a
+        # dependency of `:app`; this reads the APK built above to prove it.
+        #
+        # Positive control first (the #579 pattern): the same pattern must
+        # MATCH the sample APK itself, or the purity check below could rot into
+        # one that matches nothing and passes everything.
+        run: |
+          set -euo pipefail
+          pattern='Lcom/rousecontext/sampleprovider/'
+          control=sample-provider/build/outputs/apk/debug/sample-provider-debug.apk
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          control_dex=$(mktemp -d)
+          apk_dex=$(mktemp -d)
+          unzip -q -o "$control" 'classes*.dex' -d "$control_dex"
+          unzip -q -o "$apk" 'classes*.dex' -d "$apk_dex"
+          if ! grep -rqa "$pattern" "$control_dex"; then
+            echo "ERROR: positive control failed: pattern does not match $control" >&2
+            exit 1
+          fi
+          echo "OK: positive control matches $control"
+          if grep -rqa "$pattern" "$apk_dex"; then
+            echo "ERROR: $apk contains com.rousecontext.sampleprovider classes" >&2
+            exit 1
+          fi
+          echo "OK: no sample-provider classes in $apk"
       # Same gap as android-ci.yml had (#631): this collected only the HTML
       # reports, so a failure's assertion message — which Gradle writes to
       # `build/test-results/**/TEST-*.xml`, and only there in machine-readable
