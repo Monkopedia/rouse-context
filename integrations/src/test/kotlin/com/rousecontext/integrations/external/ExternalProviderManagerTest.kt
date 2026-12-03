@@ -1,7 +1,14 @@
 package com.rousecontext.integrations.external
 
 import com.rousecontext.provider.McpProviderContract
+import com.rousecontext.tunnel.BlockedProviderCert
+import com.rousecontext.tunnel.FileProviderBlocklistStore
+import com.rousecontext.tunnel.ProviderBlocklist
+import com.rousecontext.tunnel.ProviderBlocklistFetcher
+import com.rousecontext.tunnel.ProviderBlocklistResponse
+import com.rousecontext.tunnel.RelayApiResult
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
+import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancelChildren
@@ -19,12 +26,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.rules.Timeout
 
 class ExternalProviderManagerTest {
 
     @get:Rule
     val timeout: Timeout = Timeout.seconds(60)
+
+    @get:Rule
+    val temp = TemporaryFolder()
 
     private val pkg = "com.example.recipes"
     private val id = ExternalIntegrationIds.forPackage(pkg)
@@ -79,7 +90,10 @@ class ExternalProviderManagerTest {
         val removed: MutableList<String>
     )
 
-    private fun CoroutineScope.harness(blocked: Set<String> = emptySet()): Harness {
+    private fun CoroutineScope.harness(
+        blocked: Set<String> = emptySet(),
+        blocklist: ProviderBlocklistCheck = ProviderBlocklistCheck { it in blocked }
+    ): Harness {
         val provider = FakeProvider(this)
         val env = FakeEnvironment(provider)
         val store = MemoryStore()
@@ -89,7 +103,7 @@ class ExternalProviderManagerTest {
             environment = env,
             scope = this,
             clientVersion = "test",
-            blocklist = { it in blocked },
+            blocklist = blocklist,
             onRemoved = { removed += it }
         )
         manager.start()
@@ -257,6 +271,56 @@ class ExternalProviderManagerTest {
             h.manager.enable(pkg)
         )
         assertEquals(listOf("com.other.app"), h.store.state.value.map { it.packageName })
+        coroutineContext.cancelChildren()
+    }
+
+    /** The real relay blocklist (#854), fed by a fake relay response. */
+    private class RelayList(dir: File) {
+        val entries = MutableStateFlow<List<BlockedProviderCert>>(emptyList())
+        private var version = 0
+        val blocklist = ProviderBlocklist(
+            fetcher = object : ProviderBlocklistFetcher {
+                override suspend fun fetchProviderBlocklist() = RelayApiResult.Success(
+                    ProviderBlocklistResponse(version = "v${++version}", entries = entries.value)
+                )
+            },
+            store = FileProviderBlocklistStore(File(dir, "blocklist.json"))
+        )
+        val check = ProviderBlocklistCheck { blocklist.isBlocked(it) }
+    }
+
+    @Test
+    fun `a provider on the real relay blocklist cannot be enabled`() = runBlocking {
+        val relay = RelayList(temp.newFolder())
+        relay.entries.value = listOf(BlockedProviderCert(certA.uppercase(), "malware"))
+        relay.blocklist.refresh()
+        val h = harness(blocklist = relay.check)
+        assertEquals(ExternalProviderManager.EnableResult.Blocked, h.manager.enable(pkg))
+        assertTrue(h.store.state.value.isEmpty())
+        assertEquals(0, h.provider.opens.get())
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun `a provider added to the real relay blocklist after enabling is not bound`() = runBlocking {
+        val relay = RelayList(temp.newFolder())
+        relay.blocklist.refresh() // empty list
+        val h = harness(blocklist = relay.check)
+        h.manager.enable(pkg)
+        waitFor { id in h.manager.enabledIds.value }
+        assertEquals("hi", h.call())
+        assertEquals(1, h.provider.opens.get())
+
+        relay.entries.value = listOf(BlockedProviderCert(certA, "compromised key"))
+        relay.blocklist.refresh()
+        h.manager.connectionFor(id)!!.disconnect()
+        try {
+            h.call()
+            fail("blocked")
+        } catch (e: ProviderException.Blocked) {
+            assertTrue(e.message!!.contains("Recipe Box has been blocked"))
+        }
+        assertEquals("never bound again", 1, h.provider.opens.get())
         coroutineContext.cancelChildren()
     }
 

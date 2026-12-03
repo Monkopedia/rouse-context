@@ -128,7 +128,7 @@ class ExternalProviderManager(
         val identity = environment.signingIdentity(packageName)
         val refusal = when {
             provider == null || identity == null -> EnableResult.NotFound
-            identity.allDigests.any(blocklist::isBlocked) -> EnableResult.Blocked
+            blocklist.anyBlocked(identity.allDigests) -> EnableResult.Blocked
             !provider.isDeclaredVersionSupported ->
                 EnableResult.UnsupportedVersion(provider.declaredProtocolVersion)
             else -> null
@@ -269,7 +269,7 @@ class ExternalProviderManager(
                 pause(record.packageName)
                 ProviderException.SigningChanged(record.displayName)
             }
-            identity.allDigests.any(blocklist::isBlocked) ->
+            blocklist.anyBlocked(identity.allDigests) ->
                 ProviderException.Blocked(record.displayName)
             else -> null
         }

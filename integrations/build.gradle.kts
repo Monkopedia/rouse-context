@@ -70,6 +70,8 @@ dependencies {
     // the real MCP HTTP routing.
     testImplementation(libs.mcp.sdk.server)
     testImplementation(libs.ktor.server.test.host)
+    // The real relay blocklist (#854), to test enable/bind refusal end to end.
+    testImplementation(project(":core:tunnel"))
     testImplementation(libs.room.testing)
     testImplementation("androidx.test:core:1.6.1")
 }

@@ -404,9 +404,12 @@ val appModule = module {
 
     // --- Third-party MCP providers (#850) ---
     // Enabled providers become integrations `ext-<hash>` with their own relay
-    // secret, sessions and audit stream. The blocklist is wired to "nothing
-    // blocked" until ProviderBlocklist (#854) lands; swap the adapter in here.
-    single<ProviderBlocklistCheck> { ProviderBlocklistCheck.None }
+    // secret, sessions and audit stream. Enable and every bind check the
+    // relay-served blocklist (#852/#854).
+    single<ProviderBlocklistCheck> {
+        val blocklist: ProviderBlocklist = get()
+        ProviderBlocklistCheck { blocklist.isBlocked(it) }
+    }
     single(createdAtStart = true) {
         val tokenStore: TokenStore = get()
         val appScope: CoroutineScope = get(named("appScope"))
