@@ -3,6 +3,8 @@ package com.rousecontext.app.ui.viewmodels
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rousecontext.api.NotificationSettingsProvider
+import com.rousecontext.app.thirdparty.ThirdPartyDirectory
+import com.rousecontext.app.thirdparty.auditLabel
 import com.rousecontext.app.ui.format.DisplayDateFormat
 import com.rousecontext.app.ui.screens.AuditHistoryEntry
 import com.rousecontext.app.ui.screens.AuditHistoryGroup
@@ -41,7 +43,9 @@ class AuditHistoryViewModel(
     private val auditDao: AuditDao,
     private val fieldEncryptor: FieldEncryptor? = null,
     private val mcpRequestDao: McpRequestDao? = null,
-    settingsProvider: NotificationSettingsProvider? = null
+    settingsProvider: NotificationSettingsProvider? = null,
+    /** Labels calls to third-party providers (#851). */
+    private val thirdParty: ThirdPartyDirectory = ThirdPartyDirectory.None
 ) : ViewModel() {
 
     private val providerFilter =
@@ -82,7 +86,12 @@ class AuditHistoryViewModel(
             flowOf(emptyList())
         }
         combine(toolCalls, requests) { entries, requestEntries ->
-            val groups = groupMixedByDate(entries, requestEntries, fieldEncryptor)
+            val groups = groupMixedByDate(
+                entries,
+                requestEntries,
+                fieldEncryptor,
+                thirdPartyLabel = thirdParty::auditLabel
+            )
             AuditHistoryState(
                 groups = groups,
                 providerFilter = inputs.providerFilter,
@@ -177,7 +186,8 @@ class AuditHistoryViewModel(
          */
         internal fun toHistoryEntry(
             entry: AuditEntry,
-            fieldEncryptor: FieldEncryptor? = null
+            fieldEncryptor: FieldEncryptor? = null,
+            thirdPartyLabel: (String) -> String? = { null }
         ): AuditHistoryEntry {
             // #383: NEVER fall back to the raw argumentsJson/resultJson columns.
             // Those columns contain ciphertext at rest. If we have no encryptor
@@ -196,7 +206,8 @@ class AuditHistoryViewModel(
                 timestampMillis = entry.timestampMillis,
                 argumentsJson = decryptedArgs,
                 resultJson = decryptedResult,
-                clientLabel = entry.clientLabel
+                clientLabel = entry.clientLabel,
+                thirdPartyApp = thirdPartyLabel(entry.provider)
             )
         }
 
@@ -231,10 +242,11 @@ class AuditHistoryViewModel(
         internal fun groupMixedByDate(
             toolCallEntries: List<AuditEntry>,
             requestEntries: List<McpRequestEntry>,
-            fieldEncryptor: FieldEncryptor? = null
+            fieldEncryptor: FieldEncryptor? = null,
+            thirdPartyLabel: (String) -> String? = { null }
         ): List<AuditHistoryGroup> {
             val toolCallItems: List<AuditHistoryItem> = toolCallEntries.map { entry ->
-                AuditHistoryItem.ToolCall(toHistoryEntry(entry, fieldEncryptor))
+                AuditHistoryItem.ToolCall(toHistoryEntry(entry, fieldEncryptor, thirdPartyLabel))
             }
             val requestItems: List<AuditHistoryItem> = requestEntries.map { req ->
                 AuditHistoryItem.Request(

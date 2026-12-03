@@ -36,6 +36,7 @@ import com.rousecontext.app.ui.navigation.destinations.notificationSetupDestinat
 import com.rousecontext.app.ui.navigation.destinations.onboardingDestination
 import com.rousecontext.app.ui.navigation.destinations.outreachSetupDestination
 import com.rousecontext.app.ui.navigation.destinations.settingsDestination
+import com.rousecontext.app.ui.navigation.destinations.thirdPartyEnableDestination
 import com.rousecontext.app.ui.navigation.destinations.usageSetupDestination
 import com.rousecontext.app.ui.screens.SetupMode
 
@@ -85,6 +86,9 @@ object Routes {
     const val ALL_CLIENTS = "all_clients/{integrationId}"
     const val AUDIT_DETAIL = "audit_detail/{entryId}"
 
+    /** Enable screen for one third-party provider app (#851). */
+    const val THIRD_PARTY_ENABLE = "third_party_enable/{packageName}"
+
     /**
      * Concrete onboarding route that drives the destination to start
      * registration immediately on enter. Used by NotificationPreferences
@@ -104,6 +108,7 @@ object Routes {
     fun integrationManage(id: String): String = "integration/$id"
     fun integrationSetup(id: String): String = "integration_setup/$id"
     fun integrationEnabled(id: String): String = "integration_enabled/$id"
+    fun thirdPartyEnable(packageName: String): String = "third_party_enable/$packageName"
     fun healthConnectSetup(mode: SetupMode): String = "health_connect_setup/${mode.name}"
     fun notificationSetup(mode: SetupMode): String = "notification_setup/${mode.name}"
     fun outreachSetup(mode: SetupMode): String = "outreach_setup/${mode.name}"
@@ -193,6 +198,7 @@ fun AppNavigation(
                 auditHistoryDestination(navController)
                 settingsDestination(navController)
                 addIntegrationDestination(navController)
+                thirdPartyEnableDestination(navController)
                 integrationManageDestination(navController)
                 allClientsDestination(navController)
                 integrationSetupDestination(navController)

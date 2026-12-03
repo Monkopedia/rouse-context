@@ -17,6 +17,7 @@ import androidx.navigation.navArgument
 import com.rousecontext.api.McpIntegration
 import com.rousecontext.app.McpUrlProvider
 import com.rousecontext.app.R
+import com.rousecontext.app.thirdparty.ThirdPartyDirectory
 import com.rousecontext.app.ui.navigation.ConfigureNavBar
 import com.rousecontext.app.ui.navigation.Routes
 import com.rousecontext.app.ui.screens.IntegrationEnabledContent
@@ -45,7 +46,9 @@ fun NavGraphBuilder.integrationEnabledDestination(navController: NavController) 
             integrations.find { it.id == integrationId }
         var retryCount by remember { mutableIntStateOf(0) }
         val urlState by rememberUrlLookupState(urlProvider, integrationId, retryCount)
+        val thirdParty: ThirdPartyDirectory = koinInject()
         val integrationName = integration?.displayName
+            ?: thirdParty.appName(integrationId)
             ?: integrationId
         // Back from IntegrationEnabled MUST land on IntegrationManage
         // with the intermediate setup screens popped. A naive

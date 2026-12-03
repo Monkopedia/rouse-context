@@ -104,6 +104,20 @@ class ExternalProviderManager(
     /** Providers installed on the device, enabled or not. */
     fun discover(): List<DiscoveredProvider> = environment.discover()
 
+    /** [packageName]'s provider service as installed now, or null (for the UI, #851). */
+    fun find(packageName: String): DiscoveredProvider? = environment.find(packageName)
+
+    /** [packageName]'s signing identity as installed now, or null if it is not installed. */
+    fun signingIdentity(packageName: String): SigningIdentity? =
+        environment.signingIdentity(packageName)
+
+    /**
+     * The description an enabled provider gave [toolName] in its last tool
+     * list in this process, or null if unknown (#851).
+     */
+    fun toolDescription(integrationId: String, toolName: String): String? =
+        entries.value[integrationId]?.proxy?.toolDescription(toolName)
+
     /** Result of [enable]. */
     sealed interface EnableResult {
         data class Enabled(val integrationId: String) : EnableResult

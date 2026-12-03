@@ -14,6 +14,77 @@ Newest entries on top.
 
 ---
 
+## 2026-12-03 — Third-party MCP providers: picker section, enable screen, labels, Manage states (#851)
+
+**Decision:** Installed third-party MCP provider apps (#843) appear in Add
+Integration under "From other apps" and open an enable screen before anything
+is enabled. Every surface labels a provider with an outlined "Third-party" chip
+and its app name: Home card (with install source), client approval, audit rows
+(no install source), audit detail (with install source) and per-call
+notifications. Provider-supplied text is shown as the provider's claim ("<App>
+says: …"). The Manage page gets the provider header, the "Share your AI
+client's name with this app" toggle and Disable; a provider paused by a signing
+change offers only "Leave paused" or "Disable". Built-in integrations get
+Rouse-styled glyph icons.
+
+**Approved by:** the owner, in session on 2026-11-30. Only these are approved:
+- the mockups in PR #845 at its final commit 9fc61edb (picker, enable screen,
+  Home card, client approval, per-call notification, audit history and detail,
+  Manage page, "Needs an update" in the picker, "Update needed" and "Paused /
+  Signing changed" on Home, and the "Signing changed — review again" screen);
+- the decisions recorded on #843 on 2026-11-30:
+  - identity is the verified install source ("from F-Droid", "from Google
+    Play", "sideloaded", "install source unknown"), never a developer name or
+    website;
+  - an install-source change with the same signing key keeps trusting the
+    provider and updates the label; a certificate change pauses it (disable,
+    then re-add);
+  - audit rows show only the chip and app name; the source stays on cards and
+    the enable, Manage and detail screens;
+  - an unsupported protocol version after enabling leaves the provider
+    enabled with an "Update needed" warning, and its tools return an error;
+  - a provider may declare a response limit up to the global 4 MB cap, never
+    above it;
+  - misbehaving details (#844) live on the existing Manage page.
+
+**Also approved** by the owner, in session on 2026-12-03 (Jason), after #863
+was built. These were coder-made choices, each confirmed as built:
+- **The Blocked state, as built** ("That sounds fine"). The scope came from the
+  #854 review, with no approved mock. The picker greys it out with "Blocked by
+  Rouse Context: <reason>" (or "… It can't be added." with no reason). The Home
+  card shows "Blocked / Can't be used" in the Paused style. Manage shows a
+  "Blocked" card with "Reason: …", and the enable screen shows a refusal line.
+- **The signing review lives on the provider's Manage route** ("It's fine as
+  is, should virtually never happen"). Mock 8b is rendered there, with the
+  existing "disable it here, then add it again" copy and no extra jump to the
+  picker.
+- **No "<App> says: …" line in per-call notifications** ("Ok"; open item 2 on
+  #845).
+- **No per-call approval for third-party tools** ("the model isn't built for
+  per tool, if you want that, don't use rouse context"; open item 1 on #845).
+  The client-approval screen gets attribution only.
+- **Enable leads straight into standard setup** ("Ok"): cert provisioning,
+  the relay secret push and the integration's URL screen, as for a built-in.
+- **The installer field stays `installingPackageName`** ("I think as is"; open
+  item 3 on #845). On Android 11+ it is read from
+  `getInstallSourceInfo().installingPackageName`, and below that from
+  `getInstallerPackageName`. It is not switched to `initiatingPackageName`.
+
+**Context:** #850 (merged in #856) added discovery, binding and routing for
+providers, enabled only through a debug-only adb receiver. #851 is the user's
+path.
+
+**Trade-off accepted (deviations from the approved mocks, listed in #863):** no
+"Misbehaving" badge, budget section or "cut off" audit marker yet (#844 has no
+data; the Manage page keeps the slot); audit detail shows "Duration", not
+"Duration / size" (response size isn't recorded); the tool description on
+audit detail appears only once the provider's tools were listed in the current
+process; tool names in rows are the bare tool name, as for built-ins today.
+
+**Relevant:** #843, #844, #845 (9fc61edb), #850/#856, #851, #852/#854, #863.
+
+---
+
 ## 2026-12-01 — Pause a few minutes before Android's dataSync limit, with a hybrid recovery
 
 **Decision:** Rouse keeps its own persisted accounting of `dataSync`

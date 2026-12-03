@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
@@ -36,14 +37,22 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.rousecontext.app.R
+import com.rousecontext.app.thirdparty.ThirdPartyApp
+import com.rousecontext.app.ui.components.AppIconTile
 import com.rousecontext.app.ui.components.ErrorState
 import com.rousecontext.app.ui.components.LoadingIndicator
+import com.rousecontext.app.ui.components.ThirdPartySourceLine
 import com.rousecontext.app.ui.components.appBarColors
 import com.rousecontext.app.ui.theme.RouseContextTheme
 import com.rousecontext.app.ui.theme.SuccessGreen
 
 @Immutable
-data class AuthorizationApprovalItem(val displayCode: String, val integration: String)
+data class AuthorizationApprovalItem(
+    val displayCode: String,
+    val integration: String,
+    /** Set when the integration is a third-party provider (#851). */
+    val thirdParty: ThirdPartyApp? = null
+)
 
 /**
  * UI state for the authorization approval screen.
@@ -210,11 +219,26 @@ private fun AuthorizationRequestCard(
                 .padding(dimensionResource(R.dimen.spacing_xl)),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text(
-                text = request.integration,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            val app = request.thirdParty
+            if (app == null) {
+                Text(
+                    text = request.integration,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    AppIconTile(app, size = APPROVAL_ICON_SIZE)
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = app.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                ThirdPartySourceLine(app.installSource)
+            }
 
             Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
 
@@ -232,6 +256,16 @@ private fun AuthorizationRequestCard(
                 textAlign = TextAlign.Center,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            if (app != null) {
+                Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_sm)))
+                Text(
+                    text = stringResource(R.string.third_party_approval_note, app.name),
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
 
             Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_xl)))
 
@@ -266,6 +300,8 @@ private fun AuthorizationRequestCard(
         }
     }
 }
+
+private val APPROVAL_ICON_SIZE = 28.dp
 
 // --- Previews ---
 

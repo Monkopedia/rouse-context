@@ -97,8 +97,23 @@ fun ToolCallRow(entry: AuditHistoryEntry, onClick: (() -> Unit)? = null) {
                     modifier = Modifier.padding(end = TIME_END_PADDING_DP.dp)
                 )
             }
+            if (entry.thirdPartyApp != null) {
+                // #851: chip and app name only; the install source stays on
+                // cards, the picker and the enable, Manage and detail screens.
+                Spacer(modifier = Modifier.height(THIRD_PARTY_LINE_GAP_DP.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    ThirdPartyChip()
+                    Spacer(modifier = Modifier.width(dimensionResource(R.dimen.spacing_sm)))
+                    Text(
+                        entry.thirdPartyApp,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
     }
 }
 
 private const val TIME_END_PADDING_DP = 4
+private const val THIRD_PARTY_LINE_GAP_DP = 6

@@ -61,13 +61,18 @@ import com.rousecontext.notifications.audit.PerCallObserver
  * @param activityClass Activity to launch when the notification is tapped.
  * @param idCounter Persistent counter used to allocate unique notification ids
  *   across process cold starts. See [NotificationIdCounter] and issue #331.
+ * @param thirdPartyBody For a third-party provider's integration id (#851),
+ *   the body text naming the app, e.g. `Recipe Box · Third-party, from
+ *   F-Droid`; null for built-ins. When set, the header also carries the plain
+ *   text "Third-party" as the notification's sub-text.
  */
 class PerToolCallNotifier(
     private val context: Context,
     private val settingsProvider: NotificationSettingsProvider,
     private val integrationDisplayNames: Map<String, String>,
     private val activityClass: Class<*>,
-    private val idCounter: NotificationIdCounter
+    private val idCounter: NotificationIdCounter,
+    private val thirdPartyBody: suspend (providerId: String) -> String? = { null }
 ) : PerCallObserver {
 
     override suspend fun onToolCallRecorded(event: ToolCallEvent) {
@@ -82,7 +87,9 @@ class PerToolCallNotifier(
         if (settingsProvider.settings().postSessionMode != PostSessionMode.EACH_USAGE) return
 
         val notificationId = BASE_ID + idCounter.next()
-        val displayName = integrationDisplayNames[event.providerId] ?: event.providerId
+        val thirdParty = thirdPartyBody(event.providerId)
+        val displayName =
+            thirdParty ?: integrationDisplayNames[event.providerId] ?: event.providerId
         val humanizedTool = runCatching { ToolNameHumanizer.humanize(event.toolName) }
             .getOrDefault(event.toolName)
 
@@ -106,24 +113,18 @@ class PerToolCallNotifier(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        // Action: Manage → integration manage page for this tool's integration.
-        val managePendingIntent = PendingIntent.getActivity(
-            context,
-            // Use notificationId + 1 as requestCode so the Manage action
-            // gets its own PendingIntent slot distinct from the tap intent.
-            notificationId + MANAGE_REQUEST_CODE_OFFSET,
-            Intent(context, activityClass).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                action = ACTION_OPEN_INTEGRATION_MANAGE
-                putExtra(EXTRA_INTEGRATION_ID, event.providerId)
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val managePendingIntent = manageIntent(notificationId, event.providerId)
 
         val notification = NotificationCompat.Builder(
             context,
             NotificationChannels.SESSION_SUMMARY_CHANNEL_ID
         )
+            // #851: "Rouse Context · Third-party" in the header for a provider.
+            .setSubText(
+                thirdParty?.let {
+                    context.getString(ApiR.string.notification_third_party_label)
+                }
+            )
             .setSmallIcon(ApiR.drawable.ic_stat_rouse)
             .setContentTitle(title)
             .setContentText(displayName)
@@ -146,6 +147,21 @@ class PerToolCallNotifier(
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.notify(notificationId, notification)
     }
+
+    /** Action: Manage → integration manage page for this tool's integration. */
+    private fun manageIntent(notificationId: Int, integrationId: String): PendingIntent =
+        PendingIntent.getActivity(
+            context,
+            // Use notificationId + 1 as requestCode so the Manage action
+            // gets its own PendingIntent slot distinct from the tap intent.
+            notificationId + MANAGE_REQUEST_CODE_OFFSET,
+            Intent(context, activityClass).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                action = ACTION_OPEN_INTEGRATION_MANAGE
+                putExtra(EXTRA_INTEGRATION_ID, integrationId)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
 
     companion object {
         /** Base notification id offset for per-call notifications. */

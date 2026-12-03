@@ -36,6 +36,8 @@
          Body is the integration display name only; the notification shade
          renders the timestamp natively via setWhen(). -->
     <string name="notification_tool_call_title">%1$s used %2$s</string>
+    <!-- #851: sub-text on a per-call notification for a third-party provider. -->
+    <string name="notification_third_party_label">Third-party</string>
 
     <!-- Session summary notification (SessionSummaryNotifier).
          Locked design (#342): "${clientLabel} used ${count} ${tool|tools}",

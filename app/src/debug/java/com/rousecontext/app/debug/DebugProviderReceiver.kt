@@ -15,9 +15,12 @@ import org.koin.core.qualifier.named
 
 /**
  * DEBUG BUILDS ONLY: enable, disable or list third-party MCP providers from a
- * host shell, until the real enable screen lands (#851). Never compiled into
- * release. The receiver requires `android.permission.DUMP`, which the adb shell
- * holds and ordinary apps cannot, so another app on a debug device cannot use
+ * host shell. Never compiled into release. The enable screen (#851) is the
+ * user's path; this stays for scripted on-device testing, which can't drive
+ * the UI cheaply, and for `list`, which reports state the UI doesn't show
+ * (declared protocol and limits, whether the relay issued a URL secret). The
+ * receiver requires `android.permission.DUMP`, which the adb shell holds and
+ * ordinary apps cannot, so another app on a debug device cannot use
  * it to enable a provider.
  *
  * ```

@@ -6,6 +6,8 @@ import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.api.McpIntegration
 import com.rousecontext.api.deriveIntegrationState
 import com.rousecontext.app.McpUrlProvider
+import com.rousecontext.app.thirdparty.ThirdPartyDirectory
+import com.rousecontext.app.thirdparty.auditLabel
 import com.rousecontext.app.ui.format.DisplayDateFormat
 import com.rousecontext.app.ui.screens.AuthorizedClient
 import com.rousecontext.app.ui.screens.IntegrationManageState
@@ -51,7 +53,9 @@ class IntegrationManageViewModel(
      * same reason as [MainDashboardViewModel.fieldEncryptor]; production MUST
      * pass a real instance so rows are not rendered as ciphertext (#383).
      */
-    private val fieldEncryptor: FieldEncryptor? = null
+    private val fieldEncryptor: FieldEncryptor? = null,
+    /** Third-party providers (#851) share this page with built-ins. */
+    private val thirdParty: ThirdPartyDirectory = ThirdPartyDirectory.None
 ) : ViewModel() {
 
     private val integrationId = MutableStateFlow("")
@@ -72,7 +76,11 @@ class IntegrationManageViewModel(
 
     private fun buildStateFlow(id: String): Flow<IntegrationManageState> {
         val integration = integrations.find { it.id == id }
-            ?: return flowOf(IntegrationManageState())
+            ?: return if (thirdParty.isThirdParty(id)) {
+                buildThirdPartyStateFlow(id)
+            } else {
+                flowOf(IntegrationManageState())
+            }
 
         val tokens = tokenStore.tokensFlow(id)
         val audit = auditDao.observeByDateRange(
@@ -85,6 +93,49 @@ class IntegrationManageViewModel(
         return combine(tokens, audit, changes) { tokenList, auditEntries, _ ->
             buildState(id, integration, tokenList, auditEntries)
         }
+    }
+
+    private fun buildThirdPartyStateFlow(id: String): Flow<IntegrationManageState> {
+        val tokens = tokenStore.tokensFlow(id)
+        val audit = auditDao.observeByDateRange(
+            startMillis = 0L,
+            endMillis = Long.MAX_VALUE,
+            provider = id
+        )
+        val changes = thirdParty.changes.onStart { emit(Unit) }
+        return combine(tokens, audit, changes) { tokenList, auditEntries, _ ->
+            val provider = thirdParty.provider(id) ?: return@combine IntegrationManageState(
+                integrationName = "",
+                integrationId = id
+            )
+            IntegrationManageState(
+                integrationName = provider.app.name,
+                status = if (tokenList.isNotEmpty()) {
+                    IntegrationStatus.ACTIVE
+                } else {
+                    IntegrationStatus.PENDING
+                },
+                url = urlProvider.buildUrl(id) ?: "",
+                recentActivity = recentFrom(auditEntries),
+                authorizedClients = clientsFrom(tokenList),
+                integrationId = id,
+                thirdParty = provider
+            )
+        }
+    }
+
+    private fun recentFrom(auditEntries: List<AuditEntry>) =
+        auditEntries.take(RECENT_LIMIT).map { entry ->
+            AuditHistoryViewModel.toHistoryEntry(entry, fieldEncryptor, thirdParty::auditLabel)
+        }
+
+    private fun clientsFrom(tokenList: List<TokenInfo>) = tokenList.map { token ->
+        AuthorizedClient(
+            name = token.label,
+            authorizedDate = DisplayDateFormat.shortDateWithYear(token.createdAt),
+            lastUsed = DisplayDateFormat.shortDateWithYear(token.lastUsedAt),
+            clientId = token.clientId
+        )
     }
 
     private suspend fun buildState(
@@ -100,18 +151,8 @@ class IntegrationManageViewModel(
             hasTokens = tokenList.isNotEmpty()
         )
 
-        val recent = auditEntries.take(RECENT_LIMIT).map { entry ->
-            AuditHistoryViewModel.toHistoryEntry(entry, fieldEncryptor)
-        }
-
-        val clients = tokenList.map { token ->
-            AuthorizedClient(
-                name = token.label,
-                authorizedDate = DisplayDateFormat.shortDateWithYear(token.createdAt),
-                lastUsed = DisplayDateFormat.shortDateWithYear(token.lastUsedAt),
-                clientId = token.clientId
-            )
-        }
+        val recent = recentFrom(auditEntries)
+        val clients = clientsFrom(tokenList)
 
         return IntegrationManageState(
             integrationName = integration.displayName,
@@ -122,7 +163,8 @@ class IntegrationManageViewModel(
             },
             url = urlProvider.buildUrl(integration.id) ?: "",
             recentActivity = recent,
-            authorizedClients = clients
+            authorizedClients = clients,
+            integrationId = id
         )
     }
 
@@ -134,8 +176,21 @@ class IntegrationManageViewModel(
         val id = integrationId.value
         if (id.isNotEmpty()) {
             viewModelScope.launch {
-                stateStore.setUserEnabled(id, false)
+                if (thirdParty.isThirdParty(id)) {
+                    // Forgets the record: its URL secret and tokens go with it.
+                    thirdParty.disable(id)
+                } else {
+                    stateStore.setUserEnabled(id, false)
+                }
             }
+        }
+    }
+
+    /** Whether the AI client's display name is passed to this third-party provider. */
+    fun setShareClientName(share: Boolean) {
+        val id = integrationId.value
+        if (id.isNotEmpty() && thirdParty.isThirdParty(id)) {
+            viewModelScope.launch { thirdParty.setShareClientName(id, share) }
         }
     }
 

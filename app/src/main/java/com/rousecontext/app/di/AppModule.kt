@@ -44,6 +44,10 @@ import com.rousecontext.app.support.BatteryOptimization
 import com.rousecontext.app.support.BugReportUriBuilder
 import com.rousecontext.app.support.CrashReportingPreference
 import com.rousecontext.app.support.batteryExemptFlow
+import com.rousecontext.app.thirdparty.AndroidInstalledAppInfo
+import com.rousecontext.app.thirdparty.ExternalProviderDirectory
+import com.rousecontext.app.thirdparty.ThirdPartyDirectory
+import com.rousecontext.app.thirdparty.thirdPartyNotificationBody
 import com.rousecontext.app.token.RoomTokenStore
 import com.rousecontext.app.token.RoomTransactionRunner
 import com.rousecontext.app.token.TokenDatabase
@@ -63,6 +67,7 @@ import com.rousecontext.app.ui.viewmodels.NotificationSetupViewModel
 import com.rousecontext.app.ui.viewmodels.OnboardingViewModel
 import com.rousecontext.app.ui.viewmodels.OutreachSetupViewModel
 import com.rousecontext.app.ui.viewmodels.SettingsViewModel
+import com.rousecontext.app.ui.viewmodels.ThirdPartyEnableViewModel
 import com.rousecontext.app.ui.viewmodels.UsageSetupViewModel
 import com.rousecontext.bridge.McpSessionFactory
 import com.rousecontext.bridge.SessionHandler
@@ -432,11 +437,23 @@ val appModule = module {
             log = { Log.i("ExternalProviders", it) }
         ).also { it.start() }
     } bind ExternalIntegrations::class
+    // The UI's view of providers (#851): identity, condition, enable/disable.
+    single { AndroidInstalledAppInfo(androidContext().packageManager) }
+    single<ThirdPartyDirectory> {
+        val blocklist: ProviderBlocklist = get()
+        ExternalProviderDirectory(
+            manager = get(),
+            appInfo = get<AndroidInstalledAppInfo>(),
+            blockReason = { blocklist.blockReason(it) }
+        )
+    }
     single(createdAtStart = true) {
         val appScope: CoroutineScope = get(named("appScope"))
+        val appInfo: AndroidInstalledAppInfo = get()
         ExternalProviderPackageMonitor(
             context = androidContext(),
             manager = get(),
+            onPackageChanged = appInfo::invalidate,
             scope = CoroutineScope(appScope.coroutineContext + Dispatchers.IO)
         ).also { it.start() }
     }
@@ -482,7 +499,8 @@ val appModule = module {
             settingsProvider = get(),
             integrationDisplayNames = integrations.associate { it.id to it.displayName },
             activityClass = MainActivity::class.java,
-            idCounter = get()
+            idCounter = get(),
+            thirdPartyBody = thirdPartyNotificationBody(androidContext(), get())
         )
     } bind PerCallObserver::class
 
@@ -789,12 +807,16 @@ val appModule = module {
                 context = androidContext(),
                 triggers = refresher.ticks
             ),
-            deliveryWakeSupported = get<BackgroundDelivery>().isSupported
+            deliveryWakeSupported = get<BackgroundDelivery>().isSupported,
+            thirdParty = get()
         )
     }
-    viewModel { AddIntegrationViewModel(get(), get(), get()) }
-    viewModel { IntegrationManageViewModel(get(), get(), get(), get(), get(), get()) }
-    viewModel { AuditHistoryViewModel(get(), get(), get(), get()) }
+    viewModel { AddIntegrationViewModel(get(), get(), get(), thirdParty = get()) }
+    viewModel {
+        IntegrationManageViewModel(get(), get(), get(), get(), get(), get(), thirdParty = get())
+    }
+    viewModel { AuditHistoryViewModel(get(), get(), get(), get(), thirdParty = get()) }
+    viewModel { ThirdPartyEnableViewModel(directory = get()) }
     viewModel {
         SettingsViewModel(
             notificationSettingsProvider = get(),
@@ -830,7 +852,8 @@ val appModule = module {
         AuthorizationApprovalViewModel(
             get<McpSession>().authorizationCodeManager,
             get<McpSession>().deviceCodeManager,
-            androidContext().getSystemService(NotificationManager::class.java)
+            androidContext().getSystemService(NotificationManager::class.java),
+            thirdParty = get()
         )
     }
     viewModel { HealthConnectSetupViewModel(get(), get()) }

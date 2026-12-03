@@ -9,6 +9,7 @@ import androidx.navigation.compose.composable
 import com.rousecontext.app.R
 import com.rousecontext.app.auth.DeviceCredentialProvider
 import com.rousecontext.app.delivery.BackgroundDelivery
+import com.rousecontext.app.delivery.DeliveryActivation
 import com.rousecontext.app.state.PendingIntegrationSetup
 import com.rousecontext.app.state.deliveryNeedsSetupBeforeIntegration
 import com.rousecontext.app.ui.navigation.ConfigureNavBar
@@ -34,6 +35,7 @@ fun NavGraphBuilder.addIntegrationDestination(navController: NavController) {
         val viewModel: AddIntegrationViewModel = koinViewModel()
         val integrations by viewModel.pickerIntegrations
             .collectAsState()
+        val thirdParty by viewModel.thirdPartyEntries.collectAsState()
         val certProvisioningFlow: CertProvisioningFlow = koinInject()
         val credentialProvider: DeviceCredentialProvider = koinInject()
         val appScope: CoroutineScope = koinInject(named("appScope"))
@@ -42,27 +44,58 @@ fun NavGraphBuilder.addIntegrationDestination(navController: NavController) {
         val activation by delivery.activation.collectAsState()
         AddIntegrationPickerContent(
             integrations = integrations,
+            thirdParty = thirdParty,
+            onThirdParty = { packageName ->
+                navController.navigate(Routes.thirdPartyEnable(packageName))
+            },
             onSetUp = { id ->
-                // #474: a foss device that skipped Background delivery has no
-                // push endpoint and isn't registered yet, so setup would block
-                // silently in IntegrationSetupViewModel.awaitRegistrationIfNeeded.
-                // Remember the integration and redirect to the picker; the
-                // picker auto-resumes here once a distributor is chosen. On
-                // google/registered foss this is a no-op (NotApplicable/Active).
-                if (deliveryNeedsSetupBeforeIntegration(activation)) {
-                    pendingSetup.remember(id)
-                    navController.navigate(Routes.BACKGROUND_DELIVERY_BASE)
-                } else {
-                    // Kick off cert provisioning in the background while the
-                    // user configures the integration. Survives navigation
-                    // since it uses the app-scoped coroutine scope.
-                    appScope.launch {
-                        provisionCertsInBackground(credentialProvider, certProvisioningFlow)
+                beginIntegrationSetup(
+                    id = id,
+                    activation = activation,
+                    pendingSetup = pendingSetup,
+                    navController = navController,
+                    startProvisioning = {
+                        appScope.launch {
+                            provisionCertsInBackground(credentialProvider, certProvisioningFlow)
+                        }
                     }
-                    navController.navigate(setupRouteForIntegration(id))
-                }
+                )
             }
         )
+    }
+}
+
+/**
+ * Starts setup for integration [id], built-in or an already-enabled
+ * third-party provider (#851).
+ *
+ * #474: a foss device that skipped Background delivery has no push endpoint
+ * and isn't registered yet, so setup would block silently in
+ * IntegrationSetupViewModel.awaitRegistrationIfNeeded. Remember the
+ * integration and redirect to the picker; the picker auto-resumes here once a
+ * distributor is chosen. On google/registered foss this is a no-op
+ * (NotApplicable/Active). Otherwise cert provisioning is kicked off in the
+ * background (app-scoped, so it survives navigation) while the user
+ * configures the integration.
+ */
+internal fun beginIntegrationSetup(
+    id: String,
+    activation: DeliveryActivation,
+    pendingSetup: PendingIntegrationSetup,
+    navController: NavController,
+    startProvisioning: () -> Unit,
+    /** A route to drop from the back stack (inclusive) as setup starts. */
+    popUpToRoute: String? = null
+) {
+    val route = if (deliveryNeedsSetupBeforeIntegration(activation)) {
+        pendingSetup.remember(id)
+        Routes.BACKGROUND_DELIVERY_BASE
+    } else {
+        startProvisioning()
+        setupRouteForIntegration(id)
+    }
+    navController.navigate(route) {
+        if (popUpToRoute != null) popUpTo(popUpToRoute) { inclusive = true }
     }
 }
 

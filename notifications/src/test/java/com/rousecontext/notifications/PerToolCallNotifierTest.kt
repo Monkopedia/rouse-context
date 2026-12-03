@@ -126,6 +126,57 @@ class PerToolCallNotifierTest {
     }
 
     @Test
+    fun `a third-party provider's call names the app and carries a Third-party sub-text`() {
+        val thirdParty = PerToolCallNotifier(
+            context = context,
+            settingsProvider = settings,
+            integrationDisplayNames = mapOf("health" to "Health Connect"),
+            activityClass = DummyActivity::class.java,
+            idCounter = NotificationIdCounter(counterStore),
+            thirdPartyBody = { id ->
+                if (id ==
+                    "ext-0123456789ab"
+                ) {
+                    "Recipe Box \u00b7 Third-party, from F-Droid"
+                } else {
+                    null
+                }
+            }
+        )
+        runBlocking {
+            thirdParty.notifyIfEnabled(
+                event(
+                    provider = "ext-0123456789ab",
+                    toolName = "search_recipes",
+                    clientLabel = "Claude"
+                )
+            )
+            thirdParty.notifyIfEnabled(
+                event(provider = "health", toolName = "get_steps", clientLabel = "Claude")
+            )
+        }
+
+        val (external, builtIn) = Shadows.shadowOf(manager).allNotifications
+            .partition {
+                it.extras.getCharSequence(Notification.EXTRA_TITLE).toString() ==
+                    "Claude used Search Recipes"
+            }.let { it.first.single() to it.second.single() }
+        assertEquals(
+            "Recipe Box \u00b7 Third-party, from F-Droid",
+            external.extras.getCharSequence(Notification.EXTRA_TEXT).toString()
+        )
+        assertEquals(
+            "Third-party",
+            external.extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()
+        )
+        assertEquals(
+            "Health Connect",
+            builtIn.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+        )
+        assertNull(builtIn.extras.getCharSequence(Notification.EXTRA_SUB_TEXT))
+    }
+
+    @Test
     fun `Unknown client renders as 'Unknown (#N) used Get Steps'`() {
         runBlocking {
             notifier.notifyIfEnabled(

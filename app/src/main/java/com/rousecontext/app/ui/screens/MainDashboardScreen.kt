@@ -16,15 +16,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Circle
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -45,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -53,14 +57,22 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.rousecontext.app.BuildConfig
 import com.rousecontext.app.R
+import com.rousecontext.app.thirdparty.ThirdPartyApp
+import com.rousecontext.app.thirdparty.ThirdPartyCondition
+import com.rousecontext.app.ui.components.AppIconTile
+import com.rousecontext.app.ui.components.BuiltInIconTile
 import com.rousecontext.app.ui.components.ErrorState
 import com.rousecontext.app.ui.components.ListDivider
 import com.rousecontext.app.ui.components.LoadingIndicator
 import com.rousecontext.app.ui.components.SectionHeader
+import com.rousecontext.app.ui.components.StatusWithIcon
+import com.rousecontext.app.ui.components.ThirdPartySourceLine
 import com.rousecontext.app.ui.components.ToolCallRow
+import com.rousecontext.app.ui.components.WarningBadge
 import com.rousecontext.app.ui.components.appBarColors
 import com.rousecontext.app.ui.components.navBarContainerColor
 import com.rousecontext.app.ui.components.navBarItemColors
+import com.rousecontext.app.ui.theme.LocalExtendedColors
 import com.rousecontext.app.ui.theme.RouseContextTheme
 
 enum class ConnectionStatus { CONNECTED, DISCONNECTED }
@@ -72,7 +84,11 @@ data class IntegrationItem(
     val id: String,
     val name: String,
     val status: IntegrationStatus,
-    val url: String
+    val url: String,
+    /** Set for a third-party provider (#851): labelled with the chip and its install source. */
+    val thirdParty: ThirdPartyApp? = null,
+    /** A third-party provider's condition (paused, needs an update, blocked). */
+    val condition: ThirdPartyCondition? = null
 )
 
 enum class TerminalReason { KeyGenerationFailed, CnMismatch }
@@ -957,6 +973,9 @@ private fun EmptyIntegrationsCard(onAdd: () -> Unit) {
 
 @Composable
 private fun IntegrationRow(integration: IntegrationItem, onClick: () -> Unit) {
+    val condition = integration.condition
+    val dimmed = condition is ThirdPartyCondition.SigningChanged ||
+        condition is ThirdPartyCondition.Blocked
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -965,20 +984,25 @@ private fun IntegrationRow(integration: IntegrationItem, onClick: () -> Unit) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-            Icon(
-                imageVector = Icons.Default.Circle,
-                contentDescription = null,
-                modifier = Modifier.size(10.dp),
-                tint = when (integration.status) {
-                    IntegrationStatus.ACTIVE -> MaterialTheme.colorScheme.primary
-                    IntegrationStatus.PENDING -> MaterialTheme.colorScheme.tertiary
-                }
-            )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .weight(1f)
+                .alpha(if (dimmed) DIMMED_ROW_ALPHA else 1f)
+        ) {
+            val app = integration.thirdParty
+            if (app != null) {
+                AppIconTile(app, size = ROW_ICON_SIZE)
+            } else {
+                BuiltInIconTile(integration.id, size = ROW_ICON_SIZE)
+            }
             Spacer(modifier = Modifier.width(dimensionResource(R.dimen.spacing_md)))
             Column {
                 Text(integration.name, style = MaterialTheme.typography.bodyLarge)
-                if (integration.status == IntegrationStatus.PENDING) {
+                if (app != null) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    ThirdPartySourceLine(app.installSource)
+                } else if (integration.status == IntegrationStatus.PENDING) {
                     Text(
                         stringResource(R.string.screen_dashboard_integration_pending_subtitle),
                         style = MaterialTheme.typography.bodySmall,
@@ -987,7 +1011,39 @@ private fun IntegrationRow(integration: IntegrationItem, onClick: () -> Unit) {
                 }
             }
         }
-        Text(
+        Spacer(modifier = Modifier.width(dimensionResource(R.dimen.spacing_sm)))
+        IntegrationRowTrailing(integration)
+    }
+}
+
+@Composable
+private fun IntegrationRowTrailing(integration: IntegrationItem) {
+    when (integration.condition) {
+        is ThirdPartyCondition.SigningChanged -> StatusWithIcon(
+            icon = Icons.Default.PauseCircle,
+            label = stringResource(R.string.third_party_status_paused),
+            sub = stringResource(R.string.third_party_status_signing_changed),
+            tint = LocalExtendedColors.current.warningAccent
+        )
+        is ThirdPartyCondition.Blocked -> StatusWithIcon(
+            icon = Icons.Default.Block,
+            label = stringResource(R.string.third_party_status_blocked),
+            sub = stringResource(R.string.third_party_status_cant_be_used),
+            tint = MaterialTheme.colorScheme.error
+        )
+        ThirdPartyCondition.NeedsUpdate -> Column(horizontalAlignment = Alignment.End) {
+            WarningBadge(
+                stringResource(R.string.third_party_status_update_needed),
+                Icons.Default.SystemUpdate
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                stringResource(R.string.third_party_status_tools_error),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        ThirdPartyCondition.Ready, null -> Text(
             text = when (integration.status) {
                 IntegrationStatus.ACTIVE ->
                     stringResource(R.string.screen_dashboard_integration_active)
@@ -1002,6 +1058,9 @@ private fun IntegrationRow(integration: IntegrationItem, onClick: () -> Unit) {
         )
     }
 }
+
+private val ROW_ICON_SIZE = 32.dp
+private const val DIMMED_ROW_ALPHA = 0.5f
 
 @Composable
 private fun EmptyRecentActivityCard() {

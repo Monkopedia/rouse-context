@@ -3,11 +3,13 @@ package com.rousecontext.app.ui.screens
 import android.content.res.Configuration
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -23,14 +25,19 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
 import com.rousecontext.app.R
+import com.rousecontext.app.thirdparty.ThirdPartyApp
+import com.rousecontext.app.ui.components.AppIconTile
 import com.rousecontext.app.ui.components.ErrorState
 import com.rousecontext.app.ui.components.LoadingIndicator
+import com.rousecontext.app.ui.components.ThirdPartySourceLine
 import com.rousecontext.app.ui.components.appBarColors
 import com.rousecontext.app.ui.format.DisplayDateFormat
 import com.rousecontext.app.ui.theme.RouseContextTheme
@@ -52,7 +59,11 @@ data class AuditDetailState(
     val timestampMillis: Long = 0L,
     val durationMs: Long = 0L,
     val argumentsJson: String? = null,
-    val resultJson: String? = null
+    val resultJson: String? = null,
+    /** Set when the call went to a third-party provider (#851). */
+    val thirdParty: ThirdPartyApp? = null,
+    /** That provider's description of the tool, shown as its claim. */
+    val toolDescription: String? = null
 )
 
 /**
@@ -129,10 +140,35 @@ private fun LoadedAuditDetail(state: AuditDetailState, modifier: Modifier = Modi
         }
 
         DetailSection(label = stringResource(R.string.screen_audit_detail_provider)) {
-            Text(
-                text = state.provider,
-                style = MaterialTheme.typography.bodyLarge
-            )
+            val app = state.thirdParty
+            if (app == null) {
+                Text(
+                    text = state.provider,
+                    style = MaterialTheme.typography.bodyLarge
+                )
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    AppIconTile(app, size = PROVIDER_ICON_SIZE)
+                    Spacer(modifier = Modifier.width(dimensionResource(R.dimen.spacing_sm)))
+                    Text(text = app.name, style = MaterialTheme.typography.bodyLarge)
+                }
+                Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_xs)))
+                ThirdPartySourceLine(app.installSource)
+            }
+        }
+
+        val app = state.thirdParty
+        if (app != null && !state.toolDescription.isNullOrBlank()) {
+            DetailSection(label = stringResource(R.string.third_party_audit_tool_description)) {
+                Text(
+                    text = stringResource(
+                        R.string.third_party_says_quoted,
+                        app.name,
+                        state.toolDescription
+                    ),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
         }
 
         // Timestamp
@@ -205,6 +241,8 @@ private fun CodeBlock(text: String, modifier: Modifier = Modifier) {
         )
     }
 }
+
+private val PROVIDER_ICON_SIZE = 24.dp
 
 private fun formatTimestamp(millis: Long, unknownLabel: String): String {
     if (millis == 0L) return unknownLabel
