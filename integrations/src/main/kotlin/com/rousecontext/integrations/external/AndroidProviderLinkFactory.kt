@@ -27,18 +27,20 @@ import kotlinx.coroutines.withTimeoutOrNull
 /**
  * Opens a [ProviderLink] to a provider service with real Binder calls:
  *
- * 1. `bindService` (BIND_AUTO_CREATE | BIND_NOT_FOREGROUND) on the explicit
- *    [component] with [McpProviderContract.ACTION_MCP_PROVIDER];
+ * 1. `bindService` (BIND_AUTO_CREATE) on the explicit [component] with
+ *    [McpProviderContract.ACTION_MCP_PROVIDER];
  * 2. `linkToDeath` on the returned binder;
  * 3. `protocolVersion()`, refusing anything outside
  *    [ExternalProviderPolicy.SUPPORTED_PROTOCOL_VERSIONS] WITHOUT calling connect;
  * 4. `connect()` with one end of `ParcelFileDescriptor.createSocketPair()`,
  *    keeping the other.
  *
- * BIND_NOT_FOREGROUND: Rouse runs a foreground service during sessions, and a
- * plain binding would lift a third-party provider's process to foreground
- * importance for as long as it is bound. The provider keeps background
- * priority instead; it is still kept alive by the binding.
+ * BIND_AUTO_CREATE only, deliberately NOT BIND_NOT_FOREGROUND: while Rouse
+ * runs its foreground service, the bound provider shares that priority, so it
+ * gets foreground CPU and keeps network access under Doze (which is exactly
+ * when an FCM wake brings Rouse up). Reliability of the call wins; the
+ * priority sharing is limited by the short idle unbind
+ * ([ExternalProviderPolicy.IDLE_UNBIND_MS]).
  *
  * The binder handshake (steps 2-4) runs in its own job in [scope] on
  * [ioDispatcher], never the main thread, and [open] only AWAITS it, with
@@ -98,6 +100,8 @@ class AndroidProviderLinkFactory(
             withContext(NonCancellable) { binding.unbind() }
             throw e
         } catch (e: ProviderException) {
+            // Includes the handshake's own timeout: a late link must be closed too.
+            handshake?.let(::abandon)
             binding.unbind()
             throw e
         }
@@ -139,6 +143,12 @@ class AndroidProviderLinkFactory(
         provider.protocolVersion()
     } catch (e: RemoteException) {
         throw ProviderException.StartFailed(providerName, "it stopped while starting", e)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: RuntimeException) {
+        // Binder relays a provider's IllegalArgumentException, NPE etc. to us.
+        // Any of them is a failed start for this provider, never a Rouse crash.
+        throw ProviderException.StartFailed(providerName, "it failed while starting", e)
     }
 
     /** Hands the provider one end of a fresh socketpair and returns the other. */
@@ -156,6 +166,8 @@ class AndroidProviderLinkFactory(
             throw e
         } catch (e: IllegalStateException) {
             ProviderException.StartFailed(providerName, "it was shutting down", e)
+        } catch (e: RuntimeException) {
+            ProviderException.StartFailed(providerName, "it failed while connecting", e)
         } finally {
             // Binder sent the provider its own copy; ours is no longer needed.
             closeQuietly(pair[1])
@@ -218,7 +230,7 @@ class AndroidProviderLinkFactory(
     }
 
     private companion object {
-        const val BIND_FLAGS = Context.BIND_AUTO_CREATE or Context.BIND_NOT_FOREGROUND
+        const val BIND_FLAGS = Context.BIND_AUTO_CREATE
 
         fun closeQuietly(closeable: java.io.Closeable) {
             try {

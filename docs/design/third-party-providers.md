@@ -187,14 +187,14 @@ An enabled provider is an integration with the id **`ext-<first 12 hex of SHA-25
 ### Binding and the socket
 
 - **On demand.** Nothing is bound until a request needs the provider. `AndroidProviderLinkFactory` takes these steps:
-  1. `bindService(BIND_AUTO_CREATE | BIND_NOT_FOREGROUND)` on the explicit component;
+  1. `bindService(BIND_AUTO_CREATE)` on the explicit component;
   2. `linkToDeath`;
   3. `protocolVersion()`. A version outside the supported range (1..1) is refused **before** `connect()`.
   4. `connect()` with one end of `createSocketPair()`.
 
   Binder calls run on `Dispatchers.IO`, in their own job: the caller only *awaits* them, for at most 10 s. A binder transaction cannot be interrupted, so a provider whose `protocolVersion()` or `connect()` never returns would otherwise hold the call (and the connection lock) forever. On timeout the service is unbound and the call fails with "…could not be started (it didn't answer)"; if the abandoned transaction ever finishes, its socket is closed.
-- **Priority.** `BIND_NOT_FOREGROUND` keeps a provider's process at background importance. Rouse runs a foreground service during sessions, and a plain binding would lift every bound third-party process to foreground importance for as long as it stays bound. The binding still keeps the provider alive while it is in use. (Decided on review of #856. If on-device testing shows calls being throttled enough to matter, that gets reported, not silently reverted.)
-- **Idle unbind.** The socket is closed and the service unbound 60 s after the last call ends.
+- **Priority: `BIND_AUTO_CREATE` only, not `BIND_NOT_FOREGROUND`.** While Rouse runs its foreground service, a bound provider shares that priority. `BIND_NOT_FOREGROUND` was tried during review of #856 and reverted. It caps the provider at a background process state, which has two effects. The provider gets background CPU, so heavy tools hit the 30 s cap more often. It may also lose network access under Doze or power-save restrictions, and Doze is exactly when an FCM wake brings Rouse up. Reliable calls matter more than keeping a third-party process from sharing Rouse's priority. The sharing is limited instead by unbinding after 30 s idle, the main reason that timeout is short. A call that throws any exception over Binder (`protocolVersion()`, `connect()`) unbinds and becomes "…could not be started…".
+- **Idle unbind.** The socket is closed and the service unbound 30 s after the last call ends.
 - **The client.** `ProviderMcpClient` is Rouse's own MCP client over the library's `StdioFramedTransport`. It does not use the SDK `Client`, because SDK 0.11.1's client never fires `RequestOptions.timeout`, sends no cancel when the calling job is cancelled, and hides the JSON-RPC id the host needs to cancel a request itself. This client owns the ids. On a timeout, and on cancellation of the calling coroutine, it sends `notifications/cancelled` for that id. It drops late responses, answers the provider's `ping`, and refuses every other provider-to-client request. Rouse offers no sampling, roots or elicitation. It sends a `progressToken` and routes progress back to the caller.
 - **Teardown.**
   - Rouse's socket streams call `Os.shutdown` before closing. Closing a descriptor does not wake a thread blocked in `read()`, but shutting the socket down does, and it gives the provider EOF.

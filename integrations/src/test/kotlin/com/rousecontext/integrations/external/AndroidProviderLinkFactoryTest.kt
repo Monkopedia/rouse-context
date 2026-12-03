@@ -2,6 +2,7 @@ package com.rousecontext.integrations.external
 
 import android.app.Application
 import android.content.ComponentName
+import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import androidx.test.core.app.ApplicationProvider
@@ -47,9 +48,19 @@ class AndroidProviderLinkFactoryTest {
 
     private class StubProvider(private val version: () -> Int) : IMcpProvider.Stub() {
         val connectCalled = AtomicBoolean(false)
+        val unlinked = AtomicBoolean(false)
+
+        val connected = CountDownLatch(1)
+
         override fun protocolVersion(): Int = version()
         override fun connect(socket: ParcelFileDescriptor?) {
             connectCalled.set(true)
+            connected.countDown()
+        }
+
+        override fun unlinkToDeath(recipient: IBinder.DeathRecipient, flags: Int): Boolean {
+            unlinked.set(true)
+            return true
         }
     }
 
@@ -104,5 +115,40 @@ class AndroidProviderLinkFactoryTest {
         assertTrue("took $elapsedMs ms", elapsedMs < 5_000)
         assertEquals(1, shadowOf(app).unboundServiceConnections.size)
         assertFalse(stub.connectCalled.get())
+    }
+
+    @Test
+    fun `a handshake that answers after the timeout has its socket and death link released`() {
+        val stub = StubProvider {
+            release.await(1, TimeUnit.MINUTES)
+            1
+        }
+        install(stub)
+        val failure = open(timeoutMs = 300).exceptionOrNull()
+        assertTrue("$failure", failure is ProviderException.StartFailed)
+
+        // The provider finally answers; the abandoned handshake then connects.
+        release.countDown()
+        assertTrue("connect() never ran", stub.connected.await(10, TimeUnit.SECONDS))
+        // Rouse must close what that late handshake produced: its end of the
+        // socket and the death link.
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (!stub.unlinked.get() && System.nanoTime() < deadline) Thread.sleep(10)
+        assertTrue("the death link leaked", stub.unlinked.get())
+        // ParcelSocketLink.close() closes (and shuts down) both of Rouse's socket
+        // streams and only then runs onClose, which unlinks the death
+        // recipient and unbinds. So the unlink above proves the whole close
+        // ran. (Robolectric's socketpair does not deliver EOF to the peer, so
+        // the provider side of the socket cannot be observed here.)
+        assertTrue(stub.connectCalled.get())
+    }
+
+    @Test
+    fun `a provider throwing from protocolVersion is a start failure and is unbound`() {
+        install(StubProvider { throw IllegalArgumentException("nope") })
+        val failure = open(timeoutMs = 5_000).exceptionOrNull()
+        assertTrue("$failure", failure is ProviderException.StartFailed)
+        assertTrue(failure!!.message!!, failure.message!!.contains("Fake could not be started"))
+        assertEquals(1, shadowOf(app).unboundServiceConnections.size)
     }
 }

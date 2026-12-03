@@ -34,8 +34,12 @@ object ExternalProviderPolicy {
     /** Cap on `tools/list` pages followed for one listing. */
     const val MAX_TOOL_PAGES: Int = 20
 
-    /** Unbind a provider after this long with no call in flight. */
-    const val IDLE_UNBIND_MS: Long = 60_000L
+    /**
+     * Unbind a provider after this long with no call in flight. Kept short on
+     * purpose: while bound, the provider shares Rouse's foreground priority
+     * (see AndroidProviderLinkFactory), and this bounds how long it keeps it.
+     */
+    const val IDLE_UNBIND_MS: Long = 30_000L
 
     /** How long a bind plus the `initialize` handshake may take. */
     const val CONNECT_TIMEOUT_MS: Long = 10_000L
