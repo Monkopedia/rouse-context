@@ -547,8 +547,9 @@ class TestRelayManager(
 
     /**
      * The relay's provider blocklist file (#852). Kept inside [tempDir] so the
-     * relay never reads a host-level `/etc/rouse-relay` file. Absent until a
-     * test writes it; the relay re-reads it on every request.
+     * relay never reads a host-level `/etc/rouse-relay` file. Created empty
+     * (an empty list) when the config is written, as deploys do; a missing
+     * file makes the relay answer 500. The relay re-reads it on every request.
      */
     fun providerBlocklistFile(): File = File(tempDir, "provider-blocklist.toml")
 
@@ -605,6 +606,7 @@ class TestRelayManager(
         """.trimIndent()
 
         File(tempDir, "relay.toml").writeText(config)
+        providerBlocklistFile().let { if (!it.exists()) it.writeText("") }
     }
 
     private fun startRelay(port: Int, testAdminPort: Int? = null): Process {

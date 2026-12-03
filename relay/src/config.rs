@@ -97,10 +97,16 @@ impl GitHubConfig {
 ///
 /// The file is hand-edited TOML; see [`crate::provider_blocklist`] for the
 /// format. It is re-read on every request, so an edit takes effect without a
-/// restart. A missing file (or an empty `path`) serves an empty list.
+/// restart. An empty file is an empty list. A missing file is an error (500,
+/// plus an ERROR at startup): owner decision on #854, so a relay that was
+/// never configured can't be mistaken for one with nothing blocked. Deploys
+/// create an empty file if none exists.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ProviderBlocklistConfig {
+    /// `false` switches the endpoint off: it answers 404 and the file is
+    /// never read. Default `true`.
+    pub enabled: bool,
     /// Path to the blocklist file. Default:
     /// `/etc/rouse-relay/provider-blocklist.toml`.
     pub path: String,
@@ -109,6 +115,7 @@ pub struct ProviderBlocklistConfig {
 impl Default for ProviderBlocklistConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             path: "/etc/rouse-relay/provider-blocklist.toml".to_string(),
         }
     }

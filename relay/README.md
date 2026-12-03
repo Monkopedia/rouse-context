@@ -76,7 +76,8 @@ installed apps reaches the relay. The endpoint is public (no client cert).
 
 ```toml
 [provider_blocklist]
-path = "/etc/rouse-relay/provider-blocklist.toml"
+enabled = true                                    # default
+path = "/etc/rouse-relay/provider-blocklist.toml" # default
 ```
 
 **Format:** one `[[blocked]]` table per certificate. The fingerprint is the
@@ -91,9 +92,22 @@ reason = "Exfiltrates contacts"
 ```
 
 The file is re-read on every request, so edits take effect without a restart.
-A missing or empty file serves an empty list. A file that fails to parse (bad
-TOML, unknown key, or a fingerprint that isn't 32 bytes of hex) answers `500`
-and logs an error, so apps keep their last good copy instead of being unblocked.
+An empty file serves an empty list. A **missing** file, or one that fails to
+parse (bad TOML, unknown key, or a fingerprint that isn't 32 bytes of hex),
+answers `500` and logs an error, so apps keep their last good copy instead of
+being unblocked. Missing is an error by design (owner decision on #854): an
+unconfigured relay should be visible, and an empty file is easy to make. The
+relay also logs the file's status at startup, at ERROR if it's unusable.
+
+**Provisioning:** `deploy/provider-blocklist.toml` (comments only, so an empty
+list) is the seed. The `relay-deploy.yml` workflow and `deploy/deploy.sh` copy
+it to `/etc/rouse-relay/provider-blocklist.toml` **only if that file doesn't
+exist**, so they never overwrite the hand-edited list; `deploy/setup-vps.sh`
+creates an empty one on a fresh host.
+
+**Turning it off:** set `enabled = false` under `[provider_blocklist]`. The
+endpoint then answers `404` without reading any file, and apps keep their last
+good copy. An empty `path` is not a way to disable it; it's treated as missing.
 
 **Response:**
 

@@ -13,6 +13,9 @@ use std::sync::Arc;
 use crate::api::{ApiError, AppState};
 
 pub async fn handle_provider_blocklist(State(state): State<Arc<AppState>>) -> Response {
+    if !state.config.provider_blocklist.enabled {
+        return ApiError::not_found("provider blocklist is disabled on this relay").into_response();
+    }
     match crate::provider_blocklist::load(&state.config.provider_blocklist.path).await {
         Ok(list) => {
             let etag = format!("\"{}\"", list.version);

@@ -19,10 +19,13 @@
 //! reason = "Exfiltrates contacts"
 //! ```
 //!
-//! A missing or empty file means nothing is blocked. A file that fails to
-//! parse, or holds a fingerprint that is not 32 bytes of hex, is an error: the
-//! endpoint answers 500 rather than an empty list, so apps keep their last good
-//! copy instead of silently unblocking everything.
+//! An empty file means nothing is blocked. A missing file, a file that fails to
+//! parse, or one holding a fingerprint that is not 32 bytes of hex is an error:
+//! the endpoint answers 500 rather than an empty list, so apps keep their last
+//! good copy instead of silently unblocking everything. Treating a missing file
+//! as an error is the owner's call on #854: it makes an unconfigured relay
+//! visible, and an empty file is easy to create. To switch the endpoint off,
+//! set `enabled = false` (it then answers 404).
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,6 +37,8 @@ pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum BlocklistError {
+    #[error("blocklist file {0:?} does not exist (create an empty file for an empty list)")]
+    Missing(String),
     #[error("failed to read blocklist file: {0}")]
     Io(#[from] std::io::Error),
     #[error("blocklist file is larger than {MAX_FILE_BYTES} bytes")]
@@ -124,23 +129,43 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Load the list from `path`. An empty `path` or a missing file is an empty
-/// list; anything else that goes wrong is an error.
+/// Load the list from `path`. A missing file (or an empty `path`) is
+/// [`BlocklistError::Missing`]; an empty file is an empty list.
 pub async fn load(path: &str) -> Result<ProviderBlocklist, BlocklistError> {
     if path.is_empty() {
-        return Ok(from_entries(Vec::new()));
+        return Err(BlocklistError::Missing(String::new()));
     }
-    let path = Path::new(path);
     match tokio::fs::metadata(path).await {
         Ok(meta) if meta.len() > MAX_FILE_BYTES => return Err(BlocklistError::TooLarge),
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(from_entries(Vec::new()));
+            return Err(BlocklistError::Missing(path.to_string()));
         }
         Err(e) => return Err(e.into()),
     }
-    let contents = tokio::fs::read_to_string(path).await?;
+    let contents = tokio::fs::read_to_string(Path::new(path)).await?;
     parse(&contents)
+}
+
+/// Startup check: log what the endpoint will serve, loudly if it will fail.
+pub async fn log_startup_status(config: &crate::config::ProviderBlocklistConfig) {
+    if !config.enabled {
+        tracing::warn!("provider blocklist disabled (provider_blocklist.enabled = false); GET /provider-blocklist answers 404");
+        return;
+    }
+    match load(&config.path).await {
+        Ok(list) => tracing::info!(
+            path = %config.path,
+            entries = list.entries.len(),
+            version = %list.version,
+            "provider blocklist loaded"
+        ),
+        Err(e) => tracing::error!(
+            path = %config.path,
+            error = %e,
+            "provider blocklist unusable; GET /provider-blocklist will answer 500 until it is fixed"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -173,6 +198,33 @@ mod tests {
         .unwrap();
         assert_eq!(list.entries.len(), 1);
         assert_eq!(list.entries[0].reason, "one");
+    }
+
+    #[tokio::test]
+    async fn missing_file_is_an_error_and_empty_file_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope.toml");
+        assert!(matches!(
+            load(missing.to_str().unwrap()).await,
+            Err(BlocklistError::Missing(_))
+        ));
+        assert!(matches!(load("").await, Err(BlocklistError::Missing(_))));
+
+        let empty = dir.path().join("empty.toml");
+        std::fs::write(&empty, "").unwrap();
+        assert!(load(empty.to_str().unwrap())
+            .await
+            .unwrap()
+            .entries
+            .is_empty());
+    }
+
+    #[test]
+    fn shipped_deploy_seed_is_an_empty_list() {
+        // deploy/provider-blocklist.toml is what deploys install on a host
+        // with no blocklist; it must parse, and block nothing.
+        let seed = include_str!("../../deploy/provider-blocklist.toml");
+        assert!(parse(seed).unwrap().entries.is_empty());
     }
 
     #[test]

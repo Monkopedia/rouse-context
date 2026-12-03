@@ -175,9 +175,9 @@ class RelayApiClientIntegrationTest {
     @Test
     fun `fetchProviderBlocklist serves the relay's file and the app blocks from it`(): Unit =
         runBlocking {
-            // No file yet: an empty list.
+            // The fixture seeds an empty file, as deploys do: an empty list.
             val empty = assertSuccess(api.fetchProviderBlocklist())
-            assertTrue(empty.entries.isEmpty(), "missing file must serve an empty list")
+            assertTrue(empty.entries.isEmpty(), "empty file must serve an empty list")
 
             val fp = "ab".repeat(32)
             relayManager.providerBlocklistFile().writeText(
@@ -198,6 +198,14 @@ class RelayApiClientIntegrationTest {
             )
             assertIs<ProviderBlocklist.RefreshResult.Updated>(blocklist.refresh())
             assertTrue(blocklist.isBlocked(fp))
+
+            // A missing file is a relay error (#854), and the app keeps its list.
+            assertTrue(relayManager.providerBlocklistFile().delete())
+            val missing = api.fetchProviderBlocklist()
+            assertIs<RelayApiResult.Error>(missing)
+            assertEquals(500, missing.statusCode)
+            assertIs<ProviderBlocklist.RefreshResult.Failed>(blocklist.refresh())
+            assertTrue(blocklist.isBlocked(fp), "fetch error must keep the last good list")
         }
 
     @Test

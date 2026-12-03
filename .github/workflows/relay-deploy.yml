@@ -113,6 +113,12 @@ jobs:
             "$RENDER_DIR/firebase-sa.json" \
             "$VPS_USER@$VPS_HOST":/tmp/rouse-relay.firebase-sa.json.new
 
+          # Provider blocklist seed (#852). Installed only if the host has no
+          # blocklist yet; the live file is hand-edited and never overwritten.
+          scp -i ~/.ssh/deploy_key \
+            deploy/provider-blocklist.toml \
+            "$VPS_USER@$VPS_HOST":/tmp/rouse-relay.provider-blocklist.toml.new
+
           ssh -i ~/.ssh/deploy_key "$VPS_USER@$VPS_HOST" bash -s <<'EOF'
           set -u -o pipefail
 
@@ -130,6 +136,15 @@ jobs:
           sudo mv /tmp/rouse-relay.firebase-sa.json.new /etc/rouse-relay/firebase-sa.json
           sudo chown root:relay /etc/rouse-relay/firebase-sa.json
           sudo chmod 0640 /etc/rouse-relay/firebase-sa.json
+
+          # Provider blocklist: a missing file makes GET /provider-blocklist
+          # answer 500, so seed an empty one. Never replace an existing list.
+          if [ ! -e /etc/rouse-relay/provider-blocklist.toml ]; then
+            sudo install -o root -g relay -m 0644 \
+              /tmp/rouse-relay.provider-blocklist.toml.new \
+              /etc/rouse-relay/provider-blocklist.toml
+          fi
+          rm -f /tmp/rouse-relay.provider-blocklist.toml.new
 
           sudo systemctl restart rouse-relay || echo "Service not fully configured yet"
           sleep 2

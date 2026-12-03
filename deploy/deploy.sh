@@ -33,6 +33,7 @@ echo "=== Deploying to $REMOTE ==="
 scp "$BINARY" "$REMOTE":/opt/rouse-relay/rouse-relay.new
 scp deploy/relay.toml.production "$REMOTE":/etc/rouse-relay/relay.toml
 scp deploy/relay.service "$REMOTE":/tmp/relay.service
+scp deploy/provider-blocklist.toml "$REMOTE":/tmp/provider-blocklist.toml
 
 ssh "$REMOTE" bash -s <<'REMOTE_SCRIPT'
 set -euo pipefail
@@ -40,6 +41,12 @@ sudo mv /opt/rouse-relay/rouse-relay.new /opt/rouse-relay/rouse-relay
 sudo chmod +x /opt/rouse-relay/rouse-relay
 sudo cp /tmp/relay.service /etc/systemd/system/rouse-relay.service
 sudo systemctl daemon-reload
+# Seed an empty provider blocklist (#852) only if none exists: a missing file
+# makes GET /provider-blocklist answer 500. Never overwrite the live list.
+if [ ! -e /etc/rouse-relay/provider-blocklist.toml ]; then
+    sudo install -o root -g relay -m 0644 /tmp/provider-blocklist.toml /etc/rouse-relay/provider-blocklist.toml
+fi
+rm -f /tmp/provider-blocklist.toml
 sudo systemctl restart rouse-relay
 sleep 2
 sudo systemctl status rouse-relay --no-pager
