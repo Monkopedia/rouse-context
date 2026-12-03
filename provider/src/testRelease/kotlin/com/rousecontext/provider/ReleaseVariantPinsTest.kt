@@ -36,4 +36,12 @@ class ReleaseVariantPinsTest {
             )
         )
     }
+
+    @Test
+    fun `the release library accepts only the release bind permission`() {
+        assertEquals(
+            setOf(McpProviderContract.PERMISSION_BIND_MCP_PROVIDER),
+            McpProviderContract.BIND_PERMISSIONS
+        )
+    }
 }

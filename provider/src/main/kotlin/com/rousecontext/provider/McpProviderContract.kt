@@ -33,6 +33,18 @@ object McpProviderContract {
         "com.rousecontext.permission.BIND_MCP_PROVIDER"
 
     /**
+     * Every bind-permission name a caller may hold to be accepted: the release
+     * name [PERMISSION_BIND_MCP_PROVIDER], plus, in DEBUG builds of this library
+     * only, the name debug Rouse defines
+     * (`com.rousecontext.debug.permission.BIND_MCP_PROVIDER`). Release and debug
+     * Rouse are signed with different keys and cannot both define one name.
+     * Each accepted name is checked independently against the full
+     * [CallerPolicy] (Rouse definer, signature level, pinned certificate).
+     */
+    val BIND_PERMISSIONS: Set<String> =
+        setOf(PERMISSION_BIND_MCP_PROVIDER) + VariantPins.EXTRA_BIND_PERMISSIONS
+
+    /**
      * Package names of Rouse Context builds allowed to define
      * [PERMISSION_BIND_MCP_PROVIDER] and call [IMcpProvider.connect]: the release
      * app and its debug variant (`applicationIdSuffix = ".debug"`).

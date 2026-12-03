@@ -4,6 +4,7 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rousecontext.api.CrashReporter
+import com.rousecontext.api.ExternalIntegrations
 import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.app.cert.LazyWebSocketFactory
 import com.rousecontext.app.state.DeviceRegistrationStatus
@@ -76,7 +77,12 @@ class IntegrationSetupViewModel(
     // DeviceCredentialProvider (Firebase token for `google`, keypair proof for
     // `foss`). Tests inject their own provider. Issues #461 / #462.
     private val credentialProvider: suspend () -> DeviceCredential? = { null },
-    private val crashReporter: CrashReporter = CrashReporter.NoOp
+    private val crashReporter: CrashReporter = CrashReporter.NoOp,
+    /**
+     * Enabled third-party providers (#850). The relay replaces the secret set
+     * wholesale, so they must ride along on every push or their URLs die.
+     */
+    private val externalIntegrations: ExternalIntegrations = ExternalIntegrations.None
 ) : ViewModel() {
 
     private val _state = MutableStateFlow<IntegrationSetupState>(IntegrationSetupState.Idle)
@@ -272,6 +278,19 @@ class IntegrationSetupViewModel(
      *
      * Retries transient failures with exponential backoff.
      */
+    /**
+     * Only enabled integrations (plus the one being set up). Sending a disabled
+     * id would make the relay mint a secret for it and undo the disable
+     * relay-side. Matches IntegrationSecretsSynchronizer. Enabled third-party
+     * providers ride along, since the relay replaces the set wholesale.
+     */
+    private suspend fun idsToPush(): List<String> {
+        externalIntegrations.awaitReady()
+        return integrationIds.filter {
+            it == integrationId || stateStore.isUserEnabled(it)
+        } + externalIntegrations.enabledIds.value.sorted()
+    }
+
     private suspend fun pushIntegrationSecrets() {
         val subdomain = certStore.getSubdomain()
         if (subdomain == null) {
@@ -285,12 +304,7 @@ class IntegrationSetupViewModel(
             return
         }
 
-        // Only enabled integrations (plus the one being set up). Sending a
-        // disabled id would make the relay mint a secret for it and undo the
-        // disable relay-side. Matches IntegrationSecretsSynchronizer.
-        val enabledIds = integrationIds.filter {
-            it == integrationId || stateStore.isUserEnabled(it)
-        }
+        val enabledIds = idsToPush()
 
         var backoffMs = INITIAL_BACKOFF_MS
         repeat(SECRETS_PUSH_ATTEMPTS) { attempt ->

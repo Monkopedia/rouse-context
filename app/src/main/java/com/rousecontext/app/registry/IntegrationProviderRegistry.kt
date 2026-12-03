@@ -1,10 +1,12 @@
 package com.rousecontext.app.registry
 
+import com.rousecontext.api.ExternalIntegrations
 import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.api.McpIntegration
 import com.rousecontext.mcp.core.McpServerProvider
 import com.rousecontext.mcp.core.ProviderRegistry
 import com.rousecontext.mcp.core.ReadinessGate
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,7 +36,12 @@ import kotlinx.coroutines.launch
 class IntegrationProviderRegistry(
     integrations: List<McpIntegration>,
     stateStore: IntegrationStateStore,
-    appScope: CoroutineScope
+    appScope: CoroutineScope,
+    /**
+     * Third-party providers (#850). Their ids are their paths (`ext-<hash>`)
+     * and cannot collide with a built-in path. Built-ins are resolved first.
+     */
+    private val external: ExternalIntegrations = ExternalIntegrations.None
 ) : ProviderRegistry {
 
     private val integrationsByPath: Map<String, McpIntegration> =
@@ -47,13 +54,15 @@ class IntegrationProviderRegistry(
 
     private val readinessGate = ReadinessGate()
 
+    private val builtInsLoaded = CompletableDeferred<Unit>()
+
     init {
         val flows = integrations.map { integration ->
             stateStore.observeUserEnabled(integration.id)
         }
         if (flows.isEmpty()) {
-            // No integrations to load — registry is trivially ready.
-            signalReady()
+            // No built-ins to load.
+            builtInsLoaded.complete(Unit)
         } else {
             appScope.launch {
                 combine(flows) { values ->
@@ -64,18 +73,21 @@ class IntegrationProviderRegistry(
                         .toSet()
                 }
                     .onEach { _enabledIds.value = it }
-                    .collect { signalReady() }
+                    .collect { builtInsLoaded.complete(Unit) }
             }
+        }
+        // Ready once BOTH the built-ins' state and the external providers have
+        // loaded, so a cold-start wake whose only enabled integration is a
+        // third-party provider is not dropped as "nothing enabled".
+        appScope.launch {
+            builtInsLoaded.await()
+            external.awaitReady()
+            readinessGate.signalReady()
         }
     }
 
-    private fun signalReady() {
-        // Idempotent: subsequent emissions just no-op on the already-ready gate.
-        readinessGate.signalReady()
-    }
-
     override fun providerForPath(path: String): McpServerProvider? {
-        val integration = integrationsByPath[path] ?: return null
+        val integration = integrationsByPath[path] ?: return external.providerForPath(path)
         if (integration.id !in _enabledIds.value) return null
         return integration.provider
     }
@@ -83,7 +95,7 @@ class IntegrationProviderRegistry(
     override fun enabledPaths(): Set<String> = integrationsByPath.entries
         .filter { it.value.id in _enabledIds.value }
         .map { it.key }
-        .toSet()
+        .toSet() + external.enabledIds.value
 
     override suspend fun awaitReady() {
         readinessGate.awaitReady()

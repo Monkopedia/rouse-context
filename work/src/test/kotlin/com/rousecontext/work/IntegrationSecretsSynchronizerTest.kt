@@ -1,5 +1,6 @@
 package com.rousecontext.work
 
+import com.rousecontext.api.ExternalIntegrations
 import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.api.McpIntegration
 import com.rousecontext.mcp.core.McpServerProvider
@@ -13,6 +14,7 @@ import io.mockk.coVerify
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.slot
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -20,6 +22,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
@@ -273,11 +276,78 @@ class IntegrationSecretsSynchronizerTest {
 
     // ---- helpers ----
 
+    private class FakeExternal : ExternalIntegrations {
+        val ready = CompletableDeferred<Unit>()
+        val ids = MutableStateFlow<Set<String>>(emptySet())
+        override val enabledIds: StateFlow<Set<String>> = ids
+        override fun providerForPath(path: String): McpServerProvider? = null
+        override suspend fun awaitReady() = ready.await()
+    }
+
+    @Test
+    fun `enabling an external provider pushes it after the built-ins`() = runBlocking {
+        fakeStateStore.setInitial("health", true)
+        val external = FakeExternal().apply { ready.complete(Unit) }
+        val captured = slot<List<String>>()
+        coEvery { relayApiClient.updateSecrets(any(), capture(captured)) } returns
+            RelayApiResult.Success(UpdateSecretsResponse(success = true, secrets = emptyMap()))
+
+        val sync = newSynchronizer(listOf(health, usage), external = external)
+        sync.start()
+        external.ids.value = setOf("ext-0123456789ab")
+
+        sync.successfulPushCount.filter { it >= 1 }.waitFirst()
+        assertEquals(listOf("health", "ext-0123456789ab"), captured.captured)
+    }
+
+    @Test
+    fun `an external provider removed while Rouse was not running is pushed at startup`() =
+        runBlocking {
+            fakeStateStore.setInitial("health", true)
+            coEvery { certStore.getIntegrationSecrets() } returns
+                mapOf("health" to "brave-health", "ext-0123456789ab" to "calm-ext-0123456789ab")
+            val external = FakeExternal().apply { ready.complete(Unit) }
+            val captured = slot<List<String>>()
+            coEvery { relayApiClient.updateSecrets(any(), capture(captured)) } returns
+                RelayApiResult.Success(
+                    UpdateSecretsResponse(
+                        success = true,
+                        secrets = mapOf("health" to "brave-health")
+                    )
+                )
+
+            val sync = newSynchronizer(listOf(health, usage), external = external)
+            sync.start()
+
+            sync.successfulPushCount.filter { it >= 1 }.waitFirst()
+            assertEquals(listOf("health"), captured.captured)
+        }
+
+    @Test
+    fun `external ids do not count until the external records have loaded`() = runBlocking {
+        fakeStateStore.setInitial("health", true)
+        coEvery { certStore.getIntegrationSecrets() } returns
+            mapOf("health" to "brave-health", "ext-0123456789ab" to "calm-ext-0123456789ab")
+        coEvery { relayApiClient.updateSecrets(any(), any()) } returns
+            RelayApiResult.Success(UpdateSecretsResponse(success = true, secrets = emptyMap()))
+        val external = FakeExternal() // not ready: its empty set is not real yet
+
+        val sync = newSynchronizer(listOf(health, usage), external = external)
+        sync.start()
+        waitForStableCount(sync, expected = 0, windowMs = 150L)
+
+        external.ids.value = setOf("ext-0123456789ab")
+        external.ready.complete(Unit)
+        waitForStableCount(sync, expected = 0, windowMs = 150L)
+        coVerify(exactly = 0) { relayApiClient.updateSecrets(any(), any()) }
+    }
+
     private fun newSynchronizer(
         integrations: List<McpIntegration>,
         debounceMs: Long = 10L,
         initialBackoffMs: Long = 1L,
-        backoffFactor: Long = 1L
+        backoffFactor: Long = 1L,
+        external: ExternalIntegrations = ExternalIntegrations.None
     ) = IntegrationSecretsSynchronizer(
         integrations = integrations,
         stateStore = fakeStateStore,
@@ -286,7 +356,8 @@ class IntegrationSecretsSynchronizerTest {
         appScope = scope,
         debounceMillis = debounceMs,
         initialBackoffMs = initialBackoffMs,
-        backoffFactor = backoffFactor
+        backoffFactor = backoffFactor,
+        external = external
     )
 
     private suspend fun <T> Flow<T>.waitFirst(timeoutMs: Long = 2_000L): T =

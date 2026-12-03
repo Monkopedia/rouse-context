@@ -29,4 +29,15 @@ class DebugVariantPinsTest {
             )
         )
     }
+
+    @Test
+    fun `the debug library also accepts the debug Rouse bind permission`() {
+        assertEquals(
+            setOf(
+                "com.rousecontext.permission.BIND_MCP_PROVIDER",
+                "com.rousecontext.debug.permission.BIND_MCP_PROVIDER"
+            ),
+            McpProviderContract.BIND_PERMISSIONS
+        )
+    }
 }

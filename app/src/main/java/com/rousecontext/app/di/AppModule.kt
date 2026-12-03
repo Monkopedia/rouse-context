@@ -4,6 +4,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.os.PowerManager
 import android.util.Log
+import com.rousecontext.api.ExternalIntegrations
 import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.api.LaunchRequestNotifierApi
 import com.rousecontext.api.McpIntegration
@@ -18,6 +19,7 @@ import com.rousecontext.app.cert.FileMtlsCertSource
 import com.rousecontext.app.cert.LazyWebSocketFactory
 import com.rousecontext.app.delivery.BackgroundDelivery
 import com.rousecontext.app.receivers.AuthApprovalReceiver
+import com.rousecontext.app.registry.ExternalProviderPackageMonitor
 import com.rousecontext.app.registry.HealthConnectIntegration
 import com.rousecontext.app.registry.IntegrationProviderRegistry
 import com.rousecontext.app.registry.NotificationIntegration
@@ -26,6 +28,7 @@ import com.rousecontext.app.registry.UsageIntegration
 import com.rousecontext.app.session.CertStoreTlsCertProvider
 import com.rousecontext.app.session.SharedMcpSessionFactory
 import com.rousecontext.app.state.AppStatePreferences
+import com.rousecontext.app.state.DataStoreExternalProviderRecordStore
 import com.rousecontext.app.state.DataStoreIntegrationStateStore
 import com.rousecontext.app.state.DataStoreNotificationSettingsProvider
 import com.rousecontext.app.state.DeviceRegistrationStatus
@@ -64,6 +67,9 @@ import com.rousecontext.app.ui.viewmodels.UsageSetupViewModel
 import com.rousecontext.bridge.McpSessionFactory
 import com.rousecontext.bridge.SessionHandler
 import com.rousecontext.bridge.TlsCertProvider
+import com.rousecontext.integrations.external.AndroidProviderEnvironment
+import com.rousecontext.integrations.external.ExternalProviderManager
+import com.rousecontext.integrations.external.ProviderBlocklistCheck
 import com.rousecontext.integrations.health.HealthConnectRepository
 import com.rousecontext.integrations.health.RealHealthConnectRepository
 import com.rousecontext.integrations.notifications.NotificationDatabase
@@ -126,6 +132,7 @@ import com.rousecontext.work.StoredCertVerifierSource
 import com.rousecontext.work.WakelockManager
 import com.rousecontext.work.gracefulTunnelShutdown
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import org.koin.android.ext.koin.androidContext
@@ -375,8 +382,44 @@ val appModule = module {
         IntegrationProviderRegistry(
             integrations = get(),
             stateStore = get(),
-            appScope = get(named("appScope"))
+            appScope = get(named("appScope")),
+            external = get()
         )
+    }
+
+    // --- Third-party MCP providers (#850) ---
+    // Enabled providers become integrations `ext-<hash>` with their own relay
+    // secret, sessions and audit stream. The blocklist is wired to "nothing
+    // blocked" until ProviderBlocklist (#854) lands; swap the adapter in here.
+    single<ProviderBlocklistCheck> { ProviderBlocklistCheck.None }
+    single(createdAtStart = true) {
+        val tokenStore: TokenStore = get()
+        val appScope: CoroutineScope = get(named("appScope"))
+        ExternalProviderManager(
+            store = DataStoreExternalProviderRecordStore(androidContext()),
+            environment = AndroidProviderEnvironment(androidContext()),
+            // Off the main thread: package-manager reads, token revocation (Room)
+            // and the provider connections' timers. Still a child of appScope.
+            scope = CoroutineScope(appScope.coroutineContext + Dispatchers.IO),
+            clientVersion = BuildConfig.VERSION_NAME,
+            blocklist = get(),
+            onRemoved = { integrationId ->
+                // The app is gone: its URL dies with the relay secret, and no
+                // client keeps a token for an integration that no longer exists.
+                tokenStore.listTokens(integrationId).forEach {
+                    tokenStore.revokeByClientId(integrationId, it.clientId)
+                }
+            },
+            log = { Log.i("ExternalProviders", it) }
+        ).also { it.start() }
+    } bind ExternalIntegrations::class
+    single(createdAtStart = true) {
+        val appScope: CoroutineScope = get(named("appScope"))
+        ExternalProviderPackageMonitor(
+            context = androidContext(),
+            manager = get(),
+            scope = CoroutineScope(appScope.coroutineContext + Dispatchers.IO)
+        ).also { it.start() }
     }
 
     // --- Integration-secrets synchronizer (issue #285) ---
@@ -393,7 +436,8 @@ val appModule = module {
             relayApiClient = get(),
             certStore = get(),
             appScope = get(named("appScope")),
-            crashReporter = get()
+            crashReporter = get(),
+            external = get()
         ).also { it.start() }
     }
 
@@ -747,6 +791,7 @@ val appModule = module {
             canIgnoreDailyLimit = get(named("canIgnoreDailyLimit")),
             crashReportingPreference = get(),
             integrationStateStore = get(),
+            externalIntegrations = get(),
             applySecurityCheckSchedule = { interval ->
                 val hours = interval.hours
                 if (hours == null) {
@@ -783,7 +828,8 @@ val appModule = module {
             certStore = get(),
             integrationIds = get<List<McpIntegration>>().map { it.id },
             credentialProvider = { get<DeviceCredentialProvider>().forProvisioning() },
-            crashReporter = get()
+            crashReporter = get(),
+            externalIntegrations = get()
         )
     }
     viewModel {

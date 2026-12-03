@@ -39,6 +39,32 @@
     -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!--
+      Third-party MCP providers (#843, #850). Rouse DEFINES the bind permission
+      at signature level and holds it, so only Rouse can bind a provider's
+      service (the BIND_NOTIFICATION_LISTENER_SERVICE pattern, with Rouse as the
+      definer). The name is per applicationId: release Rouse defines exactly
+      com.rousecontext.permission.BIND_MCP_PROVIDER (the published contract);
+      debug Rouse (com.rousecontext.debug, signed with a different key) defines
+      com.rousecontext.debug.permission.BIND_MCP_PROVIDER, because two packages
+      with different signers cannot define one permission name: whichever
+      installed second would fail with INSTALL_FAILED_DUPLICATE_PERMISSION.
+      See docs/design/third-party-providers.md, "Debug builds".
+    -->
+    <permission
+        android:name="${applicationId}.permission.BIND_MCP_PROVIDER"
+        android:label="@string/permission_bind_mcp_provider_label"
+        android:description="@string/permission_bind_mcp_provider_description"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="${applicationId}.permission.BIND_MCP_PROVIDER" />
+
+    <!-- Android 11+ package visibility: lets Rouse discover provider services. -->
+    <queries>
+        <intent>
+            <action android:name="com.rousecontext.action.MCP_PROVIDER" />
+        </intent>
+    </queries>
+
     <application
         android:name=".RouseApplication"
         android:allowBackup="false"

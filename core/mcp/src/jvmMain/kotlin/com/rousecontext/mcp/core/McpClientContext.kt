@@ -1,5 +1,6 @@
 package com.rousecontext.mcp.core
 
+import io.modelcontextprotocol.kotlin.sdk.types.RequestId
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
@@ -15,6 +16,17 @@ import kotlin.coroutines.CoroutineContext
  * outreach `launch_app` notification ("Claude wants to open Spotify").
  * Absent clientName falls back to a generic "AI client" label.
  */
-class McpClientContext(val clientName: String?) : AbstractCoroutineContextElement(Key) {
+class McpClientContext(
+    val clientName: String?,
+    /**
+     * The OAuth client id of the caller (the DCR `client_id` Rouse issued).
+     * Stable per authorized client. It is an internal identifier: never hand it
+     * to third-party code as is; derive an opaque per-provider id from it
+     * (#850).
+     */
+    val clientId: String? = null,
+    /** The JSON-RPC id of the request being dispatched, null for notifications. */
+    val requestId: RequestId? = null
+) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<McpClientContext>
 }

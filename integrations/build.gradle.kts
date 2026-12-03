@@ -43,6 +43,9 @@ dependencies {
     implementation(project(":core:mcp"))
     implementation(project(":api"))
     implementation(project(":notifications"))
+    // Third-party provider host side (#850): the provider contract (AIDL,
+    // constants) and the stdio-framed socket transport.
+    implementation(project(":provider"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.health.connect)
@@ -63,6 +66,10 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.mockk)
     testImplementation(libs.robolectric)
+    // Third-party provider host tests (#850): drive real provider sessions and
+    // the real MCP HTTP routing.
+    testImplementation(libs.mcp.sdk.server)
+    testImplementation(libs.ktor.server.test.host)
     testImplementation(libs.room.testing)
     testImplementation("androidx.test:core:1.6.1")
 }
