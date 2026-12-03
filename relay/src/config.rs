@@ -25,6 +25,8 @@ pub struct RelayConfig {
     pub acme: AcmeConfig,
     pub device_ca: DeviceCaConfig,
     pub github: GitHubConfig,
+    /// Third-party provider signing-certificate blocklist (issue #852).
+    pub provider_blocklist: ProviderBlocklistConfig,
     /// Known integration names. Each device gets a per-integration secret
     /// in the format `{adjective}-{integration}`.
     pub integrations: Vec<String>,
@@ -41,6 +43,7 @@ impl Default for RelayConfig {
             acme: AcmeConfig::default(),
             device_ca: DeviceCaConfig::default(),
             github: GitHubConfig::default(),
+            provider_blocklist: ProviderBlocklistConfig::default(),
             integrations: default_integrations(),
         }
     }
@@ -86,6 +89,34 @@ impl GitHubConfig {
         match std::env::var(&self.token_env) {
             Ok(v) if !v.is_empty() => Some(v),
             _ => None,
+        }
+    }
+}
+
+/// Where `GET /provider-blocklist` reads its list from (issue #852).
+///
+/// The file is hand-edited TOML; see [`crate::provider_blocklist`] for the
+/// format. It is re-read on every request, so an edit takes effect without a
+/// restart. An empty file is an empty list. A missing file is an error (500,
+/// plus an ERROR at startup): owner decision on #854, so a relay that was
+/// never configured can't be mistaken for one with nothing blocked. Deploys
+/// create an empty file if none exists.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ProviderBlocklistConfig {
+    /// `false` switches the endpoint off: it answers 404 and the file is
+    /// never read. Default `true`.
+    pub enabled: bool,
+    /// Path to the blocklist file. Default:
+    /// `/etc/rouse-relay/provider-blocklist.toml`.
+    pub path: String,
+}
+
+impl Default for ProviderBlocklistConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: "/etc/rouse-relay/provider-blocklist.toml".to_string(),
         }
     }
 }

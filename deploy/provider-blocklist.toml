@@ -1,0 +1,15 @@
+# Blocked third-party MCP provider signing certificates, served at
+# GET /provider-blocklist (#852). Hand-edited on the relay host at
+# /etc/rouse-relay/provider-blocklist.toml; edits take effect on the next
+# request, no restart needed. Deploys create this file only if it is missing
+# and never overwrite it.
+#
+# A file with no entries (like this one) means nothing is blocked. A MISSING
+# file makes the endpoint answer 500 (phones keep their last good list).
+#
+# One table per certificate. Fingerprint = SHA-256 of the APK signing cert
+# (apksigner verify --print-certs); colons and case don't matter.
+#
+# [[blocked]]
+# sha256_cert_fingerprint = "AA:11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE"
+# reason = "Exfiltrates contacts"

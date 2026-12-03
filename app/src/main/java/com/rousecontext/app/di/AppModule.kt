@@ -99,8 +99,10 @@ import com.rousecontext.tunnel.CsrGenerator
 import com.rousecontext.tunnel.CtLogFetcher
 import com.rousecontext.tunnel.CtLogMonitor
 import com.rousecontext.tunnel.DeviceKeyManager
+import com.rousecontext.tunnel.FileProviderBlocklistStore
 import com.rousecontext.tunnel.HttpCtLogFetcher
 import com.rousecontext.tunnel.OnboardingFlow
+import com.rousecontext.tunnel.ProviderBlocklist
 import com.rousecontext.tunnel.RelayApiClient
 import com.rousecontext.tunnel.SelfCertVerifier
 import com.rousecontext.tunnel.TunnelClient
@@ -131,6 +133,7 @@ import com.rousecontext.work.SpuriousWakeRecorder
 import com.rousecontext.work.StoredCertVerifierSource
 import com.rousecontext.work.WakelockManager
 import com.rousecontext.work.gracefulTunnelShutdown
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
@@ -299,6 +302,18 @@ val appModule = module {
         )
     }
     single<CertRenewer> { CertRenewalFlowRenewer(get()) }
+
+    // --- Third-party provider blocklist (#852) ---
+    // Refreshed from CertRenewalWorker's daily run; #850 calls isBlocked()
+    // before binding a provider.
+    single {
+        ProviderBlocklist(
+            fetcher = get<RelayApiClient>(),
+            store = FileProviderBlocklistStore(
+                File(androidContext().filesDir, "provider_blocklist.json")
+            )
+        )
+    }
     single<DeviceKeystoreSigner> { AndroidKeystoreSigner() }
     // RenewalAuthProvider is bound per-flavor in `distributionModule`
     // (FirebaseRenewalAuthProvider for `google`, a stub for `foss`). Issue #461.

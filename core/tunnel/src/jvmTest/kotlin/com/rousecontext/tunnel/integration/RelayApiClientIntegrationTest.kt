@@ -1,8 +1,11 @@
 package com.rousecontext.tunnel.integration
 
+import com.rousecontext.tunnel.BlockedProviderCert
 import com.rousecontext.tunnel.CsrGenerator
+import com.rousecontext.tunnel.FileProviderBlocklistStore
 import com.rousecontext.tunnel.MtlsCertSource
 import com.rousecontext.tunnel.MtlsIdentity
+import com.rousecontext.tunnel.ProviderBlocklist
 import com.rousecontext.tunnel.RelayApiClient
 import com.rousecontext.tunnel.RelayApiResult
 import com.rousecontext.tunnel.createMtlsRelayHttpClient
@@ -27,6 +30,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
@@ -167,6 +171,42 @@ class RelayApiClientIntegrationTest {
         }
         if (::tempDir.isInitialized && tempDir.exists()) tempDir.deleteRecursively()
     }
+
+    @Test
+    fun `fetchProviderBlocklist serves the relay's file and the app blocks from it`(): Unit =
+        runBlocking {
+            // The fixture seeds an empty file, as deploys do: an empty list.
+            val empty = assertSuccess(api.fetchProviderBlocklist())
+            assertTrue(empty.entries.isEmpty(), "empty file must serve an empty list")
+
+            val fp = "ab".repeat(32)
+            relayManager.providerBlocklistFile().writeText(
+                "[[blocked]]\n" +
+                    "sha256_cert_fingerprint = \"${fp.uppercase().chunked(
+                        2
+                    ).joinToString(":")}\"\n" +
+                    "reason = \"integration test\"\n"
+            )
+            val served = assertSuccess(api.fetchProviderBlocklist())
+            assertEquals(listOf(BlockedProviderCert(fp, "integration test")), served.entries)
+            assertTrue(served.version != empty.version, "version must change with the list")
+
+            val blocklist = ProviderBlocklist(
+                fetcher = api,
+                store = FileProviderBlocklistStore(File(tempDir, "app-cache.json")),
+                clock = { 0L }
+            )
+            assertIs<ProviderBlocklist.RefreshResult.Updated>(blocklist.refresh())
+            assertTrue(blocklist.isBlocked(fp))
+
+            // A missing file is a relay error (#854), and the app keeps its list.
+            assertTrue(relayManager.providerBlocklistFile().delete())
+            val missing = api.fetchProviderBlocklist()
+            assertIs<RelayApiResult.Error>(missing)
+            assertEquals(500, missing.statusCode)
+            assertIs<ProviderBlocklist.RefreshResult.Failed>(blocklist.refresh())
+            assertTrue(blocklist.isBlocked(fp), "fetch error must keep the last good list")
+        }
 
     @Test
     fun `requestSubdomain returns fqdn and reservation ttl`(): Unit = runBlocking {

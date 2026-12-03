@@ -64,6 +64,65 @@ sanitizes + dedups + logs and returns `202` — it just skips the GitHub filing
 (no crash, graceful no-op). The repo and env-var name can also be overridden via
 `RELAY_GITHUB_CRASH_REPO` / `RELAY_GITHUB_TOKEN_ENV`.
 
+### Provider blocklist (`GET /provider-blocklist`)
+
+The app checks third-party MCP providers against a list of blocked APK signing
+certificates before binding them (#843, #852). The relay serves that list from a
+hand-edited TOML file. The app downloads the whole list about once a day and
+checks it locally; the request has no parameters, so nothing about the phone's
+installed apps reaches the relay. The endpoint is public (no client cert).
+
+**File:** `/etc/rouse-relay/provider-blocklist.toml` by default; override with
+
+```toml
+[provider_blocklist]
+enabled = true                                    # default
+path = "/etc/rouse-relay/provider-blocklist.toml" # default
+```
+
+**Format:** one `[[blocked]]` table per certificate. The fingerprint is the
+SHA-256 of the signing certificate's DER encoding (what
+`apksigner verify --print-certs` prints as "SHA-256 digest", or the colon form
+from `keytool -printcert`); colons, spaces and case don't matter.
+
+```toml
+[[blocked]]
+sha256_cert_fingerprint = "AA:11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE"
+reason = "Exfiltrates contacts"
+```
+
+The file is re-read on every request, so edits take effect without a restart.
+An empty file serves an empty list. A **missing** file, or one that fails to
+parse (bad TOML, unknown key, or a fingerprint that isn't 32 bytes of hex),
+answers `500` and logs an error, so apps keep their last good copy instead of
+being unblocked. Missing is an error by design (owner decision on #854): an
+unconfigured relay should be visible, and an empty file is easy to make. The
+relay also logs the file's status at startup, at ERROR if it's unusable.
+
+**Provisioning:** `deploy/provider-blocklist.toml` (comments only, so an empty
+list) is the seed. The `relay-deploy.yml` workflow and `deploy/deploy.sh` copy
+it to `/etc/rouse-relay/provider-blocklist.toml` **only if that file doesn't
+exist**, so they never overwrite the hand-edited list; `deploy/setup-vps.sh`
+creates an empty one on a fresh host.
+
+**Turning it off:** set `enabled = false` under `[provider_blocklist]`. The
+endpoint then answers `404` without reading any file, and apps keep their last
+good copy. An empty `path` is not a way to disable it; it's treated as missing.
+
+**Response:**
+
+```json
+{
+  "version": "<sha256 hex of the canonical entries>",
+  "entries": [
+    {"sha256_cert_fingerprint": "aa1122...ddee", "reason": "Exfiltrates contacts"}
+  ]
+}
+```
+
+Fingerprints are always served as 64 lowercase hex characters with no
+separators. The `ETag` header carries the quoted `version`.
+
 ### ACME provider
 
 The relay uses Google Trust Services (GTS) as its default ACME provider
