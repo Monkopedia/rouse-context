@@ -1,6 +1,7 @@
 package com.rousecontext.integrations.external
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
 
 /**
  * [ProviderEnvironment] over the real package manager and Binder.
@@ -15,6 +16,8 @@ import android.content.Context
  */
 class AndroidProviderEnvironment(
     private val context: Context,
+    /** Owns abandoned binder handshakes (see [AndroidProviderLinkFactory]). */
+    private val scope: CoroutineScope,
     private val bindPermission: String = bindPermissionFor(context.packageName)
 ) : ProviderEnvironment {
 
@@ -32,7 +35,7 @@ class AndroidProviderEnvironment(
         SigningIdentity.read(context.packageManager, packageName)
 
     override fun linkFactory(provider: DiscoveredProvider): ProviderLinkFactory =
-        AndroidProviderLinkFactory(context, provider.component, provider.displayName)
+        AndroidProviderLinkFactory(context, provider.component, provider.displayName, scope)
 
     companion object {
         /** The bind permission a Rouse build with [applicationId] defines. */

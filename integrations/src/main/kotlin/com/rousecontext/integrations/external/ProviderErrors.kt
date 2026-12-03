@@ -93,6 +93,12 @@ sealed class ProviderException(message: String, cause: Throwable? = null) :
                 "so the connection to it was reset."
         )
 
+    /** The provider's `tools/list` went over the page or total-size cap. */
+    class ToolListTooLarge(providerName: String, detail: String) :
+        ProviderException(
+            "$providerName's tool list is too large ($detail), so Rouse Context stopped reading it."
+        )
+
     /** The provider answered with something that is not valid MCP. */
     class ProtocolError(providerName: String, detail: String) :
         ProviderException(

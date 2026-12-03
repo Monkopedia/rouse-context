@@ -5,12 +5,16 @@ import io.modelcontextprotocol.kotlin.sdk.types.ProgressNotificationParams
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -37,12 +41,13 @@ class ExternalProviderConnectionTest {
     private val empty = JsonObject(emptyMap())
 
     private fun CoroutineScope.connection(
-        provider: FakeProvider,
+        provider: ProviderLinkFactory,
         limits: ToolLimits = ToolLimits.DEFAULT,
         preCheck: suspend () -> Unit = {},
         callTimeoutMs: Long = 5_000,
         idleUnbindMs: Long = 60_000,
-        maxMessageBytes: Int = ExternalProviderPolicy.HOST_MAX_MESSAGE_BYTES
+        maxMessageBytes: Int = ExternalProviderPolicy.HOST_MAX_MESSAGE_BYTES,
+        maxToolListBytes: Int = ExternalProviderPolicy.MAX_TOOL_LIST_BYTES
     ) = ExternalProviderConnection(
         providerName = "Fake",
         linkFactory = provider,
@@ -52,7 +57,8 @@ class ExternalProviderConnectionTest {
         preCheck = preCheck,
         callTimeoutMs = callTimeoutMs,
         idleUnbindMs = idleUnbindMs,
-        maxMessageBytes = maxMessageBytes
+        maxMessageBytes = maxMessageBytes,
+        maxToolListBytes = maxToolListBytes
     )
 
     private fun CallToolResult.text() = (content.single() as TextContent).text
@@ -261,6 +267,146 @@ class ExternalProviderConnectionTest {
         // A hung call does not block others on the same connection.
         assertEquals("free", connection.callTool("echo", args("text" to "free"), empty).text())
         hang.cancelAndJoin()
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun `the host framing limit is 8 MiB, under the library's 32 MiB`() = runBlocking {
+        assertEquals(8 * 1024 * 1024, ExternalProviderPolicy.HOST_MAX_MESSAGE_BYTES)
+        // The default connection uses it: a 9 MiB response is cut off in framing.
+        val provider = FakeProvider(this)
+        val connection = connection(provider)
+        try {
+            connection.callTool("big", args("size" to 9 * 1024 * 1024), empty)
+            fail("over the framing limit")
+        } catch (e: ProviderException.MessageTooLarge) {
+            assertTrue(e.message!!, e.message!!.contains("8388608-byte limit"))
+        }
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun `a tool list over the total byte cap fails this integration`() = runBlocking {
+        val provider = FakeProvider(this)
+        val connection = connection(provider, maxToolListBytes = 300)
+        try {
+            connection.listTools()
+            fail("over the tool-list cap")
+        } catch (e: ProviderException.ToolListTooLarge) {
+            assertTrue(e.message!!, e.message!!.contains("over 300 bytes"))
+        }
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun `the byte cap is summed across pages`() = runBlocking {
+        // Each page is small on its own; together they pass the cap.
+        val tool = """{"name":"t","description":"${"d".repeat(
+            200
+        )}","inputSchema":{"type":"object"}}"""
+        val provider = RawProvider(this) { cursor ->
+            val next = (cursor?.toInt() ?: 0) + 1
+            """{"tools":[$tool],"nextCursor":"$next"}"""
+        }
+        val connection = connection(provider, maxToolListBytes = 1_000)
+        try {
+            connection.listTools()
+            fail("over the tool-list cap")
+        } catch (e: ProviderException.ToolListTooLarge) {
+            assertTrue(e.message!!, e.message!!.contains("over 1000 bytes"))
+        }
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun `endless tools-list pages stop at the page cap`() = runBlocking {
+        val provider = RawProvider(this) { cursor ->
+            """{"tools":[],"nextCursor":"${(cursor?.toInt() ?: 0) + 1}"}"""
+        }
+        try {
+            connection(provider).listTools()
+            fail("endless pages")
+        } catch (e: ProviderException.ToolListTooLarge) {
+            assertTrue(
+                e.message!!,
+                e.message!!.contains("more than ${ExternalProviderPolicy.MAX_TOOL_PAGES} pages")
+            )
+        }
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun `a provider that stops reading cannot block a call past the timeout`() = runBlocking {
+        val provider = RawProvider(this, stopReadingAfterToolsList = true)
+        val connection = connection(provider, callTimeoutMs = 1_000)
+        connection.listTools() // answered; from now on nothing is read
+        val started = System.nanoTime()
+        try {
+            // Far more than the socket buffers hold, so the write blocks.
+            connection.callTool("echo", args("text" to "x".repeat(4 * 1024 * 1024)), empty)
+            fail("the blocked write must time out")
+        } catch (e: ProviderException.TimedOut) {
+            assertTrue(e.message!!.contains("Fake"))
+        }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("took $elapsedMs ms", elapsedMs < 5_000)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun `a connect that never finishes is bounded by the call timeout`() = runBlocking {
+        val hung = ProviderLinkFactory { kotlinx.coroutines.awaitCancellation() }
+        val connection = connection(hung, callTimeoutMs = 500)
+        val started = System.nanoTime()
+        try {
+            connection.callTool("echo", empty, empty)
+            fail("must time out")
+        } catch (e: ProviderException) {
+            assertTrue(
+                "${e.javaClass}",
+                e is ProviderException.TimedOut || e is ProviderException.StartFailed
+            )
+        }
+        assertTrue((System.nanoTime() - started) / 1_000_000 < 5_000)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun `an outer timeout is not swallowed as a provider timeout`() = runBlocking {
+        val provider = FakeProvider(this)
+        val connection = connection(provider, callTimeoutMs = 10_000)
+        // The CALLER's timeout must surface as the caller's own cancellation,
+        // not be turned into this provider's TimedOut error.
+        val result = withTimeoutOrNull(300) { connection.callTool("hang", empty, empty) }
+        assertEquals(null, result)
+        withTimeout(5_000) { provider.hangCancelled.await() }
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun `calls racing the idle unbind never lose their connection`() = runBlocking {
+        // Multi-threaded, with an idle timeout of zero: every call that ends
+        // with nothing else in flight schedules an immediate unbind, which
+        // races the next call between getting the connection and starting.
+        val provider = FakeProvider(this)
+        val workers = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val connection = workers.connection(provider, idleUnbindMs = 0)
+        val calls = (1..4).map { worker ->
+            workers.async {
+                repeat(100) { i ->
+                    val text = "$worker-$i"
+                    assertEquals(
+                        text,
+                        connection.callTool("echo", args("text" to text), empty).text()
+                    )
+                }
+            }
+        }
+        try {
+            calls.forEach { it.await() }
+        } finally {
+            workers.cancel()
+        }
         coroutineContext.cancelChildren()
     }
 

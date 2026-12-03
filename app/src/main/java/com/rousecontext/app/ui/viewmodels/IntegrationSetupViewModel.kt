@@ -269,16 +269,6 @@ class IntegrationSetupViewModel(
     }
 
     /**
-     * Pushes the current integration list to the relay so it can provision
-     * `{adjective}-{integrationId}` secrets for SNI routing. The relay is the
-     * sole source of truth for secret values: it keeps existing secrets,
-     * mints secrets for newly enabled ids, drops ids not sent, returns the
-     * mapping, and the device persists what the relay sent back. Only the
-     * enabled subset of [integrationIds] is sent.
-     *
-     * Retries transient failures with exponential backoff.
-     */
-    /**
      * Only enabled integrations (plus the one being set up). Sending a disabled
      * id would make the relay mint a secret for it and undo the disable
      * relay-side. Matches IntegrationSecretsSynchronizer. Enabled third-party
@@ -291,6 +281,16 @@ class IntegrationSetupViewModel(
         } + externalIntegrations.enabledIds.value.sorted()
     }
 
+    /**
+     * Pushes the current integration list to the relay so it can provision
+     * `{adjective}-{integrationId}` secrets for SNI routing. The relay is the
+     * sole source of truth for secret values: it keeps existing secrets,
+     * mints secrets for newly enabled ids, drops ids not sent, returns the
+     * mapping, and the device persists what the relay sent back. Only the
+     * enabled subset of [integrationIds] is sent.
+     *
+     * Retries transient failures with exponential backoff.
+     */
     private suspend fun pushIntegrationSecrets() {
         val subdomain = certStore.getSubdomain()
         if (subdomain == null) {

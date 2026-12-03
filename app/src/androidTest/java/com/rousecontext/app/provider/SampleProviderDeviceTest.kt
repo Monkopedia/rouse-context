@@ -55,7 +55,7 @@ class SampleProviderDeviceTest {
 
     @Before
     fun setUp() {
-        val found = AndroidProviderEnvironment(context).find(SAMPLE)
+        val found = AndroidProviderEnvironment(context, scope).find(SAMPLE)
         assumeTrue("$SAMPLE (debug build) must be installed", found != null)
         provider = found!!
     }
@@ -67,7 +67,12 @@ class SampleProviderDeviceTest {
 
     private fun connection(callTimeoutMs: Long = 30_000) = ExternalProviderConnection(
         providerName = provider.displayName,
-        linkFactory = AndroidProviderLinkFactory(context, provider.component, provider.displayName),
+        linkFactory = AndroidProviderLinkFactory(
+            context,
+            provider.component,
+            provider.displayName,
+            scope
+        ),
         scope = scope,
         clientVersion = "device-test",
         toolLimits = { provider.toolLimits },

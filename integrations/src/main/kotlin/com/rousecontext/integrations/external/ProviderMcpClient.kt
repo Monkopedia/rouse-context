@@ -17,14 +17,16 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -56,7 +58,7 @@ import kotlinx.serialization.json.putJsonObject
 class ProviderMcpClient(
     input: InputStream,
     output: OutputStream,
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
     maxMessageBytes: Int = ExternalProviderPolicy.HOST_MAX_MESSAGE_BYTES
 ) {
     /** The provider's answer to one request. */
@@ -110,14 +112,20 @@ class ProviderMcpClient(
         if (response.outcome is Outcome.Error) {
             throw IOException("initialize failed: ${response.outcome.error.message}")
         }
-        transport.send(JSONRPCNotification("notifications/initialized", JsonObject(emptyMap())))
+        val initialized = JSONRPCNotification("notifications/initialized", JsonObject(emptyMap()))
+        if (!sendBounded(initialized, timeoutMs)) throw RequestTimeoutException()
     }
 
     /**
-     * Sends [method] and waits up to [timeoutMs] for the answer. When
-     * [onProgress] is set, a `progressToken` (the request id) is added to the
-     * request's `_meta` and the provider's progress notifications are routed to
-     * it. Any `_meta` already in [params] is kept.
+     * Sends [method] and waits for the answer, all within [timeoutMs]: the
+     * deadline covers writing the request (a provider that stops reading would
+     * otherwise block the socket write forever) as well as waiting for the
+     * reply. When [onProgress] is set, a `progressToken` (the request id) is
+     * added to the request's `_meta` and the provider's progress notifications
+     * are routed to it. Any `_meta` already in [params] is kept.
+     *
+     * A write that is still blocked at the deadline resets the connection:
+     * shutting the socket down is the only thing that wakes a blocked write.
      *
      * @throws RequestTimeoutException on timeout, after sending a cancel
      * @throws ConnectionClosedException if the connection is or becomes closed
@@ -130,6 +138,7 @@ class ProviderMcpClient(
         timeoutMs: Long,
         onProgress: ((ProgressNotificationParams) -> Unit)? = null
     ): Response {
+        val deadline = System.nanoTime() + timeoutMs * NANOS_PER_MILLI
         val id = RequestId(nextId.getAndIncrement())
         val answer = CompletableDeferred<Outcome>()
         pending[id] = answer
@@ -137,16 +146,16 @@ class ProviderMcpClient(
         try {
             if (isClosed) throw ConnectionClosedException(failure)
             val withToken = if (onProgress != null) params.withProgressToken(id) else params
-            try {
-                transport.send(JSONRPCRequest(id = id, method = method, params = withToken))
-            } catch (e: IOException) {
-                throw ConnectionClosedException(failure ?: e)
+            val request = JSONRPCRequest(id = id, method = method, params = withToken)
+            if (!sendBounded(request, timeoutMs)) throw RequestTimeoutException()
+            // withTimeoutOrNull (not withTimeout + catch) so an OUTER
+            // cancellation, including an outer timeout, propagates untouched.
+            val outcome = withTimeoutOrNull(remainingMs(deadline)) { answer.await() }
+            if (outcome == null) {
+                cancel(id, "timeout")
+                throw RequestTimeoutException()
             }
-            val outcome = withTimeout(timeoutMs) { answer.await() }
             return Response(id, outcome)
-        } catch (e: TimeoutCancellationException) {
-            cancel(id, "timeout")
-            throw RequestTimeoutException().apply { initCause(e) }
         } catch (e: CancellationException) {
             withContext(NonCancellable) { cancel(id, "cancelled by the client") }
             throw e
@@ -157,8 +166,9 @@ class ProviderMcpClient(
     }
 
     /**
-     * Sends `notifications/cancelled` for [id]. Best effort: a closed
-     * connection has nothing left to cancel.
+     * Sends `notifications/cancelled` for [id]. Best effort, and bounded: a
+     * closed connection has nothing left to cancel, and a provider that is not
+     * reading gets its connection reset instead.
      */
     suspend fun cancel(id: RequestId, reason: String) {
         if (isClosed) return
@@ -167,11 +177,43 @@ class ProviderMcpClient(
             put("reason", reason)
         }
         try {
-            transport.send(JSONRPCNotification("notifications/cancelled", params))
-        } catch (_: IOException) {
+            sendBounded(
+                JSONRPCNotification("notifications/cancelled", params),
+                CANCEL_SEND_TIMEOUT_MS
+            )
+        } catch (_: ConnectionClosedException) {
             // Closed in the meantime: the provider's session is gone anyway.
         }
     }
+
+    /**
+     * Writes [message], giving up after [timeoutMs]. A socket write blocked in
+     * the kernel cannot be cancelled, so a watchdog closes the transport at the
+     * deadline (the streams shut the socket down, which fails the write).
+     *
+     * @return false if the deadline passed (the connection is then closed)
+     * @throws ConnectionClosedException if the connection closed for another reason
+     */
+    private suspend fun sendBounded(message: JSONRPCMessage, timeoutMs: Long): Boolean {
+        val timedOut = AtomicBoolean(false)
+        val watchdog = scope.launch {
+            delay(timeoutMs)
+            timedOut.set(true)
+            transport.close()
+        }
+        try {
+            transport.send(message)
+            return !timedOut.get()
+        } catch (e: IOException) {
+            if (timedOut.get()) return false
+            throw ConnectionClosedException(failure ?: e)
+        } finally {
+            watchdog.cancel()
+        }
+    }
+
+    private fun remainingMs(deadline: Long): Long =
+        ((deadline - System.nanoTime()) / NANOS_PER_MILLI).coerceAtLeast(1)
 
     suspend fun close() {
         transport.close()
@@ -218,8 +260,8 @@ class ProviderMcpClient(
             )
         }
         try {
-            transport.send(reply)
-        } catch (_: IOException) {
+            sendBounded(reply, CANCEL_SEND_TIMEOUT_MS)
+        } catch (_: ConnectionClosedException) {
             // Closed; nothing to answer.
         }
     }
@@ -246,5 +288,7 @@ class ProviderMcpClient(
         const val METHOD_PROGRESS = "notifications/progress"
         const val METHOD_PING = "ping"
         const val METHOD_NOT_FOUND = -32601
+        const val CANCEL_SEND_TIMEOUT_MS = 2_000L
+        const val NANOS_PER_MILLI = 1_000_000L
     }
 }

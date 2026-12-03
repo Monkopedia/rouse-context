@@ -395,12 +395,13 @@ val appModule = module {
     single(createdAtStart = true) {
         val tokenStore: TokenStore = get()
         val appScope: CoroutineScope = get(named("appScope"))
+        // Off the main thread: package-manager reads, token revocation (Room)
+        // and the provider connections' timers. Still a child of appScope.
+        val providerScope = CoroutineScope(appScope.coroutineContext + Dispatchers.IO)
         ExternalProviderManager(
             store = DataStoreExternalProviderRecordStore(androidContext()),
-            environment = AndroidProviderEnvironment(androidContext()),
-            // Off the main thread: package-manager reads, token revocation (Room)
-            // and the provider connections' timers. Still a child of appScope.
-            scope = CoroutineScope(appScope.coroutineContext + Dispatchers.IO),
+            environment = AndroidProviderEnvironment(androidContext(), providerScope),
+            scope = providerScope,
             clientVersion = BuildConfig.VERSION_NAME,
             blocklist = get(),
             onRemoved = { integrationId ->

@@ -24,6 +24,16 @@ object ExternalProviderPolicy {
      */
     const val HOST_MAX_MESSAGE_BYTES: Int = 2 * McpProviderContract.MAX_RESPONSE_BYTES_CEILING
 
+    /**
+     * Cap on a whole `tools/list`, summed over every page: the same 4 MiB as
+     * one tool response. Without it a provider could return page after page,
+     * each up to [HOST_MAX_MESSAGE_BYTES], until Rouse ran out of memory.
+     */
+    const val MAX_TOOL_LIST_BYTES: Int = McpProviderContract.MAX_RESPONSE_BYTES_CEILING
+
+    /** Cap on `tools/list` pages followed for one listing. */
+    const val MAX_TOOL_PAGES: Int = 20
+
     /** Unbind a provider after this long with no call in flight. */
     const val IDLE_UNBIND_MS: Long = 60_000L
 

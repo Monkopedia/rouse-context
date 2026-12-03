@@ -15,14 +15,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -60,6 +59,7 @@ class ExternalProviderConnection(
     private val idleUnbindMs: Long = ExternalProviderPolicy.IDLE_UNBIND_MS,
     private val connectTimeoutMs: Long = ExternalProviderPolicy.CONNECT_TIMEOUT_MS,
     private val maxMessageBytes: Int = ExternalProviderPolicy.HOST_MAX_MESSAGE_BYTES,
+    private val maxToolListBytes: Int = ExternalProviderPolicy.MAX_TOOL_LIST_BYTES,
     private val log: (String) -> Unit = {}
 ) {
     private class Active(val link: ProviderLink, val client: ProviderMcpClient, val job: Job)
@@ -72,14 +72,23 @@ class ExternalProviderConnection(
     /** True while a provider is bound and its socket open. */
     val isConnected: Boolean get() = active?.client?.isClosed == false
 
-    /** The provider's live tool list (`tools/list`, following pagination). */
-    suspend fun listTools(): List<Tool> = withCall { client ->
+    /**
+     * The provider's live tool list (`tools/list`, following pagination). The
+     * whole list is capped: at most [ExternalProviderPolicy.MAX_TOOL_PAGES]
+     * pages and [maxToolListBytes] bytes in total, so a provider cannot pile up
+     * pages (each up to the 8 MiB framing limit) until Rouse runs out of memory.
+     */
+    suspend fun listTools(): List<Tool> = withCall { client, deadline ->
         val tools = mutableListOf<Tool>()
         var cursor: String? = null
         var pages = 0
+        var bytes = 0L
         do {
+            if (pages >= ExternalProviderPolicy.MAX_TOOL_PAGES) {
+                throw ProviderException.ToolListTooLarge(providerName, "more than $pages pages")
+            }
             val params = buildJsonObject { cursor?.let { put("cursor", it) } }
-            val response = client.requestMapped("tools/list", params, onProgress = null)
+            val response = client.requestMapped("tools/list", params, deadline, onProgress = null)
             val result = when (val outcome = response.outcome) {
                 is ProviderMcpClient.Outcome.Error -> throw ProviderException.ProtocolError(
                     providerName,
@@ -88,10 +97,18 @@ class ExternalProviderConnection(
                 is ProviderMcpClient.Outcome.Result -> outcome.result.decodeAs<ListToolsResult>()
                     ?: throw ProviderException.ProtocolError(providerName, "bad tools/list result")
             }
+            bytes += McpJson.encodeToString(ListToolsResult.serializer(), result)
+                .toByteArray(Charsets.UTF_8).size
+            if (bytes > maxToolListBytes) {
+                throw ProviderException.ToolListTooLarge(
+                    providerName,
+                    "over $maxToolListBytes bytes"
+                )
+            }
             tools += result.tools
             cursor = result.nextCursor
             pages++
-        } while (cursor != null && pages < MAX_TOOL_PAGES)
+        } while (cursor != null)
         tools
     }
 
@@ -108,13 +125,13 @@ class ExternalProviderConnection(
         arguments: JsonObject?,
         meta: JsonObject,
         onProgress: ((ProgressNotificationParams) -> Unit)? = null
-    ): CallToolResult = withCall { client ->
+    ): CallToolResult = withCall { client, deadline ->
         val params = buildJsonObject {
             put("name", name)
             put("arguments", arguments ?: JsonObject(emptyMap()))
             put("_meta", meta)
         }
-        val response = client.requestMapped("tools/call", params, onProgress)
+        val response = client.requestMapped("tools/call", params, deadline, onProgress)
         when (val outcome = response.outcome) {
             is ProviderMcpClient.Outcome.Error -> toolError(
                 "$providerName reported an error: ${outcome.error.message}"
@@ -145,12 +162,17 @@ class ExternalProviderConnection(
         }
     }
 
-    private suspend fun <T> withCall(block: suspend (ProviderMcpClient) -> T): T {
-        val current = acquire()
-        inFlight.incrementAndGet()
-        idleJob?.cancel()
+    /**
+     * Runs one call against a bound provider. The whole call, including waiting
+     * for the connection lock and binding, is bounded by [callTimeoutMs]: the
+     * deadline is fixed here and every step gets what is left of it.
+     */
+    private suspend fun <T> withCall(block: suspend (ProviderMcpClient, Long) -> T): T {
+        val deadline = System.nanoTime() + callTimeoutMs * NANOS_PER_MILLI
+        val current = withTimeoutOrNull(remainingMs(deadline)) { acquireCounted() }
+            ?: throw ProviderException.TimedOut(providerName, callTimeoutMs)
         try {
-            return block(current.client)
+            return block(current.client, deadline)
         } finally {
             if (inFlight.decrementAndGet() == 0) scheduleIdleUnbind(current)
         }
@@ -159,9 +181,10 @@ class ExternalProviderConnection(
     private suspend fun ProviderMcpClient.requestMapped(
         method: String,
         params: JsonObject,
+        deadline: Long,
         onProgress: ((ProgressNotificationParams) -> Unit)?
     ): ProviderMcpClient.Response = try {
-        request(method, params, callTimeoutMs, onProgress)
+        request(method, params, remainingMs(deadline), onProgress)
     } catch (e: ProviderMcpClient.RequestTimeoutException) {
         throw ProviderException.TimedOut(providerName, callTimeoutMs, e)
     } catch (e: ProviderMcpClient.ConnectionClosedException) {
@@ -179,7 +202,13 @@ class ExternalProviderConnection(
         }
     }
 
-    private suspend fun acquire(): Active = mutex.withLock {
+    /**
+     * Returns a live connection with [inFlight] already incremented. The
+     * increment happens under the same lock the idle-unbind job takes, so an
+     * idle timer firing between "got the connection" and "started the call"
+     * cannot tear down the connection this call is about to use.
+     */
+    private suspend fun acquireCounted(): Active = mutex.withLock {
         try {
             preCheck()
         } catch (e: ProviderException) {
@@ -187,10 +216,14 @@ class ExternalProviderConnection(
             active = null
             throw e
         }
-        active?.takeIf { !it.client.isClosed }?.let { return@withLock it }
-        active?.let { teardown(it) }
-        active = null
-        connect().also { active = it }
+        val current = active?.takeIf { !it.client.isClosed } ?: run {
+            active?.let { teardown(it) }
+            active = null
+            connect().also { active = it }
+        }
+        inFlight.incrementAndGet()
+        idleJob?.cancel()
+        current
     }
 
     private suspend fun connect(): Active {
@@ -216,11 +249,11 @@ class ExternalProviderConnection(
         return connected
     }
 
-    private suspend fun openLink(): ProviderLink = try {
-        withTimeout(connectTimeoutMs) { linkFactory.open() }
-    } catch (e: TimeoutCancellationException) {
-        throw ProviderException.StartFailed(providerName, "it took too long to start", e)
-    }
+    // open() is cancellable at every wait (the binder handshake runs in its
+    // own abandonable job), so this timeout really returns on time.
+    private suspend fun openLink(): ProviderLink =
+        withTimeoutOrNull(connectTimeoutMs) { linkFactory.open() }
+            ?: throw ProviderException.StartFailed(providerName, "it took too long to start")
 
     /** Starts the client and runs `initialize`; tears [connected] down on any failure. */
     private suspend fun handshake(connected: Active, sessionScope: CoroutineScope) {
@@ -231,10 +264,9 @@ class ExternalProviderConnection(
                 log("$providerName: process died")
                 sessionScope.launch { client.close() }
             }
-            withTimeout(connectTimeoutMs) { client.initialize(clientVersion, connectTimeoutMs) }
+            // Bounded inside: every write and the wait for the reply.
+            client.initialize(clientVersion, connectTimeoutMs)
             return
-        } catch (e: TimeoutCancellationException) {
-            ProviderException.StartFailed(providerName, "it didn't finish starting", e)
         } catch (e: CancellationException) {
             e
         } catch (e: IOException) {
@@ -281,7 +313,10 @@ class ExternalProviderConnection(
     }
 
     companion object {
-        private const val MAX_TOOL_PAGES = 20
+        private const val NANOS_PER_MILLI = 1_000_000L
+
+        private fun remainingMs(deadline: Long): Long =
+            ((deadline - System.nanoTime()) / NANOS_PER_MILLI).coerceAtLeast(1)
         private const val MAX_CAUSE_DEPTH = 8
 
         /** A tool error result carrying [message] as its only text. */

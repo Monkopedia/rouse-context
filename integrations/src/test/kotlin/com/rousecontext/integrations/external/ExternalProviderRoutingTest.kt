@@ -65,6 +65,7 @@ class ExternalProviderRoutingTest {
     private fun routed(
         provider: FakeProvider,
         shareName: Boolean = false,
+        callTimeoutMs: Long = 5_000,
         block: suspend (Session) -> Unit
     ) = testApplication {
         val connection = ExternalProviderConnection(
@@ -72,7 +73,7 @@ class ExternalProviderRoutingTest {
             linkFactory = provider,
             scope = providerScope,
             clientVersion = "test",
-            callTimeoutMs = 5_000
+            callTimeoutMs = callTimeoutMs
         )
         val proxy = ExternalProviderProxy(
             id = integrationId,
@@ -134,16 +135,23 @@ class ExternalProviderRoutingTest {
     @Test
     fun `a client cancel reaches the provider`() {
         val provider = FakeProvider(providerScope)
-        routed(provider) { session ->
+        // The call timeout is far beyond the waits below, so only the client's
+        // notifications/cancelled can end the hang in time. (With a short
+        // timeout this test passed via the timeout path: #856 review, B3.)
+        routed(provider, callTimeoutMs = 60_000) { session ->
             kotlinx.coroutines.coroutineScope {
                 val call = async {
                     session.post(rpc("tools/call", """{"name":"hang","arguments":{}}""", 7))
                 }
                 withTimeout(5_000) { provider.hangStarted.await() }
+                val cancelledAt = System.nanoTime()
                 session.post(rpc("notifications/cancelled", """{"requestId":7,"reason":"user"}"""))
                 withTimeout(5_000) { provider.hangCancelled.await() }
-                val body = call.await()
-                assertTrue(body, body.contains("cancelled"))
+                val body = withTimeout(5_000) { call.await() }
+                val elapsedMs = (System.nanoTime() - cancelledAt) / 1_000_000
+                assertTrue("took $elapsedMs ms", elapsedMs < 5_000)
+                assertTrue(body, body.contains("Fake: the request was cancelled."))
+                assertFalse(body, body.contains("didn't respond"))
                 assertTrue(body, body.contains("\"isError\":true"))
             }
         }

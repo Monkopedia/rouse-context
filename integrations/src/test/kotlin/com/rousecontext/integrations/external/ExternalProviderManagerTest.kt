@@ -247,6 +247,20 @@ class ExternalProviderManagerTest {
         }
 
     @Test
+    fun `an id already held by another package is refused, not shadowed`() = runBlocking {
+        val h = harness()
+        h.manager.awaitReady()
+        // Simulate a 48-bit hash collision: another package already holds `id`.
+        h.store.state.value = listOf(ExternalProviderRecord("com.other.app", id, "Other", certB))
+        assertEquals(
+            ExternalProviderManager.EnableResult.IdCollision(id, "com.other.app"),
+            h.manager.enable(pkg)
+        )
+        assertEquals(listOf("com.other.app"), h.store.state.value.map { it.packageName })
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
     fun `records survive a round trip and a corrupt value reads as empty`() {
         val record =
             ExternalProviderRecord(pkg, id, "Recipe Box", certA, PauseReason.SIGNING_CHANGED, true)

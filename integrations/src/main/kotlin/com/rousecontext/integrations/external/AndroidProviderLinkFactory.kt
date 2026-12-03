@@ -14,22 +14,39 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Opens a [ProviderLink] to a provider service with real Binder calls:
  *
- * 1. `bindService` (BIND_AUTO_CREATE) on the explicit [component] with
- *    [McpProviderContract.ACTION_MCP_PROVIDER];
+ * 1. `bindService` (BIND_AUTO_CREATE | BIND_NOT_FOREGROUND) on the explicit
+ *    [component] with [McpProviderContract.ACTION_MCP_PROVIDER];
  * 2. `linkToDeath` on the returned binder;
  * 3. `protocolVersion()`, refusing anything outside
  *    [ExternalProviderPolicy.SUPPORTED_PROTOCOL_VERSIONS] WITHOUT calling connect;
  * 4. `connect()` with one end of `ParcelFileDescriptor.createSocketPair()`,
  *    keeping the other.
  *
- * Binder calls run on [ioDispatcher], never the main thread. Rouse's socket
+ * BIND_NOT_FOREGROUND: Rouse runs a foreground service during sessions, and a
+ * plain binding would lift a third-party provider's process to foreground
+ * importance for as long as it is bound. The provider keeps background
+ * priority instead; it is still kept alive by the binding.
+ *
+ * The binder handshake (steps 2-4) runs in its own job in [scope] on
+ * [ioDispatcher], never the main thread, and [open] only AWAITS it, with
+ * [handshakeTimeoutMs]. A binder transaction cannot be interrupted, so a
+ * provider whose `protocolVersion()` never returns would otherwise hold the
+ * caller (and the connection lock) forever. On timeout or cancellation the
+ * service is unbound and the call fails; if the abandoned handshake ever does
+ * finish, its socket is closed. Rouse's socket
  * streams shut the socket down before closing, which is what wakes a reader
  * blocked in `read()` (closing the descriptor alone does not) and gives the
  * provider EOF.
@@ -38,6 +55,8 @@ class AndroidProviderLinkFactory(
     private val context: Context,
     private val component: ComponentName,
     private val providerName: String,
+    private val scope: CoroutineScope,
+    private val handshakeTimeoutMs: Long = ExternalProviderPolicy.CONNECT_TIMEOUT_MS,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ProviderLinkFactory {
 
@@ -45,7 +64,7 @@ class AndroidProviderLinkFactory(
         val binding = Binding()
         val intent = Intent(McpProviderContract.ACTION_MCP_PROVIDER).setComponent(component)
         val bound = try {
-            context.bindService(intent, binding, Context.BIND_AUTO_CREATE)
+            context.bindService(intent, binding, BIND_FLAGS)
         } catch (e: SecurityException) {
             binding.unbind()
             throw ProviderException.StartFailed(providerName, "Android refused the binding", e)
@@ -54,10 +73,28 @@ class AndroidProviderLinkFactory(
             binding.unbind()
             throw ProviderException.NotInstalled(providerName)
         }
+        var handshake: Deferred<Result<ProviderLink>>? = null
         try {
-            val binder = binding.connected.await()
-            return withContext(ioDispatcher) { handshake(binding, binder) }
+            val binder = withTimeoutOrNull(handshakeTimeoutMs) { binding.connected.await() }
+                ?: throw ProviderException.StartFailed(providerName, "it didn't start")
+            // A supervisor child: an unexpected failure in the handshake must
+            // not cancel the scope it runs in.
+            val job = SupervisorJob(scope.coroutineContext[Job])
+            val started = scope.async(ioDispatcher + job) {
+                try {
+                    Result.success(handshake(binding, binder))
+                } catch (e: ProviderException) {
+                    Result.failure(e)
+                }
+            }
+            started.invokeOnCompletion { job.complete() }
+            handshake = started
+            val link = withTimeoutOrNull(handshakeTimeoutMs) { started.await() }
+                ?: throw ProviderException.StartFailed(providerName, "it didn't answer")
+            handshake = null
+            return link.getOrThrow()
         } catch (e: CancellationException) {
+            handshake?.let(::abandon)
             withContext(NonCancellable) { binding.unbind() }
             throw e
         } catch (e: ProviderException) {
@@ -89,6 +126,12 @@ class AndroidProviderLinkFactory(
                 binding.unbind()
             }
         )
+    }
+
+    private fun abandon(handshake: Deferred<Result<ProviderLink>>) {
+        handshake.invokeOnCompletion { cause ->
+            if (cause == null) handshake.getCompleted().getOrNull()?.close()
+        }
     }
 
     private fun readVersion(binding: Binding, binder: IBinder, provider: IMcpProvider): Int = try {
@@ -175,6 +218,8 @@ class AndroidProviderLinkFactory(
     }
 
     private companion object {
+        const val BIND_FLAGS = Context.BIND_AUTO_CREATE or Context.BIND_NOT_FOREGROUND
+
         fun closeQuietly(closeable: java.io.Closeable) {
             try {
                 closeable.close()

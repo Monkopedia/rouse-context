@@ -110,6 +110,13 @@ class ExternalProviderManager(
         data object NotFound : EnableResult
         data object Blocked : EnableResult
         data class UnsupportedVersion(val declared: Int?) : EnableResult
+
+        /**
+         * Another enabled package already has this integration id (a 48-bit
+         * hash collision). Refused rather than letting one shadow the other.
+         */
+        data class IdCollision(val integrationId: String, val existingPackage: String) :
+            EnableResult
     }
 
     /**
@@ -136,7 +143,21 @@ class ExternalProviderManager(
             pinnedCert = identity.pin,
             shareClientName = shareClientName
         )
-        store.update { current -> current.filterNot { it.packageName == packageName } + record }
+        var collision: ExternalProviderRecord? = null
+        store.update { current ->
+            collision = current.firstOrNull {
+                it.integrationId == record.integrationId && it.packageName != packageName
+            }
+            if (collision != null) {
+                current
+            } else {
+                current.filterNot { it.packageName == packageName } + record
+            }
+        }
+        collision?.let {
+            log("refused $packageName: id ${record.integrationId} is held by ${it.packageName}")
+            return EnableResult.IdCollision(record.integrationId, it.packageName)
+        }
         log("enabled ${record.integrationId} ($packageName)")
         return EnableResult.Enabled(record.integrationId)
     }
@@ -148,17 +169,7 @@ class ExternalProviderManager(
 
     /** Sets whether the AI client's display name is passed to this provider. */
     suspend fun setShareClientName(packageName: String, share: Boolean) {
-        store.update { current ->
-            current.map {
-                if (it.packageName ==
-                    packageName
-                ) {
-                    it.copy(shareClientName = share)
-                } else {
-                    it
-                }
-            }
-        }
+        updateRecord(packageName) { it.copy(shareClientName = share) }
     }
 
     /**
@@ -177,6 +188,23 @@ class ExternalProviderManager(
         }
     }
 
+    private suspend fun updateRecord(
+        packageName: String,
+        change: (ExternalProviderRecord) -> ExternalProviderRecord
+    ) {
+        store.update { current ->
+            current.map { record ->
+                if (record.packageName ==
+                    packageName
+                ) {
+                    change(record)
+                } else {
+                    record
+                }
+            }
+        }
+    }
+
     private suspend fun removeRecords(predicate: (ExternalProviderRecord) -> Boolean) {
         var removed: List<ExternalProviderRecord> = emptyList()
         store.update { current ->
@@ -191,17 +219,7 @@ class ExternalProviderManager(
 
     private suspend fun pause(packageName: String) {
         log("pausing $packageName: signing certificate changed")
-        store.update { current ->
-            current.map {
-                if (it.packageName ==
-                    packageName
-                ) {
-                    it.copy(paused = PauseReason.SIGNING_CHANGED)
-                } else {
-                    it
-                }
-            }
-        }
+        updateRecord(packageName) { it.copy(paused = PauseReason.SIGNING_CHANGED) }
     }
 
     private fun apply(latest: List<ExternalProviderRecord>) {
