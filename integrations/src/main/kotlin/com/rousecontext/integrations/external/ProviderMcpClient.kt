@@ -267,9 +267,12 @@ class ProviderMcpClient(
     }
 
     private fun onClosed() {
+        // Mark closed BEFORE failing the pending calls: a caller resumed by that
+        // failure may immediately start another call, which must see this
+        // connection as closed and rebind rather than reuse it.
+        closed.complete(Unit)
         val error = ConnectionClosedException(failure)
         pending.values.forEach { it.completeExceptionally(error) }
-        closed.complete(Unit)
     }
 
     private fun JsonObject.withProgressToken(id: RequestId): JsonObject {
