@@ -47,6 +47,19 @@
                 <action android:name="com.rousecontext.debug.FIRE_SECURITY_ALERT" />
             </intent-filter>
         </receiver>
+        <!--
+          Debug-only: enable/disable/list third-party MCP providers (#850)
+          until the enable screen lands (#851). Requires DUMP, which the adb
+          shell holds and apps cannot. See DebugProviderReceiver.
+        -->
+        <receiver
+            android:name=".debug.DebugProviderReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="com.rousecontext.debug.PROVIDERS" />
+            </intent-filter>
+        </receiver>
         <provider
             android:name=".testing.TestCommandProvider"
             android:authorities="com.rousecontext.debug.test"

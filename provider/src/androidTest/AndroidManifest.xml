@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!--
+        The refusal test's caller ASKS for the bind permissions. Both are
+        signature-level and defined by Rouse, so a non-Rouse app is never
+        granted them; the test asserts that and then tries to bind anyway.
+    -->
+    <uses-permission android:name="com.rousecontext.permission.BIND_MCP_PROVIDER" />
+    <uses-permission android:name="com.rousecontext.debug.permission.BIND_MCP_PROVIDER" />
+
+    <queries>
+        <package android:name="com.rousecontext.sampleprovider" />
+    </queries>
+</manifest>

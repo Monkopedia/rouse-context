@@ -392,6 +392,17 @@ dependencies {
     testImplementation(libs.ktor.client.content.negotiation)
     testImplementation(libs.ktor.serialization.json)
     testImplementation(libs.kotlinx.serialization.json)
+
+    // On-device tests for third-party providers (#850): run in the debug app's
+    // process against the installed `:sample-provider`, and against an
+    // in-process provider over a real createSocketPair().
+    androidTestImplementation(project(":provider"))
+    androidTestImplementation(libs.mcp.sdk.server)
+    androidTestImplementation(libs.junit)
+    androidTestImplementation(libs.kotlinx.coroutines.core)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.rules)
+    androidTestImplementation(libs.androidx.test.ext.junit)
     // Shared fixture for integration-tier tests that boot the real Rust relay
     // binary. Hosts `TestRelayFixture`, originally from `:core:tunnel:jvmTest`,
     // now extracted so `:app` integration tests (issue #250) can use it without

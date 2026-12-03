@@ -293,7 +293,11 @@ jobs:
         # (root `testDebugUnitTest`); this builds the APK and compiles the
         # on-device test that drives a real socketpair through connect(). Like
         # `:device-tests`, that test needs a device and is not run here.
-        run: ./gradlew :sample-provider:assembleDebug :sample-provider:assembleDebugAndroidTest
+        # The host-side device tests (#850) are compiled here too: `:app`'s
+        # SampleProviderDeviceTest / InProcessSocketPairTest and `:provider`'s
+        # ForeignCallerRefusedTest. They need the installed sample provider on
+        # a device, so they are built, not run.
+        run: ./gradlew :sample-provider:assembleDebug :sample-provider:assembleDebugAndroidTest :app:assembleDebugAndroidTest :provider:assembleDebugAndroidTest
       - name: "Published provider library does not pin the debug key (issue #849)"
         # Owner decision on #855: the Rouse DEBUG signing-cert pin lives only in
         # `:provider`'s debug source set. The release variant's own unit tests
@@ -335,6 +339,18 @@ jobs:
             exit 1
           fi
           echo "OK: no debug fingerprint in $release_aar or $sources_jar"
+          # Same rule for the debug Rouse bind permission name (#850): only the
+          # debug library accepts it.
+          debug_perm=com.rousecontext.debug.permission.BIND_MCP_PROVIDER
+          if ! grep -rqa "$debug_perm" "$debug_dir/classes"; then
+            echo "ERROR: positive control failed: $debug_perm not found in $debug_aar" >&2
+            exit 1
+          fi
+          if grep -rqa "$debug_perm" "$release_dir" "$sources_dir"; then
+            echo "ERROR: the debug bind permission is in the release provider artifacts" >&2
+            exit 1
+          fi
+          echo "OK: no debug bind permission in $release_aar or $sources_jar"
       - name: "FOSS APK does not contain the sample provider (issue #849)"
         # The sample provider must never ship inside Rouse Context. It is not a
         # dependency of `:app`; this reads the APK built above to prove it.

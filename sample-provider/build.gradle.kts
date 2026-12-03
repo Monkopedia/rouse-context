@@ -27,6 +27,23 @@ android {
     // Debug builds sign with the standard Android debug key (NOT the Rouse
     // keystores under .signing/), so the APK is sideloadable on any device.
 
+    // The bind permission the provider service requires. Release and debug
+    // Rouse are signed with different keys, so they cannot both define one
+    // permission name; each defines `${applicationId}.permission.BIND_MCP_PROVIDER`
+    // (#850). A debug build of this app talks to debug Rouse
+    // (com.rousecontext.debug), a release build to release Rouse. See
+    // docs/design/third-party-providers.md, "Debug builds".
+    buildTypes {
+        debug {
+            manifestPlaceholders["rouseBindPermission"] =
+                "com.rousecontext.debug.permission.BIND_MCP_PROVIDER"
+        }
+        release {
+            manifestPlaceholders["rouseBindPermission"] =
+                "com.rousecontext.permission.BIND_MCP_PROVIDER"
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

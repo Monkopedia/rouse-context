@@ -2,6 +2,7 @@ package com.rousecontext.work
 
 import android.util.Log
 import com.rousecontext.api.CrashReporter
+import com.rousecontext.api.ExternalIntegrations
 import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.api.McpIntegration
 import com.rousecontext.tunnel.CertificateStore
@@ -13,6 +14,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,7 +22,12 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.withIndex
 import kotlinx.coroutines.launch
 
 /**
@@ -63,8 +70,21 @@ class IntegrationSecretsSynchronizer(
     private val debounceMillis: Long = DEFAULT_DEBOUNCE_MS,
     private val initialBackoffMs: Long = INITIAL_BACKOFF_MS,
     private val backoffFactor: Long = BACKOFF_FACTOR,
-    private val pushAttempts: Int = SECRETS_PUSH_ATTEMPTS
+    private val pushAttempts: Int = SECRETS_PUSH_ATTEMPTS,
+    /**
+     * Ids of enabled third-party provider integrations (#850). They get relay
+     * secrets exactly like built-ins: one leaving this set (disabled,
+     * uninstalled, paused) is dropped from the next push, which kills its URL.
+     */
+    private val external: ExternalIntegrations = ExternalIntegrations.None
 ) {
+    // Only after the external records have loaded: their pre-load empty set
+    // must not read as "every external provider was removed".
+    private val externalEnabledIds: Flow<Set<String>> = flow {
+        external.awaitReady()
+        emitAll(external.enabledIds)
+    }
+
     /**
      * Stable ordering of integration IDs used to build the push payload. The
      * relay's valid-secrets map is rebuilt on every push, so list order is
@@ -101,26 +121,34 @@ class IntegrationSecretsSynchronizer(
     @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
     fun start() {
         if (job != null) return
-        if (integrations.isEmpty()) {
-            // Nothing to observe — no flow to combine over. Return early;
-            // the synchronizer is effectively idle for this app variant.
-            return
-        }
         val perIdFlows = integrations.map { integration ->
             stateStore.observeUserEnabled(integration.id)
         }
-        job = appScope.launch {
+        val builtInEnabled: Flow<Set<String>> = if (perIdFlows.isEmpty()) {
+            flowOf(emptySet())
+        } else {
             // combine() emits once all upstream flows have produced a value,
-            // then on every subsequent change. We drop the first emission so
-            // cold-start state (the persisted on-disk set) does not count as
-            // "a change" — we only push on real user flips.
+            // then on every subsequent change.
             combine(perIdFlows) { values ->
                 allIds
                     .mapIndexedNotNull { index, id -> if (values[index]) id else null }
                     .toSet()
             }
+        }
+        job = appScope.launch {
+            // We skip the first emission so cold-start state (the persisted
+            // on-disk set) does not count as "a change" — we only push on real
+            // user flips. One exception: if the cold-start set disagrees with
+            // the stored secrets about EXTERNAL providers (one was uninstalled
+            // or re-signed while Rouse was not running), push it, or its URL
+            // would stay live until the next unrelated flip.
+            combine(builtInEnabled, externalEnabledIds) { builtIn, external ->
+                builtIn + external
+            }
                 .distinctUntilChanged()
-                .drop(1)
+                .withIndex()
+                .filter { (index, enabledSet) -> index > 0 || externalsDrifted(enabledSet) }
+                .map { it.value }
                 .debounce(debounceMillis)
                 .collect { enabledSet ->
                     if (enabledSet == lastPushedSet) return@collect
@@ -140,6 +168,13 @@ class IntegrationSecretsSynchronizer(
         }
     }
 
+    private suspend fun externalsDrifted(enabledSet: Set<String>): Boolean {
+        val stored = certStore.getIntegrationSecrets()?.keys ?: return false
+        return stored.filter(::isExternalId).toSet() != enabledSet.filter(::isExternalId).toSet()
+    }
+
+    private fun isExternalId(id: String) = id.startsWith(EXTERNAL_ID_PREFIX)
+
     /**
      * Push [enabledSet] to the relay, retrying transient failures with
      * exponential backoff. Mirrors the `IntegrationSetupViewModel` retry
@@ -153,7 +188,8 @@ class IntegrationSecretsSynchronizer(
             Log.w(TAG, "No subdomain provisioned; skipping rotate-secret push")
             return
         }
-        val orderedIds = allIds.filter { it in enabledSet }
+        val orderedIds = allIds.filter { it in enabledSet } +
+            enabledSet.filter { it !in allIds }.sorted()
         var backoffMs = initialBackoffMs
         repeat(pushAttempts) { attempt ->
             when (val result = relayApiClient.updateSecrets(subdomain, orderedIds)) {
@@ -227,5 +263,8 @@ class IntegrationSecretsSynchronizer(
         internal const val SECRETS_PUSH_ATTEMPTS = 3
         internal const val INITIAL_BACKOFF_MS = 1_000L
         internal const val BACKOFF_FACTOR = 2L
+
+        /** Third-party provider integration ids (`ext-<hash>`, #850). */
+        private const val EXTERNAL_ID_PREFIX = "ext-"
     }
 }

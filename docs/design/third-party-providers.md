@@ -1,6 +1,6 @@
 # Third-party MCP providers
 
-Status: the contract and the provider-side library are in place (#849). The Rouse host side (discovery, enable flow, binding, budgets) is #850 and later. The owner's design and decisions are on #843; the integration health budgets are on #844.
+Status: the contract and the provider-side library are in place (#849), and so is the Rouse host side: discovery, signing pin, binding, routing, hard caps and caller info (#850, see "Rouse host side" below). The screens (picker, enable screen, third-party labels) are #851; until then a provider can only be enabled with a debug-only receiver. The blocklist check is wired to "nothing blocked" until `ProviderBlocklist` (#854) merges. The owner's design and decisions are on #843; the integration health budgets are on #844.
 
 A **provider** is another Android app that exposes an MCP server to Rouse Context. Rouse binds the provider's service, gets a socket to it, and runs MCP over that socket. TLS, OAuth, the per-integration URL secret, approvals, audit and size limits all stay in Rouse. The provider only ever sees MCP requests.
 
@@ -28,6 +28,7 @@ interface IMcpProvider {
 | `PROTOCOL_VERSION` | `1` |
 | `ACTION_MCP_PROVIDER` | `com.rousecontext.action.MCP_PROVIDER` |
 | `PERMISSION_BIND_MCP_PROVIDER` | `com.rousecontext.permission.BIND_MCP_PROVIDER` |
+| `BIND_PERMISSIONS` | The names a caller may hold: the one above, plus `com.rousecontext.debug.permission.BIND_MCP_PROVIDER` in **debug builds of the library only** (see "Debug builds") |
 | `ROUSE_PACKAGE_NAMES` | `com.rousecontext`, `com.rousecontext.debug` |
 | `ROUSE_SIGNING_CERT_SHA256` | The pinned Rouse signing certificates (see "Pinned signing certificates") |
 | `MAX_RESPONSE_BYTES_CEILING` | 4 MiB (the global cap from #844) |
@@ -129,16 +130,120 @@ How the library reads and checks the signer:
 - Any other new key needs its fingerprint added to the set and a new release of the provider library. Providers then have to pick that release up before they will accept the re-keyed Rouse.
 - This applies to the Play key too, if Google ever rotates it.
 
-**Notes for the host side (#850).**
+### Debug builds: a separate permission name
 
-- Rouse must both define the permission (`<permission android:protectionLevel="signature">`) and request it (`<uses-permission>`). It needs a `<queries>` entry for the action on Android 11+.
-- **Release and debug Rouse cannot both define the permission** if they are signed with different keys. Whichever is installed second fails with `INSTALL_FAILED_DUPLICATE_PERMISSION`. adolin currently has both `com.rousecontext` and `com.rousecontext.debug` installed, so #850 has to decide how the debug build handles this before it adds the `<permission>` element.
-- SDK 0.11.1 client quirks found while testing:
-  - `RequestOptions.timeout` did not fire.
-  - Cancelling the calling `Job` does **not** send `notifications/cancelled`. Only a `withTimeout` around the call does.
-  - The host should send `notifications/cancelled` itself, on client cancel and on its per-call timeout.
-- The SDK client's reader blocks in `read()`, and closing the descriptor does not wake it. Call `Os.shutdown(fd, SHUT_RDWR)` on Rouse's end before closing the client. The instrumented test does exactly that.
-- Use `linkToDeath` on the binder for provider-process death. A crash mid-call shows up as EOF on the socket (the sample's `crash` tool) and must become a tool error for that integration only.
+**Decision (#850).** Each Rouse build defines `<applicationId>.permission.BIND_MCP_PROVIDER`, through the `${applicationId}` manifest placeholder:
+
+| Build | Package | Defines |
+|---|---|---|
+| Release | `com.rousecontext` | `com.rousecontext.permission.BIND_MCP_PROVIDER` (exactly the published contract) |
+| Debug | `com.rousecontext.debug` | `com.rousecontext.debug.permission.BIND_MCP_PROVIDER` |
+
+Release and debug Rouse are signed with different keys, and a permission name can belong to only one signer, so if both defined the release name, whichever was installed second would fail with `INSTALL_FAILED_DUPLICATE_PERMISSION`. That rules out a shared name. The two other options were:
+
+- **Debug defines nothing.** Then nothing on a debug-only device grants a permission a provider could require, so debug Rouse could never bind a provider, and none of the host side could be tested on a device.
+- **A separate debug name (chosen).** The release manifest is byte-for-byte what the contract says, the release library accepts only the release name, and the release behaviour is unchanged. The debug name is an addition that exists only in debug builds.
+
+The provider side pairs with this:
+
+- `McpProviderContract.BIND_PERMISSIONS` is the set of names `McpProviderService` accepts. In the **release** library it is just the release name. In the **debug** library it adds the debug name, in `provider/src/debug/.../VariantPins.kt` next to the debug signing pin. CI greps the release AAR and sources jar for the debug name, with the debug AAR as a positive control.
+- Each accepted name is judged on its own against the full `CallerPolicy`: the caller must hold that name, and that name must be defined at signature level by a Rouse package that is the caller and is signed by a pinned key.
+- A provider's service can require only one permission. `:sample-provider` uses a manifest placeholder: its debug build requires the debug name (it pairs with debug Rouse), its release build the release name. A third-party provider just writes the release name.
+- Rouse only discovers services that require the name it defines itself, so release Rouse never lists a provider built for debug Rouse, and the other way round.
+
+The earlier SDK and socket notes that #855 left for this side (no client timeout, no cancel on job cancellation, a blocked read that closing does not wake, `linkToDeath`) are handled in "Rouse host side" below.
+
+## Rouse host side (#850)
+
+The code is in `integrations/src/main/kotlin/com/rousecontext/integrations/external/`. The app wires it in `AppModule`.
+
+### Discovery and enabling
+
+- **Discovery.** `ProviderDiscovery` queries the package manager for services with the action. The app's manifest has a `<queries>` entry for it. A service is listed only if it is exported and requires this build's bind permission. A service that does not require it would be bindable by any app, so it is skipped, the way Android ignores a notification listener without `BIND_NOTIFICATION_LISTENER_SERVICE`. The meta-data is read as follows:
+  - `@string` references are resolved in the provider's own resources.
+  - `TOOL_LIMITS` items are clamped to the 4 MiB ceiling. Malformed items are ignored. With no `*` entry, the default is the ceiling.
+  - `PROTOCOL_VERSION` from the meta-data only greys a provider out. `protocolVersion()` over Binder is the authoritative answer.
+- **Enabling** (`ExternalProviderManager.enable`) refuses a provider that is missing, blocklisted, or declares an unsupported version. It also refuses one whose `ext-` id is already held by a different package (a 48-bit hash collision), instead of letting one provider shadow the other. Otherwise it pins the signing identity and stores a record: package, integration id, display name, pin, pause reason, and the client-name choice. The records are one JSON list in Preferences DataStore and hold no secrets.
+- **The signing pin** is the SHA-256 of the current signer, read with `GET_SIGNING_CERTIFICATES` / `SigningInfo` on API 28+ and `GET_SIGNATURES` below. With several signers, the pin is all of them, sorted. A single signer still matches if the pinned certificate is in its proven v3 rotation lineage, since that rotation is the developer proving continuity. This is the same rule the library applies to Rouse's keys. Any other change **pauses** the provider: the record is kept with `paused = SIGNING_CHANGED`, the integration leaves the enabled set (so its URL dies), and calls fail with "…was paused because its signing certificate changed. Re-add it…". Enabling again re-pins, and that is the "re-add".
+- **When the pin is checked:** at startup, on every package add, replace or remove broadcast while Rouse is running, and before every request to the provider.
+- **The blocklist** is checked at enable and before every request. A provider that becomes blocked while bound is torn down. It stays enabled, and its calls fail with "…has been blocked by Rouse Context…". The check is `ProviderBlocklistCheck`, currently `None` (nothing blocked). When #854 merges, the app binds it to `ProviderBlocklist.isBlocked`, with no other change. All current signers and the lineage are checked.
+- **Uninstall** removes the record. The integration leaves the enabled set, the secrets sync drops it from the next `/rotate-secret` push (which kills its URL), and its OAuth tokens are revoked.
+  - While Rouse runs, the package broadcast triggers this.
+  - Otherwise, the startup reconcile catches it. The secrets sync also pushes at startup when the stored secrets and the enabled set disagree about `ext-` ids, so a URL does not stay live until the next unrelated change.
+
+### Integration wiring
+
+An enabled provider is an integration with the id **`ext-<first 12 hex of SHA-256(package)>`**, which is also its URL path. It plugs into the existing plumbing:
+
+- **`ExternalIntegrations`** (in `:api`) is the dynamic counterpart to the fixed `List<McpIntegration>`. `IntegrationProviderRegistry` resolves its paths after the built-ins, `enabledPaths()` includes them, and the registry is not ready until the external records have loaded. Without that last point, a cold-start wake whose only enabled integration is a provider would be dropped.
+- **Relay secret.** Each provider gets its own `{adjective}-ext-<hash>` secret. The relay accepts any id, and Rouse's host routing splits the first label at its first hyphen, so the hyphenated id survives. Every `/rotate-secret` push includes the enabled `ext-` ids: the secrets synchronizer, the setup screen, and Settings' "Generate new address". The relay replaces the set wholesale, so leaving them out would kill their URLs.
+- **Sessions and audit.** Sessions are keyed by integration and audit rows carry the integration id, so each provider gets its own sessions and its own audit stream with no extra code. The "Third-party" labels in the UI are #851.
+- **Live tools.** `McpServerProvider` gained a `configureSession(session)` hook, which runs once per MCP session after the SDK session is created. `ExternalProviderProxy` registers nothing up front. Instead it replaces the session's handlers:
+  - `tools/list` is fetched from the provider every time.
+  - `tools/call` is forwarded.
+  - The client's `notifications/cancelled` cancels the matching forwarded call, which sends `notifications/cancelled` on to the provider. The JSON-RPC id reaches the handler through `McpClientContext.requestId`.
+  - When the provider cannot be reached for `tools/list`, the last list seen in this process is served, so the client still sees the tools and a call explains the problem. With no list seen yet, `tools/list` returns a JSON-RPC error with the same explanation.
+
+### Binding and the socket
+
+- **On demand.** Nothing is bound until a request needs the provider. `AndroidProviderLinkFactory` takes these steps:
+  1. `bindService(BIND_AUTO_CREATE)` on the explicit component;
+  2. `linkToDeath`;
+  3. `protocolVersion()`. A version outside the supported range (1..1) is refused **before** `connect()`.
+  4. `connect()` with one end of `createSocketPair()`.
+
+  Binder calls run on `Dispatchers.IO`, in their own job: the caller only *awaits* them, for at most 10 s. A binder transaction cannot be interrupted, so a provider whose `protocolVersion()` or `connect()` never returns would otherwise hold the call (and the connection lock) forever. On timeout the service is unbound and the call fails with "…could not be started (it didn't answer)"; if the abandoned transaction ever finishes, its socket is closed.
+- **Priority: `BIND_AUTO_CREATE` only, not `BIND_NOT_FOREGROUND`.** While Rouse runs its foreground service, a bound provider shares that priority. `BIND_NOT_FOREGROUND` was tried during review of #856 and reverted. It caps the provider at a background process state, which has two effects. The provider gets background CPU, so heavy tools hit the 30 s cap more often. It may also lose network access under Doze or power-save restrictions, and Doze is exactly when an FCM wake brings Rouse up. Reliable calls matter more than keeping a third-party process from sharing Rouse's priority. The sharing is limited instead by unbinding after 30 s idle, the main reason that timeout is short. A call that throws any exception over Binder (`protocolVersion()`, `connect()`) unbinds and becomes "…could not be started…".
+- **Idle unbind.** The socket is closed and the service unbound 30 s after the last call ends.
+- **The client.** `ProviderMcpClient` is Rouse's own MCP client over the library's `StdioFramedTransport`. It does not use the SDK `Client`, because SDK 0.11.1's client never fires `RequestOptions.timeout`, sends no cancel when the calling job is cancelled, and hides the JSON-RPC id the host needs to cancel a request itself. This client owns the ids. On a timeout, and on cancellation of the calling coroutine, it sends `notifications/cancelled` for that id. It drops late responses, answers the provider's `ping`, and refuses every other provider-to-client request. Rouse offers no sampling, roots or elicitation. It sends a `progressToken` and routes progress back to the caller.
+- **Teardown.**
+  - Rouse's socket streams call `Os.shutdown` before closing. Closing a descriptor does not wake a thread blocked in `read()`, but shutting the socket down does, and it gives the provider EOF.
+  - EOF, a framing error, or `binderDied` closes the client. Every pending call then fails with a tool error for that provider only, the binding is released, and the next request rebinds. That rebind restarts a crashed provider.
+- **Message size.** The host's framing limit is 8 MiB (`HOST_MAX_MESSAGE_BYTES`, twice the response ceiling), lower than the library's 32 MiB default. A response a little over its cap still arrives whole and is refused with a precise per-call error. Anything over 8 MiB is cut off at the framing layer, which resets that provider's connection.
+
+### Hard caps (#844) and errors
+
+Every failure is a tool error (`isError: true`) for that integration only, worded so it is never mistaken for a Rouse failure:
+
+| Situation | What the AI client sees |
+|---|---|
+| Call runs past **30 s** | "<App> didn't respond within 30 seconds, so Rouse Context cancelled the request." A `notifications/cancelled` is sent. The 30 s covers the **whole** call: waiting for the connection, binding, writing the request and waiting for the reply. A write still blocked at the deadline (a provider that stopped reading its socket) resets that connection, since shutting the socket down is the only way to wake a blocked write. |
+| `tools/list` over **20 pages** or **4 MiB in total** | "<App>'s tool list is too large (…), so Rouse Context stopped reading it." Each page is up to 8 MiB, so without a total cap a provider could exhaust Rouse's memory one page at a time. |
+| Response over the tool's limit (declared, clamped to **4 MiB**) | "<App> returned N bytes for <tool>, over its L-byte limit…" A cancel is sent for the id. The size is the UTF-8 length of the JSON-encoded `CallToolResult`. |
+| One message over 8 MiB | "<App> sent a message over Rouse Context's 8388608-byte limit, so the connection to it was reset." |
+| Crash, process death, EOF mid-call | "<App> stopped while handling this request (its app closed or crashed). Try again." |
+| Unsupported protocol version | "<App> needs an update to work with this version of Rouse Context…" (or "needs a newer version of Rouse Context" when the provider is ahead). It stays enabled (#843). |
+| Blocked / signing changed / not installed | As described under "Discovery and enabling" |
+| Client cancels | "<App>: the request was cancelled." The cancel is forwarded to the provider. |
+
+**Progress** notifications from a provider reach Rouse, but they are not forwarded to the AI client. Rouse's HTTP transport answers each request with a single JSON-RPC response and has no stream to carry them. The 30 s hard cap applies regardless of progress.
+
+### Caller info
+
+A provider learns who is calling only through one namespaced `_meta` key on every `tools/call`:
+
+```json
+"_meta": {
+  "com.rousecontext/caller": { "client_id": "3f9c…(32 hex)", "client_name": "Claude" },
+  "progressToken": 7
+}
+```
+
+- `client_id` is opaque and per provider: the first 16 bytes of `SHA-256("rouse-provider-caller-v1" ‖ integration id ‖ Rouse's OAuth client id)`, as hex. It is stable for one AI client and one provider. The provider cannot recover the client id from it, and two providers see unrelated ids for the same client.
+- `client_name` is the client's registered display name. It is present **only** if the user allowed it for this provider. That toggle is on the enable screen (#851), it is stored in the record, and it defaults to off.
+- Nothing else is passed: no bearer token, refresh token, URL, URL secret, hostname or Rouse client id. The client's own `_meta` on the request is not forwarded, so a client cannot impersonate this key.
+
+### Debug-only enabling (until #851)
+
+`DebugProviderReceiver` exists in debug builds only. It requires `android.permission.DUMP`, which the adb shell holds and apps cannot.
+
+```
+adb shell am broadcast -a com.rousecontext.debug.PROVIDERS --es op enable \
+  --es package com.rousecontext.sampleprovider \
+  -n com.rousecontext.debug/com.rousecontext.app.debug.DebugProviderReceiver
+```
+
+The ops are `enable` (with an optional `--ez share_client_name true`), `disable` and `list`. Results go to logcat under the tag `DebugProviders`. The log says whether a URL secret exists, never the secret itself.
 
 ## Sample provider (`:sample-provider`)
 
@@ -167,3 +272,13 @@ The launcher activity explains what the app is. It is also the declared `SETTING
 - `:sample-provider`, JVM: `SampleToolsTest` runs every tool through the real session path.
 - `:sample-provider`, Robolectric: `SampleProviderManifestTest` checks that the service is discoverable by action, requires the permission, and carries the meta-data.
 - `:sample-provider`, instrumented: `SampleProviderConnectTest` binds the real service, calls `connect()` with a real `createSocketPair()` end, and calls tools (including the 5 MiB one) with the SDK client. It needs a device, so CI builds it but does not run it.
+- Host side (#850), JVM, in `:integrations`, over real loopback sockets against the library's `McpProviderSession`:
+  - `ExternalProviderConnectionTest` covers on-demand binding, the caller `_meta`, progress, the timeout with its cancel, caller cancellation, the per-tool and 4 MiB caps, the 8 MiB framing reset (and that 8 MiB is the default), the `tools/list` page and total-size caps, a provider that stops reading (blocked write), a connect that never finishes, an outer timeout not being swallowed, crash and rebind, unsupported version, a blocklist hit while bound, idle unbind (including a multi-threaded race against it) and concurrent calls. `RawProvider` plays the misbehaving providers.
+  - `AndroidProviderLinkFactoryTest` (Robolectric) drives the real binder handshake against a stub `IMcpProvider`: a version outside the range is refused before `connect()`, and a `protocolVersion()` that never returns fails on time and unbinds.
+  - `ExternalProviderRoutingTest` goes through Rouse's real MCP HTTP routing: the live tool list, the opaque id, the name only when allowed, a client cancel reaching the provider, crash isolation, and "needs an update".
+  - `ExternalProviderManagerTest` covers enable and the pin, blocked or unsupported refusals, a signing change pausing the provider and a re-add re-pinning it, v3 rotation, uninstall, and the startup reconcile.
+- Host side, other modules: `SessionHookTest` (`:core:mcp`), plus external-id cases in `IntegrationSecretsSynchronizerTest` (`:work`) and `IntegrationProviderRegistryTest` (`:app`).
+- Host side, instrumented (needs the debug sample provider installed; CI builds these and does not run them):
+  - `:app` `SampleProviderDeviceTest`: debug Rouse against the installed sample provider, across processes, with every tool. Its `connect()` passing is CallerPolicy admitting Rouse on a real device.
+  - `:app` `InProcessSocketPairTest`: a real `createSocketPair()` with an in-process provider session.
+  - `:provider` `ForeignCallerRefusedTest`: the library's own test APK, a separate non-Rouse app, is denied the signature permission and cannot bind the sample.

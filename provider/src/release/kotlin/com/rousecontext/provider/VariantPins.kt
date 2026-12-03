@@ -7,4 +7,7 @@ package com.rousecontext.provider
  */
 internal object VariantPins {
     val EXTRA_SIGNING_CERT_SHA256: Set<String> = emptySet()
+
+    /** No extra bind permission: only [McpProviderContract.PERMISSION_BIND_MCP_PROVIDER]. */
+    val EXTRA_BIND_PERMISSIONS: Set<String> = emptySet()
 }

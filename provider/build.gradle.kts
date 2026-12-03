@@ -32,6 +32,7 @@ android {
 
     defaultConfig {
         minSdk = 24
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildFeatures {
@@ -73,6 +74,12 @@ dependencies {
     testImplementation(libs.mcp.sdk.client)
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.test.core)
+
+    // On-device: this library's own test APK is a separate, non-Rouse app,
+    // which makes it the "foreign caller" for the cross-app refusal test.
+    androidTestImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.ext.junit)
 }
 
 tasks.withType<Test>().configureEach {

@@ -1,5 +1,6 @@
 package com.rousecontext.app.registry
 
+import com.rousecontext.api.ExternalIntegrations
 import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.api.McpIntegration
 import com.rousecontext.mcp.core.McpServerProvider
@@ -12,6 +13,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -39,6 +41,44 @@ class IntegrationProviderRegistryTest {
     @After
     fun tearDown() {
         scope.cancel()
+    }
+
+    private class FakeExternal : ExternalIntegrations {
+        val ready = CompletableDeferred<Unit>()
+        val ids = MutableStateFlow<Set<String>>(emptySet())
+        val proxy: McpServerProvider = object : McpServerProvider {
+            override val id = "ext-0123456789ab"
+            override val displayName = "Recipe Box"
+            override fun register(server: Server) = Unit
+        }
+        override val enabledIds: StateFlow<Set<String>> = ids
+        override fun providerForPath(path: String): McpServerProvider? =
+            proxy.takeIf { path in ids.value }
+        override suspend fun awaitReady() = ready.await()
+    }
+
+    @Test
+    fun `third-party providers resolve by their ext id and count as enabled`() = runBlocking {
+        val external = FakeExternal().apply { ready.complete(Unit) }
+        val registry = IntegrationProviderRegistry(
+            listOf(fakeIntegration("health", "/health")),
+            FakeStateStore(),
+            scope,
+            external
+        )
+        external.ids.value = setOf("ext-0123456789ab")
+        withTimeout(TIMEOUT_MS) { registry.awaitReady() }
+        assertSame(external.proxy, registry.providerForPath("ext-0123456789ab"))
+        assertEquals(setOf("ext-0123456789ab"), registry.enabledPaths())
+    }
+
+    @Test
+    fun `the registry is not ready until the third-party providers have loaded`() = runBlocking {
+        val external = FakeExternal()
+        val registry = IntegrationProviderRegistry(emptyList(), FakeStateStore(), scope, external)
+        assertEquals(false, registry.awaitReadyBlocking(50))
+        external.ready.complete(Unit)
+        withTimeout(TIMEOUT_MS) { registry.awaitReady() }
     }
 
     @Test

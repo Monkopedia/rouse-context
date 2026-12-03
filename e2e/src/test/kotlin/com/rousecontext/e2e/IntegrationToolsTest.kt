@@ -359,7 +359,15 @@ class IntegrationToolsTest {
     // --- ADB helpers ---
 
     private fun adb(vararg args: String): String {
-        val cmd = listOf("ssh", adbHost, "/opt/android-sdk/platform-tools/adb") + args.toList()
+        // Honour -Dadb.serial like the other e2e tests, so the run can never
+        // land on whichever device happens to be attached.
+        val serial = System.getProperty("adb.serial", "")
+        val remoteAdb = if (serial.isNotEmpty()) {
+            "ANDROID_SERIAL=$serial /opt/android-sdk/platform-tools/adb"
+        } else {
+            "/opt/android-sdk/platform-tools/adb"
+        }
+        val cmd = listOf("ssh", adbHost, remoteAdb) + args.toList()
         val process = ProcessBuilder(cmd)
             .redirectErrorStream(true)
             .start()

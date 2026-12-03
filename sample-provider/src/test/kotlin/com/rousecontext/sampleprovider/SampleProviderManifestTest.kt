@@ -33,8 +33,14 @@ class SampleProviderManifestTest {
     }
 
     @Test
-    fun `the service requires the Rouse bind permission`() {
-        assertEquals(McpProviderContract.PERMISSION_BIND_MCP_PROVIDER, discovered().permission)
+    fun `the debug service requires the debug Rouse bind permission`() {
+        // Debug builds pair with debug Rouse, which defines the debug name
+        // (release and debug Rouse cannot both define one name; #850).
+        assertEquals(
+            "com.rousecontext.debug.permission.BIND_MCP_PROVIDER",
+            discovered().permission
+        )
+        assertTrue(discovered().permission in McpProviderContract.BIND_PERMISSIONS)
     }
 
     @Test

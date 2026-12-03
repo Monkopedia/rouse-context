@@ -21,11 +21,16 @@
             Context defines at signature level; only Rouse can hold it, so only
             Rouse can bind. This app does not define or request it. See
             docs/design/third-party-providers.md for the install-order notes.
+            A third-party provider writes the literal
+            com.rousecontext.permission.BIND_MCP_PROVIDER here; this in-repo
+            test app uses a placeholder so its debug build pairs with debug
+            Rouse, which defines com.rousecontext.debug.permission.BIND_MCP_PROVIDER
+            (see "Debug builds" in that doc).
         -->
         <service
             android:name=".SampleProviderService"
             android:exported="true"
-            android:permission="com.rousecontext.permission.BIND_MCP_PROVIDER">
+            android:permission="${rouseBindPermission}">
             <intent-filter>
                 <action android:name="com.rousecontext.action.MCP_PROVIDER" />
             </intent-filter>

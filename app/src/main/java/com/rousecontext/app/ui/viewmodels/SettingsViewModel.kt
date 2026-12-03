@@ -2,6 +2,7 @@ package com.rousecontext.app.ui.viewmodels
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.rousecontext.api.ExternalIntegrations
 import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.api.McpIntegration
 import com.rousecontext.api.NotificationSettingsProvider
@@ -110,7 +111,13 @@ class SettingsViewModel(
      * only enabled integrations: sending a disabled one would make the relay
      * mint a secret for it and undo the disable relay-side.
      */
-    private val integrationStateStore: IntegrationStateStore
+    private val integrationStateStore: IntegrationStateStore,
+    /**
+     * Enabled third-party providers (#850). They hold relay secrets too, so
+     * "Generate new address" must include them or the rotation would drop
+     * their URLs.
+     */
+    private val externalIntegrations: ExternalIntegrations = ExternalIntegrations.None
 ) : ViewModel() {
 
     private val refreshTrigger = MutableStateFlow(0)
@@ -386,8 +393,10 @@ class SettingsViewModel(
             // Only enabled integrations: a disabled one must stay without a
             // secret on the relay. rotateAll makes the relay replace every
             // secret, so every previous URL stops working.
+            externalIntegrations.awaitReady()
             val integrationIds = integrations.map { it.id }
-                .filter { integrationStateStore.isUserEnabled(it) }
+                .filter { integrationStateStore.isUserEnabled(it) } +
+                externalIntegrations.enabledIds.value.sorted()
 
             when (
                 val result = relayApiClient.updateSecrets(

@@ -131,17 +131,21 @@ abstract class McpProviderService : LifecycleService() {
      * make it stricter.
      */
     protected open fun isTrustedCaller(uid: Int): Boolean {
-        val definition = permissionDefinition()
-        return CallerPolicy.isTrusted(
-            callingUid = uid,
-            myUid = Process.myUid(),
-            callerHoldsPermission = checkCallingPermission(
-                McpProviderContract.PERMISSION_BIND_MCP_PROVIDER
-            ) == PackageManager.PERMISSION_GRANTED,
-            definition = definition,
-            callerPackages = packageManager.getPackagesForUid(uid)?.toList().orEmpty(),
-            definerSigning = definition?.let { signingCerts(it.packageName) }
-        )
+        val callerPackages = packageManager.getPackagesForUid(uid)?.toList().orEmpty()
+        // Each accepted permission name is judged on its own: the caller must
+        // hold THAT name, and THAT name's definer must pass the whole policy.
+        return McpProviderContract.BIND_PERMISSIONS.any { permission ->
+            val definition = permissionDefinition(permission)
+            CallerPolicy.isTrusted(
+                callingUid = uid,
+                myUid = Process.myUid(),
+                callerHoldsPermission = checkCallingPermission(permission) ==
+                    PackageManager.PERMISSION_GRANTED,
+                definition = definition,
+                callerPackages = callerPackages,
+                definerSigning = definition?.let { signingCerts(it.packageName) }
+            )
+        }
     }
 
     private fun signingCerts(packageName: String): SigningCerts? = try {
@@ -170,9 +174,9 @@ abstract class McpProviderService : LifecycleService() {
         null
     }
 
-    private fun permissionDefinition(): PermissionDefinition? {
+    private fun permissionDefinition(permission: String): PermissionDefinition? {
         val info = try {
-            packageManager.getPermissionInfo(McpProviderContract.PERMISSION_BIND_MCP_PROVIDER, 0)
+            packageManager.getPermissionInfo(permission, 0)
         } catch (_: PackageManager.NameNotFoundException) {
             return null
         }

@@ -25,6 +25,7 @@ import io.modelcontextprotocol.kotlin.sdk.server.ServerOptions
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
 import io.modelcontextprotocol.kotlin.sdk.types.JSONRPCMessage
+import io.modelcontextprotocol.kotlin.sdk.types.RequestId
 import io.modelcontextprotocol.kotlin.sdk.types.ServerCapabilities
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import java.net.URI
@@ -36,6 +37,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.readByteArray
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -986,13 +988,14 @@ class McpRoutes(
         response.headers.append("Mcp-Session-Id", resolved.sessionId)
 
         if (isNotification) {
-            withContext(McpClientContext(clientName)) {
+            withContext(McpClientContext(clientName, callerClientId)) {
                 dispatchNotification(session.transport, requestBody)
             }
             respond(HttpStatusCode.Accepted)
         } else {
             val startMs = clock.currentTimeMillis()
-            val responseJson = withContext(McpClientContext(clientName)) {
+            val context = McpClientContext(clientName, callerClientId, parsed.requestIdOrNull())
+            val responseJson = withContext(context) {
                 dispatchJsonRpc(session.transport, requestBody)
             }
 
@@ -1136,6 +1139,15 @@ private suspend fun respondToDeviceCodePoll(
     }
 }
 
+/** The JSON-RPC id of a request, or null when absent or not a valid id. */
+private fun JsonObject.requestIdOrNull(): RequestId? = try {
+    get("id")?.let { mcpJson.decodeFromJsonElement(RequestId.serializer(), it) }
+} catch (_: SerializationException) {
+    null
+} catch (_: IllegalArgumentException) {
+    null
+}
+
 /**
  * Creates a fresh SDK [Server] + [HttpTransport] pair for a single MCP session.
  */
@@ -1160,7 +1172,8 @@ private suspend fun createIntegrationServer(
     provider.register(server)
 
     val transport = transportFactory()
-    server.createSession(transport)
+    val session = server.createSession(transport)
+    provider.configureSession(session)
 
     return Pair(server, transport)
 }

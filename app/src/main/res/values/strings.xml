@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Rouse Context</string>
+    <string name="permission_bind_mcp_provider_label">connect to Rouse Context MCP providers</string>
+    <string name="permission_bind_mcp_provider_description">Lets Rouse Context bind the MCP provider services other apps offer to it.</string>
 
     <!-- Common/shared -->
     <string name="common_back">Back</string>
