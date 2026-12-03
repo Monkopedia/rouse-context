@@ -20,7 +20,11 @@ class FakeThirdPartyDirectory(
 
     override val changes: Flow<Unit> = enabled.map { }
 
-    override fun app(integrationId: String): ThirdPartyApp? =
+    override fun appName(integrationId: String): String? = appNow(integrationId)?.name
+
+    override suspend fun app(integrationId: String): ThirdPartyApp? = appNow(integrationId)
+
+    private fun appNow(integrationId: String): ThirdPartyApp? =
         enabled.value.firstOrNull { it.integrationId == integrationId }?.app
 
     override suspend fun pickerEntries(): List<ThirdPartyPickerEntry> = picker

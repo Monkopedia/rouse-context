@@ -29,7 +29,7 @@ fun InstallSource.longLabel(): Int = when (this) {
 fun thirdPartyNotificationBody(
     context: Context,
     directory: ThirdPartyDirectory
-): (String) -> String? = { integrationId ->
+): suspend (String) -> String? = { integrationId ->
     directory.app(integrationId)?.let { app ->
         context.getString(
             R.string.third_party_notification_body,

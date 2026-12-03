@@ -22,10 +22,13 @@ import kotlinx.coroutines.launch
 class ExternalProviderPackageMonitor(
     private val context: Context,
     private val manager: ExternalProviderManager,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    /** Told which package changed (null if unknown), e.g. to drop cached labels. */
+    private val onPackageChanged: (String?) -> Unit = {}
 ) {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            onPackageChanged(intent.data?.schemeSpecificPart)
             scope.launch { manager.reconcile() }
         }
     }

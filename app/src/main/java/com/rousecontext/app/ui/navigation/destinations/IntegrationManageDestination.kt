@@ -71,8 +71,11 @@ fun NavGraphBuilder.integrationManageDestination(navController: NavController) {
             onShareClientNameChange = viewModel::setShareClientName,
             onSettings = {
                 val provider = state.thirdParty
-                if (provider != null) openProviderSettings(context, provider)
-                when (integrationId.takeIf { provider == null }) {
+                if (provider != null) {
+                    openProviderSettings(context, provider)
+                    return@IntegrationManageContent
+                }
+                when (integrationId) {
                     HealthConnectSetupViewModel
                         .HEALTH_INTEGRATION_ID ->
                         navController.navigate(

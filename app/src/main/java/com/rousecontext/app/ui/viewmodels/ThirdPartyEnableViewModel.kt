@@ -24,8 +24,17 @@ class ThirdPartyEnableViewModel(private val directory: ThirdPartyDirectory) : Vi
 
     private val _enabledIntegrationId = MutableStateFlow<String?>(null)
 
-    /** Set once the provider is enabled: the new integration id to continue setup with. */
+    /**
+     * Set once the provider is enabled: the new integration id to continue
+     * setup with. One-shot: the screen calls [consumeEnabledIntegration] once
+     * it has navigated on, so coming back to this entry can't re-run setup.
+     */
     val enabledIntegrationId: StateFlow<String?> = _enabledIntegrationId.asStateFlow()
+
+    /** Clears [enabledIntegrationId] after the screen has acted on it. */
+    fun consumeEnabledIntegration() {
+        _enabledIntegrationId.value = null
+    }
 
     private var loadedPackage: String? = null
 

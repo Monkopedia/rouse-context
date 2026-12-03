@@ -83,14 +83,19 @@ internal fun beginIntegrationSetup(
     activation: DeliveryActivation,
     pendingSetup: PendingIntegrationSetup,
     navController: NavController,
-    startProvisioning: () -> Unit
+    startProvisioning: () -> Unit,
+    /** A route to drop from the back stack (inclusive) as setup starts. */
+    popUpToRoute: String? = null
 ) {
-    if (deliveryNeedsSetupBeforeIntegration(activation)) {
+    val route = if (deliveryNeedsSetupBeforeIntegration(activation)) {
         pendingSetup.remember(id)
-        navController.navigate(Routes.BACKGROUND_DELIVERY_BASE)
+        Routes.BACKGROUND_DELIVERY_BASE
     } else {
         startProvisioning()
-        navController.navigate(setupRouteForIntegration(id))
+        setupRouteForIntegration(id)
+    }
+    navController.navigate(route) {
+        if (popUpToRoute != null) popUpTo(popUpToRoute) { inclusive = true }
     }
 }
 

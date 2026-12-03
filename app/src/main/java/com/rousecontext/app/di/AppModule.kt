@@ -438,19 +438,22 @@ val appModule = module {
         ).also { it.start() }
     } bind ExternalIntegrations::class
     // The UI's view of providers (#851): identity, condition, enable/disable.
+    single { AndroidInstalledAppInfo(androidContext().packageManager) }
     single<ThirdPartyDirectory> {
         val blocklist: ProviderBlocklist = get()
         ExternalProviderDirectory(
             manager = get(),
-            appInfo = AndroidInstalledAppInfo(androidContext().packageManager),
+            appInfo = get<AndroidInstalledAppInfo>(),
             blockReason = { blocklist.blockReason(it) }
         )
     }
     single(createdAtStart = true) {
         val appScope: CoroutineScope = get(named("appScope"))
+        val appInfo: AndroidInstalledAppInfo = get()
         ExternalProviderPackageMonitor(
             context = androidContext(),
             manager = get(),
+            onPackageChanged = appInfo::invalidate,
             scope = CoroutineScope(appScope.coroutineContext + Dispatchers.IO)
         ).also { it.start() }
     }

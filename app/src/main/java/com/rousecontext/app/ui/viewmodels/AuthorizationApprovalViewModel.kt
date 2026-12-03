@@ -114,7 +114,7 @@ class AuthorizationApprovalViewModel(
         createdAt = createdAt
     )
 
-    private fun PendingAuthRequest.toUiItem(): AuthorizationApprovalItem {
+    private suspend fun PendingAuthRequest.toUiItem(): AuthorizationApprovalItem {
         val app = thirdParty.app(integration)
         return AuthorizationApprovalItem(
             displayCode = displayCode,

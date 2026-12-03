@@ -188,6 +188,7 @@ class ExternalProviderDirectoryTest {
             assertEquals(ThirdPartyCondition.Ready, enabled.condition)
             assertTrue(enabled.shareClientName)
             assertEquals("Recipe Box", h.directory.app(id)?.name)
+            assertEquals("Recipe Box", h.directory.appName(id))
 
             // The app updates to a protocol this Rouse doesn't speak: still enabled.
             h.device.install(recipes, "Recipe Box", certA, version = 99)
@@ -205,6 +206,7 @@ class ExternalProviderDirectoryTest {
             h.directory.disable(id)
             waitFor { h.manager.allRecords.value.isEmpty() }
             assertNull(h.directory.app(id))
+            assertNull(h.directory.appName(id))
             coroutineContext.cancelChildren()
         }
 

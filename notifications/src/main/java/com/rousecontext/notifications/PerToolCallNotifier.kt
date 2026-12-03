@@ -72,7 +72,7 @@ class PerToolCallNotifier(
     private val integrationDisplayNames: Map<String, String>,
     private val activityClass: Class<*>,
     private val idCounter: NotificationIdCounter,
-    private val thirdPartyBody: (providerId: String) -> String? = { null }
+    private val thirdPartyBody: suspend (providerId: String) -> String? = { null }
 ) : PerCallObserver {
 
     override suspend fun onToolCallRecorded(event: ToolCallEvent) {

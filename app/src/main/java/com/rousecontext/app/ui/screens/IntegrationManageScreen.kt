@@ -79,9 +79,13 @@ data class IntegrationManageState(
     val needsSigningReview: Boolean
         get() = thirdParty?.condition is ThirdPartyCondition.SigningChanged
 
-    /** Built-ins have a settings screen; a provider only if it declares one. */
+    /** Built-ins have a settings screen; a provider only if it declares one and isn't blocked. */
     val hasSettings: Boolean
-        get() = thirdParty == null || thirdParty.settingsActivity != null
+        get() = thirdParty == null ||
+            (
+                thirdParty.settingsActivity != null &&
+                    thirdParty.condition !is ThirdPartyCondition.Blocked
+                )
 }
 
 /**

@@ -1,5 +1,6 @@
 package com.rousecontext.app.ui.navigation.destinations
 
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -63,8 +64,10 @@ fun NavGraphBuilder.thirdPartyEnableDestination(navController: NavController) {
         val pendingSetup: PendingIntegrationSetup = koinInject()
         val activation by delivery.activation.collectAsState()
 
-        LaunchedEffect(enabledId) {
-            val id = enabledId ?: return@LaunchedEffect
+        ContinueSetupWhenEnabled(
+            enabledId = enabledId,
+            onConsumed = viewModel::consumeEnabledIntegration
+        ) { id ->
             beginIntegrationSetup(
                 id = id,
                 activation = activation,
@@ -74,7 +77,8 @@ fun NavGraphBuilder.thirdPartyEnableDestination(navController: NavController) {
                     appScope.launch {
                         provisionCertsInBackground(credentialProvider, certProvisioningFlow)
                     }
-                }
+                },
+                popUpToRoute = Routes.THIRD_PARTY_ENABLE
             )
         }
 
@@ -84,5 +88,23 @@ fun NavGraphBuilder.thirdPartyEnableDestination(navController: NavController) {
             onEnable = viewModel::enable,
             onCancel = { navController.popBackStack() }
         )
+    }
+}
+
+/**
+ * Once the provider is enabled, hands off to setup exactly once: [onHandoff]
+ * navigates on (popping the enable screen), then [onConsumed] clears the id,
+ * so Back from setup can't land here and re-run setup and cert provisioning.
+ */
+@Composable
+internal fun ContinueSetupWhenEnabled(
+    enabledId: String?,
+    onConsumed: () -> Unit,
+    onHandoff: (String) -> Unit
+) {
+    LaunchedEffect(enabledId) {
+        val id = enabledId ?: return@LaunchedEffect
+        onHandoff(id)
+        onConsumed()
     }
 }

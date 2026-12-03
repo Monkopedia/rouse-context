@@ -29,8 +29,18 @@ interface ThirdPartyDirectory {
     fun isThirdParty(integrationId: String): Boolean =
         ExternalIntegrationIds.isExternal(integrationId)
 
-    /** The app behind an enabled or paused provider, or null. Cheap; cached. */
-    fun app(integrationId: String): ThirdPartyApp?
+    /**
+     * The stored display name of an enabled or paused provider, or null. No
+     * package-manager lookup: safe per audit row and on the main thread.
+     */
+    fun appName(integrationId: String): String?
+
+    /**
+     * The app behind an enabled or paused provider, with its install source
+     * and icon, or null. The package-manager reads run off the main thread and
+     * are cached per package until the package changes.
+     */
+    suspend fun app(integrationId: String): ThirdPartyApp?
 
     /** Installed providers that are not enabled: the "From other apps" picker section. */
     suspend fun pickerEntries(): List<ThirdPartyPickerEntry>
@@ -59,7 +69,8 @@ interface ThirdPartyDirectory {
     /** No providers: the default for tests and surfaces that don't wire one. */
     object None : ThirdPartyDirectory {
         override val changes: Flow<Unit> = flowOf(Unit)
-        override fun app(integrationId: String): ThirdPartyApp? = null
+        override fun appName(integrationId: String): String? = null
+        override suspend fun app(integrationId: String): ThirdPartyApp? = null
         override suspend fun pickerEntries(): List<ThirdPartyPickerEntry> = emptyList()
         override suspend fun enableDetails(packageName: String): ThirdPartyEnableDetails? = null
         override suspend fun enabledProviders(): List<ThirdPartyProvider> = emptyList()
@@ -79,9 +90,12 @@ interface ThirdPartyDirectory {
  * falls back to its integration id.
  */
 fun ThirdPartyDirectory.auditLabel(provider: String): String? =
-    if (isThirdParty(provider)) app(provider)?.name ?: provider else null
+    if (isThirdParty(provider)) appName(provider) ?: provider else null
 
-/** The platform facts about an installed app that the UI shows. */
+/**
+ * The platform facts about an installed app that the UI shows. Blocking
+ * package-manager reads: call off the main thread.
+ */
 interface InstalledAppInfo {
     fun installSource(packageName: String): InstallSource
     fun icon(packageName: String): androidx.compose.ui.graphics.ImageBitmap?
@@ -104,9 +118,15 @@ class ExternalProviderDirectory(
 
     override val changes: Flow<Unit> = manager.allRecords.map { }
 
-    override fun app(integrationId: String): ThirdPartyApp? = manager.allRecords.value
+    override fun appName(integrationId: String): String? = manager.allRecords.value
         .firstOrNull { it.integrationId == integrationId }
-        ?.let { appFor(it.packageName, it.displayName) }
+        ?.displayName
+
+    override suspend fun app(integrationId: String): ThirdPartyApp? {
+        val record = manager.allRecords.value
+            .firstOrNull { it.integrationId == integrationId } ?: return null
+        return withContext(io) { appFor(record.packageName, record.displayName) }
+    }
 
     override suspend fun pickerEntries(): List<ThirdPartyPickerEntry> = withContext(io) {
         val enabled = manager.allRecords.value.map { it.packageName }.toSet()

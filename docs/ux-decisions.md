@@ -17,56 +17,70 @@ Newest entries on top.
 ## 2026-12-03 — Third-party MCP providers: picker section, enable screen, labels, Manage states (#851)
 
 **Decision:** Installed third-party MCP provider apps (#843) appear in Add
-Integration under "From other apps". Each opens an enable screen before
-anything is enabled; enabling pins the signing certificate and checks the relay
-blocklist, then setup continues exactly like a built-in's (cert provisioning,
-secret push, the integration's URL screen). Every surface labels a provider
-with an outlined "Third-party" chip and its app name: Home card (with install
-source), client approval, audit rows (no install source), audit detail (with
-install source), and per-call notifications (plain-text "Third-party"
-sub-text). Provider-supplied text is shown as the provider's claim ("<App>
-says: …"). The Manage page gets the provider header, an "Update needed" or
-"Blocked" card, the "Share your AI client's name with this app" toggle under
-Privacy, and Disable; a provider paused by a signing change shows only "Signing
-changed — review again" with "Leave paused" or "Disable". Built-in integrations
-get Rouse-styled glyph icons on Home, the picker and the Manage header.
+Integration under "From other apps" and open an enable screen before anything
+is enabled. Every surface labels a provider with an outlined "Third-party" chip
+and its app name: Home card (with install source), client approval, audit rows
+(no install source), audit detail (with install source) and per-call
+notifications. Provider-supplied text is shown as the provider's claim ("<App>
+says: …"). The Manage page gets the provider header, the "Share your AI
+client's name with this app" toggle and Disable; a provider paused by a signing
+change offers only "Leave paused" or "Disable". Built-in integrations get
+Rouse-styled glyph icons.
 
-**Approved by:** the owner, in session on 2026-11-30: the mockups in PR #845 at
-its final commit 9fc61edb, plus the decisions recorded on #843 (2026-11-30):
-- identity is the verified install source ("from F-Droid", "from Google Play",
-  "sideloaded", "install source unknown"), never a developer name or website;
-- an install-source change with the same signing key keeps trusting the
-  provider and updates the label; a certificate change pauses it (disable, then
-  re-add);
-- audit rows show only the chip and app name; the source stays on cards and
-  the enable, Manage and detail screens;
-- an unsupported protocol version after enabling leaves the provider enabled
-  with an "Update needed" warning, and its tools return an error;
-- a provider may declare a response limit up to the global 4 MB cap, never above;
-- misbehaving details (#844) live on the existing Manage page.
-The "Blocked" state (relay blocklist, #852) was added to #851's scope from the
-#854 review, in the #845 style: greyed out in the picker with the list's reason
-text, flagged on the Home card and Manage page, and refused at enable.
+**Approved by:** the owner, in session on 2026-11-30. Only these are approved:
+- the mockups in PR #845 at its final commit 9fc61edb (picker, enable screen,
+  Home card, client approval, per-call notification, audit history and detail,
+  Manage page, "Needs an update" in the picker, "Update needed" and "Paused /
+  Signing changed" on Home, and the "Signing changed — review again" screen);
+- the decisions recorded on #843 on 2026-11-30:
+  - identity is the verified install source ("from F-Droid", "from Google
+    Play", "sideloaded", "install source unknown"), never a developer name or
+    website;
+  - an install-source change with the same signing key keeps trusting the
+    provider and updates the label; a certificate change pauses it (disable,
+    then re-add);
+  - audit rows show only the chip and app name; the source stays on cards and
+    the enable, Manage and detail screens;
+  - an unsupported protocol version after enabling leaves the provider
+    enabled with an "Update needed" warning, and its tools return an error;
+  - a provider may declare a response limit up to the global 4 MB cap, never
+    above it;
+  - misbehaving details (#844) live on the existing Manage page.
+
+**Pending owner decision** (built this way in #863; not approved, to be
+confirmed or changed):
+- **The Blocked state's wording and design.** The scope came from the #854
+  review with no approved mock. As built: greyed out in the picker with
+  "Blocked by Rouse Context: <reason>" (or "… It can't be added." without a
+  reason); "Blocked / Can't be used" on the Home card in the Paused style; a
+  "Blocked" card with "Reason: …" on Manage; a refusal line on the enable
+  screen.
+- **Where the signing review lives.** Mock 8b is rendered on the provider's
+  Manage route rather than as its own screen, so a notification's Manage link
+  lands on it.
+- **No "<App> says: …" line in per-call notifications** (open item 2 on #845).
+- **No per-call approval for third-party tools** (open item 1 on #845): the
+  client-approval screen gets attribution only.
+- **Enable leads straight into setup.** The mocks stop at Enable; as built,
+  Enable continues into cert provisioning, the relay secret push and the
+  integration's URL screen, as a built-in's setup does.
+- **Which installer field labels the source** (open item 3 on #845). As built:
+  `getInstallSourceInfo().installingPackageName` on Android 11+
+  (`getInstallerPackageName` below). `initiatingPackageName` is harder to fake
+  (`pm install -i` sets the installer of record) but differs for some stores.
 
 **Context:** #850 (merged in #856) added discovery, binding and routing for
 providers, enabled only through a debug-only adb receiver. #851 is the user's
 path.
 
-**Alternatives considered:** a separate review screen for signing changes (the
-mock's 8b is rendered in place on the provider's Manage route instead, so a
-notification's Manage deep link lands on it); a per-call approval for
-third-party tools (open item 1 on #845, not built: the client-approval screen
-gets attribution only).
-
-**Trade-off accepted:** deliberate deviations from the mocks, all listed in the
-PR: no "Misbehaving" badge, budget section or "cut off" audit marker yet (#844
-has no data; the Manage page keeps the slot); audit detail shows "Duration",
-not "Duration / size" (response size isn't recorded); per-call notifications
-omit the "<App> says: …" line (open item 2 on #845); the tool description on
+**Trade-off accepted (deviations from the approved mocks, listed in #863):** no
+"Misbehaving" badge, budget section or "cut off" audit marker yet (#844 has no
+data; the Manage page keeps the slot); audit detail shows "Duration", not
+"Duration / size" (response size isn't recorded); the tool description on
 audit detail appears only once the provider's tools were listed in the current
 process; tool names in rows are the bare tool name, as for built-ins today.
 
-**Relevant:** #843, #844, #845 (9fc61edb), #850/#856, #851, #852/#854.
+**Relevant:** #843, #844, #845 (9fc61edb), #850/#856, #851, #852/#854, #863.
 
 ---
 

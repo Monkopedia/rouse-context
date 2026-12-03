@@ -48,7 +48,7 @@ fun NavGraphBuilder.integrationEnabledDestination(navController: NavController) 
         val urlState by rememberUrlLookupState(urlProvider, integrationId, retryCount)
         val thirdParty: ThirdPartyDirectory = koinInject()
         val integrationName = integration?.displayName
-            ?: thirdParty.app(integrationId)?.name
+            ?: thirdParty.appName(integrationId)
             ?: integrationId
         // Back from IntegrationEnabled MUST land on IntegrationManage
         // with the intermediate setup screens popped. A naive
