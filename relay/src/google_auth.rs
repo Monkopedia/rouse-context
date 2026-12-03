@@ -73,7 +73,7 @@ impl GoogleAuthManager {
         Self {
             key,
             scopes,
-            http: reqwest::Client::new(),
+            http: crate::http_client::client(),
             cached: Mutex::new(None),
         }
     }

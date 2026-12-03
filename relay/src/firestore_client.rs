@@ -33,7 +33,7 @@ impl RealFirestoreClient {
             "https://firestore.googleapis.com/v1/projects/{project_id}/databases/(default)/documents"
         );
         Self {
-            http: reqwest::Client::new(),
+            http: crate::http_client::client(),
             token_provider,
             base_url,
         }
@@ -43,7 +43,7 @@ impl RealFirestoreClient {
     #[cfg(test)]
     fn with_base_url(base_url: String, token_provider: Arc<dyn TokenProvider>) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: crate::http_client::client(),
             token_provider,
             base_url,
         }

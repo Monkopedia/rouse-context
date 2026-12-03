@@ -39,7 +39,7 @@ impl RealAcmeClient {
         info!("Generated fresh ACME account key (no key path configured)");
 
         Self {
-            http: reqwest::Client::new(),
+            http: crate::http_client::client(),
             directory_url,
             account_key,
             dns,
@@ -69,7 +69,7 @@ impl RealAcmeClient {
         let account_key = load_or_create_account_key(account_key_path, require_existing_account);
 
         Self {
-            http: reqwest::Client::new(),
+            http: crate::http_client::client(),
             directory_url,
             account_key,
             dns,

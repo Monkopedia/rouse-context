@@ -182,7 +182,7 @@ impl CloudflareDnsProvider {
         poll_interval_secs: u64,
     ) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: crate::http_client::client(),
             api_token,
             zone_id,
             api_base: CLOUDFLARE_API_BASE.to_string(),
@@ -204,7 +204,7 @@ impl CloudflareDnsProvider {
         poll_interval_secs: u64,
     ) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: crate::http_client::client(),
             api_token,
             zone_id,
             api_base,
@@ -228,7 +228,7 @@ impl CloudflareDnsProvider {
         poll_interval_secs: u64,
     ) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: crate::http_client::client(),
             api_token,
             zone_id,
             api_base,

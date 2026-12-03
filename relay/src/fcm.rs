@@ -78,7 +78,7 @@ impl RealFcmClient {
         token_provider: Arc<dyn TokenProvider>,
     ) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: crate::http_client::client(),
             base_url,
             project_id,
             token_provider,
