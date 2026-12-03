@@ -137,7 +137,14 @@ import kotlinx.coroutines.withContext
  * one shape under one naming pattern are easier to audit than four shapes --
  * legibility, not safety.
  */
-class TlsAcceptor(private val sslContext: SSLContext) {
+class TlsAcceptor(
+    private val sslContext: SSLContext,
+    /**
+     * Android API level, `null` off Android. Picks how ALPN is advertised
+     * (#864); defaults to the running platform's, tests pass one directly.
+     */
+    private val sdkInt: Int? = AndroidSdk.current
+) {
     /**
      * Result of a successful TLS accept: suspend-native plaintext I/O.
      *
@@ -426,16 +433,15 @@ class TlsAcceptor(private val sslContext: SSLContext) {
     }
 
     /**
-     * Build the server-side [SSLEngine] with ALPN advertising HTTP/1.1.
-     * Without ALPN, some HTTP clients complete TLS but never send HTTP
-     * data because no application protocol was agreed.
+     * Build the server-side [SSLEngine], advertising HTTP/1.1 via ALPN where
+     * the platform allows it. On Android 24-25 (and 26-28 if the platform
+     * Conscrypt hook is unreachable) no ALPN is sent; clients then default to
+     * HTTP/1.1. See [ServerAlpn] (#864).
      */
     private fun createServerEngine(): SSLEngine {
         val engine = sslContext.createSSLEngine()
         engine.useClientMode = false
-        val sslParams = engine.sslParameters
-        sslParams.applicationProtocols = arrayOf("http/1.1")
-        engine.sslParameters = sslParams
+        ServerAlpn.advertise(engine, arrayOf("http/1.1"), sdkInt)
         return engine
     }
 
