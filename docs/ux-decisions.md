@@ -47,27 +47,28 @@ Rouse-styled glyph icons.
     above it;
   - misbehaving details (#844) live on the existing Manage page.
 
-**Pending owner decision** (built this way in #863; not approved, to be
-confirmed or changed):
-- **The Blocked state's wording and design.** The scope came from the #854
-  review with no approved mock. As built: greyed out in the picker with
-  "Blocked by Rouse Context: <reason>" (or "… It can't be added." without a
-  reason); "Blocked / Can't be used" on the Home card in the Paused style; a
-  "Blocked" card with "Reason: …" on Manage; a refusal line on the enable
-  screen.
-- **Where the signing review lives.** Mock 8b is rendered on the provider's
-  Manage route rather than as its own screen, so a notification's Manage link
-  lands on it.
-- **No "<App> says: …" line in per-call notifications** (open item 2 on #845).
-- **No per-call approval for third-party tools** (open item 1 on #845): the
-  client-approval screen gets attribution only.
-- **Enable leads straight into setup.** The mocks stop at Enable; as built,
-  Enable continues into cert provisioning, the relay secret push and the
-  integration's URL screen, as a built-in's setup does.
-- **Which installer field labels the source** (open item 3 on #845). As built:
-  `getInstallSourceInfo().installingPackageName` on Android 11+
-  (`getInstallerPackageName` below). `initiatingPackageName` is harder to fake
-  (`pm install -i` sets the installer of record) but differs for some stores.
+**Also approved** by the owner, in session on 2026-12-03 (Jason), after #863
+was built. These were coder-made choices, each confirmed as built:
+- **The Blocked state, as built** ("That sounds fine"). The scope came from the
+  #854 review, with no approved mock. The picker greys it out with "Blocked by
+  Rouse Context: <reason>" (or "… It can't be added." with no reason). The Home
+  card shows "Blocked / Can't be used" in the Paused style. Manage shows a
+  "Blocked" card with "Reason: …", and the enable screen shows a refusal line.
+- **The signing review lives on the provider's Manage route** ("It's fine as
+  is, should virtually never happen"). Mock 8b is rendered there, with the
+  existing "disable it here, then add it again" copy and no extra jump to the
+  picker.
+- **No "<App> says: …" line in per-call notifications** ("Ok"; open item 2 on
+  #845).
+- **No per-call approval for third-party tools** ("the model isn't built for
+  per tool, if you want that, don't use rouse context"; open item 1 on #845).
+  The client-approval screen gets attribution only.
+- **Enable leads straight into standard setup** ("Ok"): cert provisioning,
+  the relay secret push and the integration's URL screen, as for a built-in.
+- **The installer field stays `installingPackageName`** ("I think as is"; open
+  item 3 on #845). On Android 11+ it is read from
+  `getInstallSourceInfo().installingPackageName`, and below that from
+  `getInstallerPackageName`. It is not switched to `initiatingPackageName`.
 
 **Context:** #850 (merged in #856) added discovery, binding and routing for
 providers, enabled only through a debug-only adb receiver. #851 is the user's
