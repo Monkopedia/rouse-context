@@ -35,8 +35,8 @@ object McpProviderContract {
     /**
      * Every bind-permission name a caller may hold to be accepted: the release
      * name [PERMISSION_BIND_MCP_PROVIDER], plus, in DEBUG builds of this library
-     * only, the name debug Rouse defines
-     * (`com.rousecontext.debug.permission.BIND_MCP_PROVIDER`). Release and debug
+     * only, the name debug Rouse defines (see `src/debug/.../VariantPins.kt`;
+     * the published artifact never contains it). Release and debug
      * Rouse are signed with different keys and cannot both define one name.
      * Each accepted name is checked independently against the full
      * [CallerPolicy] (Rouse definer, signature level, pinned certificate).
