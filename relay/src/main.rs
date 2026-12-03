@@ -25,12 +25,13 @@ use tracing::{debug, error, info, warn};
 
 #[tokio::main]
 async fn main() {
-    // Install ring as the default crypto provider for rustls.
-    // This is needed because both ring and aws-lc-rs features are enabled
-    // (via transitive dependencies), and rustls cannot auto-detect which to use.
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls crypto provider");
+    // Install aws-lc-rs as the process-wide rustls crypto provider. The
+    // relay's own TLS configs bind it explicitly (see rouse_relay::tls), so
+    // this only matters for code that asks rustls for the process default.
+    // aws-lc-rs implements ML-KEM, so X25519MLKEM768 is offered and preferred.
+    if !rouse_relay::tls::install_default_crypto_provider() {
+        panic!("Failed to install rustls crypto provider");
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -540,6 +541,14 @@ async fn handle_relay_api(
 
             // Extract subdomain from client cert if present
             let (_, server_conn) = tls_stream.get_ref();
+            // One line per relay-terminated handshake (API + device /ws, never
+            // passthrough): which key-exchange group the peer negotiated, so
+            // post-quantum (X25519MLKEM768) adoption is visible in prod logs.
+            info!(
+                peer = %peer_addr,
+                kx_group = %rouse_relay::tls::negotiated_kx_group_name(server_conn),
+                "TLS handshake"
+            );
             let mut device_identity = None;
             if let Some(peer_certs) = server_conn.peer_certificates() {
                 if let Some(sub) = extract_subdomain_from_peer_cert(peer_certs, base_domain) {

@@ -12,9 +12,48 @@
 //! Common Name (CN) or Subject Alternative Name (SAN).
 
 use crate::config::TlsConfig;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use std::io;
 use std::sync::Arc;
+
+/// The rustls crypto provider used for every TLS endpoint the relay owns:
+/// the relay API / device `/ws` server and all outbound HTTPS clients.
+///
+/// aws-lc-rs is used (not ring) because it implements ML-KEM, so rustls
+/// offers and prefers the hybrid post-quantum key exchange
+/// `X25519MLKEM768`, falling back to classical X25519 / P-256 / P-384 for
+/// peers that don't support it. ring has no ML-KEM.
+///
+/// Configs are bound to this provider explicitly rather than relying on the
+/// process-wide default, so the choice cannot silently change with
+/// dependency feature unification or call order.
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// Install [`crypto_provider`] as the process-wide rustls default.
+///
+/// Called once at startup from `main`. Configs the relay builds itself do not
+/// depend on this (they bind the provider explicitly), but third-party code
+/// that asks rustls for the process default gets the same provider.
+/// Returns `false` if a default was already installed.
+pub fn install_default_crypto_provider() -> bool {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .is_ok()
+}
+
+/// Name of the key-exchange group negotiated on a completed server handshake
+/// (e.g. `"X25519MLKEM768"`, `"X25519"`), for logging. Returns `"unknown"`
+/// if rustls reports none (cannot happen after a successful TLS 1.3 / 1.2
+/// ECDHE handshake, but logging must never panic).
+pub fn negotiated_kx_group_name(conn: &rustls::ServerConnection) -> String {
+    match conn.negotiated_key_exchange_group() {
+        Some(group) => format!("{:?}", group.name()),
+        None => "unknown".to_string(),
+    }
+}
 
 /// Build a rustls `ServerConfig` for the relay API endpoint.
 ///
@@ -27,7 +66,9 @@ pub fn build_relay_tls_config(config: &TlsConfig) -> io::Result<Arc<rustls::Serv
     let certs = load_cert_chain(&config.cert_path)?;
     let key = load_private_key(&config.key_path)?;
 
-    let builder = rustls::ServerConfig::builder();
+    let builder = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::other(format!("TLS protocol versions: {e}")))?;
 
     let tls_config = if !config.ca_cert_path.is_empty() {
         let ca_certs = load_ca_certs(&config.ca_cert_path)?;
@@ -40,15 +81,18 @@ pub fn build_relay_tls_config(config: &TlsConfig) -> io::Result<Arc<rustls::Serv
                 )
             })?;
         }
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
-            .allow_unauthenticated()
-            .build()
-            .map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("failed to build client verifier: {e}"),
-                )
-            })?;
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(root_store),
+            crypto_provider(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("failed to build client verifier: {e}"),
+            )
+        })?;
         builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
@@ -172,7 +216,7 @@ mod tests {
         INIT.call_once(|| {
             // Ignore the result: concurrent test binaries may race, and
             // install_default is only allowed to succeed once per process.
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = install_default_crypto_provider();
         });
     }
 

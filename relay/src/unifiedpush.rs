@@ -188,7 +188,7 @@ impl RealUnifiedPushClient {
     /// When `pin` is `Some((host, addr))`, DNS for `host` is overridden to
     /// `addr` so the connection cannot be re-resolved to a different IP.
     fn build_client(pin: Option<(&str, std::net::SocketAddr)>) -> reqwest::Client {
-        let mut builder = reqwest::Client::builder()
+        let mut builder = crate::http_client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(REQUEST_TIMEOUT);
         if let Some((host, addr)) = pin {

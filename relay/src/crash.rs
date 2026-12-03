@@ -448,7 +448,7 @@ pub struct RealGitHubIssueFiler {
 impl RealGitHubIssueFiler {
     pub fn new(api_base: String, repo: String, token: String) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: crate::http_client::client(),
             api_base: api_base.trim_end_matches('/').to_string(),
             repo,
             token,

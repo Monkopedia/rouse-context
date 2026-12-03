@@ -16,7 +16,10 @@ test-mode = []
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-rustls = { version = "0.23", features = ["ring"] }
+# rustls default features select the aws-lc-rs crypto provider, which
+# implements ML-KEM so the relay negotiates the hybrid post-quantum group
+# X25519MLKEM768. Do not re-add the `ring` feature: see src/tls.rs.
+rustls = "0.23"
 rustls-pemfile = "2"
 tokio-rustls = "0.26"
 serde = { version = "1", features = ["derive"] }
@@ -34,7 +37,10 @@ thiserror = "2"
 axum = { version = "0.8", features = ["ws"] }
 axum-extra = { version = "0.10", features = ["typed-header"] }
 tower = { version = "0.5", features = ["util"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# `-no-provider`: reqwest must not fall back to ring. All clients are built via
+# src/http_client.rs with a preconfigured aws-lc-rs rustls ClientConfig.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
+webpki-roots = "1"
 jsonwebtoken = "9"
 base64 = "0.22"
 sha2 = "0.10"

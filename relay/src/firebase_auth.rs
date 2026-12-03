@@ -70,7 +70,7 @@ impl RealFirebaseAuth {
     pub(crate) fn with_certs_url(project_id: String, certs_url: String) -> Self {
         Self {
             project_id,
-            http: reqwest::Client::new(),
+            http: crate::http_client::client(),
             cached_keys: Arc::new(Mutex::new(None)),
             certs_url,
         }

@@ -64,7 +64,7 @@ impl CloudflareDnsClient {
         api_base: String,
     ) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: crate::http_client::client(),
             api_token,
             zone_id,
             base_domain,
