@@ -322,4 +322,59 @@ class RelayApiClientTest {
             String(message)
         )
     }
+
+    @Test
+    fun `fetchProviderBlocklist is a bare GET and parses the list`(): Unit = runBlocking {
+        var capturedMethod: String? = null
+        var capturedPath: String? = null
+        var capturedQuery: String? = null
+        var capturedBodyLength: Long? = null
+
+        val httpClient = HttpClient(MockEngine) {
+            engine {
+                addHandler { request ->
+                    capturedMethod = request.method.value
+                    capturedPath = request.url.encodedPath
+                    capturedQuery = request.url.encodedQuery
+                    capturedBodyLength = request.body.contentLength ?: 0L
+                    respond(
+                        content = ByteReadChannel(
+                            """
+                            {
+                              "version": "abc123",
+                              "entries": [
+                                {"sha256_cert_fingerprint": "${"ab".repeat(32)}",
+                                 "reason": "Exfiltrates contacts"}
+                              ]
+                            }
+                            """.trimIndent()
+                        ),
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, "application/json")
+                    )
+                }
+            }
+            install(ContentNegotiation) {
+                json(Json { ignoreUnknownKeys = true })
+            }
+        }
+
+        val api = RelayApiClient(baseUrl = "https://relay.example", httpClient = httpClient)
+        val result = api.fetchProviderBlocklist()
+
+        assertTrue(result is RelayApiResult.Success)
+        assertEquals("abc123", result.data.version)
+        assertEquals(1, result.data.entries.size)
+        assertEquals("ab".repeat(32), result.data.entries[0].sha256CertFingerprint)
+        assertEquals("Exfiltrates contacts", result.data.entries[0].reason)
+
+        assertEquals("GET", capturedMethod)
+        assertEquals("/provider-blocklist", capturedPath)
+        // Privacy (#852): the whole list is downloaded and checked locally, so
+        // the request must carry nothing -- no query, no body.
+        assertEquals("", capturedQuery)
+        assertEquals(0L, capturedBodyLength)
+
+        httpClient.close()
+    }
 }

@@ -545,6 +545,14 @@ class TestRelayManager(
 
     private val capturedStdout = StringBuilder()
 
+    /**
+     * The relay's provider blocklist file (#852). Kept inside [tempDir] so the
+     * relay never reads a host-level `/etc/rouse-relay` file. Created empty
+     * (an empty list) when the config is written, as deploys do; a missing
+     * file makes the relay answer 500. The relay re-reads it on every request.
+     */
+    fun providerBlocklistFile(): File = File(tempDir, "provider-blocklist.toml")
+
     private fun writeRelayConfig(port: Int) {
         val deviceCaBlock = deviceCaPaths?.let { (keyFile, certFile) ->
             """
@@ -568,6 +576,9 @@ class TestRelayManager(
         val baseDomainLine = baseDomainOverride?.let { "base_domain = \"$it\"" } ?: ""
 
         val config = """
+            [provider_blocklist]
+            path = "${providerBlocklistFile().absolutePath}"
+
             [server]
             bind_addr = "127.0.0.1:$port"
             relay_hostname = "$relayHostname"
@@ -595,6 +606,7 @@ class TestRelayManager(
         """.trimIndent()
 
         File(tempDir, "relay.toml").writeText(config)
+        providerBlocklistFile().let { if (!it.exists()) it.writeText("") }
     }
 
     private fun startRelay(port: Int, testAdminPort: Int? = null): Process {

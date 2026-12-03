@@ -9,6 +9,7 @@ import com.rousecontext.tunnel.CertRenewalFlow
 import com.rousecontext.tunnel.CertificateStore
 import com.rousecontext.tunnel.FirebaseRenewalCredentials
 import com.rousecontext.tunnel.KeypairRenewalCredentials
+import com.rousecontext.tunnel.ProviderBlocklist
 import com.rousecontext.tunnel.RenewalResult
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
@@ -142,12 +143,21 @@ class CertRenewalWorker(context: Context, params: WorkerParameters) :
         runCatching { getKoin().get<CrashReporter>() }.getOrNull()
     }
 
+    /**
+     * Nullable lazy lookup like [injectedCrashReporter]: tests that don't
+     * stand up Koin skip the blocklist refresh entirely.
+     */
+    private val injectedProviderBlocklist: ProviderBlocklist? by lazy {
+        runCatching { getKoin().get<ProviderBlocklist>() }.getOrNull()
+    }
+
     var renewer: CertRenewer? = null
     var certificateStore: CertificateStore? = null
     var authProvider: RenewalAuthProvider? = null
     var baseDomain: String? = null
     var preferences: CertRenewalPreferences? = null
     var crashReporter: CrashReporter? = null
+    var providerBlocklist: ProviderBlocklist? = null
 
     var clock: () -> Long = { System.currentTimeMillis() }
     var renewalWindowDays: Long = DEFAULT_RENEWAL_WINDOW_DAYS
@@ -160,6 +170,7 @@ class CertRenewalWorker(context: Context, params: WorkerParameters) :
     }
 
     override suspend fun doWork(): Result {
+        refreshProviderBlocklist()
         val store = certificateStore ?: injectedStore
         val expiry = store.getCertExpiry()
         if (expiry == null) {
@@ -193,6 +204,23 @@ class CertRenewalWorker(context: Context, params: WorkerParameters) :
         }
 
         return handleResult(result)
+    }
+
+    /**
+     * Piggyback the third-party provider blocklist refresh (#852) on this
+     * daily job. [ProviderBlocklist.refreshIfDue] fetches at most about once a
+     * day, never throws, and keeps the last good list on failure, so it can't
+     * change the renewal outcome below.
+     */
+    private suspend fun refreshProviderBlocklist() {
+        val blocklist = providerBlocklist ?: injectedProviderBlocklist ?: return
+        when (val result = blocklist.refreshIfDue()) {
+            is ProviderBlocklist.RefreshResult.Updated ->
+                Log.i(TAG, "Provider blocklist updated: ${result.entryCount} entries")
+            is ProviderBlocklist.RefreshResult.Failed ->
+                Log.w(TAG, "Provider blocklist refresh failed, keeping last list: ${result.reason}")
+            ProviderBlocklist.RefreshResult.NotDue -> Unit
+        }
     }
 
     private suspend fun handleResult(result: RenewalResult): Result = when (result) {

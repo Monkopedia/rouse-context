@@ -3,6 +3,7 @@
 //! All endpoints are served over HTTPS on `relay.rousecontext.com`.
 
 pub mod crash;
+pub mod provider_blocklist;
 pub mod register;
 pub mod renew;
 pub mod request_subdomain;
@@ -275,7 +276,11 @@ pub fn build_router(state: std::sync::Arc<AppState>) -> axum::Router {
         )
         .route("/renew", axum::routing::post(renew::handle_renew))
         .route("/crash", axum::routing::post(crash::handle_crash))
-        .route("/status", axum::routing::get(status::handle_status));
+        .route("/status", axum::routing::get(status::handle_status))
+        .route(
+            "/provider-blocklist",
+            axum::routing::get(provider_blocklist::handle_provider_blocklist),
+        );
 
     let authed_router = axum::Router::new()
         .route(

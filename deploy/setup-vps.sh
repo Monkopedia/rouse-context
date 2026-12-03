@@ -43,6 +43,13 @@ ADMIN_ALERT_WEBHOOK=
 ENV
 chmod 600 /etc/rouse-relay/env
 
+# Empty provider blocklist (#852): a missing file makes GET
+# /provider-blocklist answer 500. Hand-edit it to block a provider; see
+# deploy/provider-blocklist.toml for the format.
+if [ ! -e /etc/rouse-relay/provider-blocklist.toml ]; then
+    install -o root -g relay -m 0644 /dev/null /etc/rouse-relay/provider-blocklist.toml
+fi
+
 # Install systemd service
 cp /opt/rouse-relay/relay.service /etc/systemd/system/rouse-relay.service
 systemctl daemon-reload

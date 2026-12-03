@@ -16,6 +16,7 @@ pub mod keypair_auth;
 pub mod maintenance;
 pub mod mux;
 pub mod passthrough;
+pub mod provider_blocklist;
 pub mod push;
 pub mod rate_limit;
 pub mod router;

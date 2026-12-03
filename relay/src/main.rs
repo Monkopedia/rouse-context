@@ -84,6 +84,10 @@ async fn main() {
         }
     }
 
+    // Provider blocklist (#852): a missing file makes the endpoint answer 500,
+    // so say so at the top of the log rather than on the first phone's fetch.
+    rouse_relay::provider_blocklist::log_startup_status(&config.provider_blocklist).await;
+
     // Load or create the device CA for mTLS client certificates
     let device_ca = {
         let ca_cfg = &config.device_ca;
