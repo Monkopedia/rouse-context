@@ -2,7 +2,12 @@ package com.rousecontext.app.cert
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.rousecontext.testfixtures.tls.ClientHelloCapture
+import com.rousecontext.testfixtures.tls.OfferedGroups
+import com.rousecontext.testfixtures.tls.TlsGroups
 import com.rousecontext.tunnel.DeviceKeyManager
+import com.rousecontext.tunnel.TlsStack
+import com.rousecontext.tunnel.TlsStackUnavailableException
 import com.rousecontext.tunnel.WebSocketListener
 import java.io.File
 import java.net.ServerSocket
@@ -13,6 +18,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -52,6 +59,9 @@ class MtlsWebSocketFactoryTest {
     private lateinit var keyPair: KeyPair
     private lateinit var deviceKeyManager: DeviceKeyManager
 
+    /** The production stack; under Robolectric Conscrypt's OpenJDK build backs it. */
+    private val tlsStack = BundledConscrypt.newStack()
+
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
@@ -72,7 +82,7 @@ class MtlsWebSocketFactoryTest {
 
     @Test
     fun `create returns a factory when no cert file exists (plain path)`() {
-        val factory = MtlsWebSocketFactory.create(context, deviceKeyManager)
+        val factory = MtlsWebSocketFactory.create(context, deviceKeyManager, tlsStack)
 
         assertNotNull(
             "create() must always return a factory — the plain path is the safe fallback",
@@ -86,12 +96,63 @@ class MtlsWebSocketFactoryTest {
     }
 
     @Test
+    fun `relay handshake offers X25519MLKEM768 first (#865 leg A)`() {
+        // Full production shape (leaf + relay CA), pointed at a listener that
+        // records the ClientHello instead of answering it.
+        val leaf = CertTestUtil.generateSelfSignedCert("client.rousecontext.com")
+        val ca = CertTestUtil.generateSelfSignedCert("relay-ca.rousecontext.com")
+        writeFile(CLIENT_CERT_FILE, CertTestUtil.derToPem(leaf.encoded))
+        writeFile(RELAY_CA_FILE, CertTestUtil.derToPem(ca.encoded))
+
+        ClientHelloCapture().use { capture ->
+            val offered = AtomicReference<OfferedGroups?>(null)
+            val captured = CountDownLatch(1)
+            Thread {
+                runCatching { offered.set(capture.captureOne()) }
+                captured.countDown()
+            }.apply { isDaemon = true }.start()
+
+            MtlsWebSocketFactory.create(context, deviceKeyManager, tlsStack)
+                .connect("wss://127.0.0.1:${capture.port}/ws", NoopListener())
+
+            assertTrue("no ClientHello arrived", captured.await(10, TimeUnit.SECONDS))
+            val groups = requireNotNull(offered.get()) { "ClientHello did not parse" }
+            assertEquals(TlsGroups.X25519_MLKEM768, groups.supportedGroups.first())
+            assertEquals(TlsGroups.X25519_MLKEM768, groups.keyShareGroups.first())
+        }
+    }
+
+    @Test
+    fun `with the TLS stack down connect is refused before any network work (#865)`() {
+        val leaf = CertTestUtil.generateSelfSignedCert("client.rousecontext.com")
+        writeFile(CLIENT_CERT_FILE, CertTestUtil.derToPem(leaf.encoded))
+        val broken = TlsStack { throw UnsatisfiedLinkError("simulated: no libconscrypt_jni.so") }
+
+        ClientHelloCapture().use { capture ->
+            val factory = MtlsWebSocketFactory.create(context, deviceKeyManager, broken)
+
+            val error = runCatching {
+                factory.connect("wss://127.0.0.1:${capture.port}/ws", NoopListener())
+            }.exceptionOrNull()
+
+            assertTrue(
+                "expected TlsStackUnavailableException, got $error",
+                error is TlsStackUnavailableException
+            )
+            assertFalse(
+                "no TCP connection may be attempted",
+                capture.sawConnectionWithin(500)
+            )
+        }
+    }
+
+    @Test
     fun `create returns a factory when client cert file is empty`() {
         // An empty file parses to zero certs; the factory treats that as "no cert
         // available" and degrades to the plain path without crashing.
         writeFile(CLIENT_CERT_FILE, "")
 
-        val factory = MtlsWebSocketFactory.create(context, deviceKeyManager)
+        val factory = MtlsWebSocketFactory.create(context, deviceKeyManager, tlsStack)
 
         assertNotNull(factory)
     }
@@ -103,7 +164,7 @@ class MtlsWebSocketFactoryTest {
         val leaf = CertTestUtil.generateSelfSignedCert("client.rousecontext.com")
         writeFile(CLIENT_CERT_FILE, CertTestUtil.derToPem(leaf.encoded))
 
-        val factory = MtlsWebSocketFactory.create(context, deviceKeyManager)
+        val factory = MtlsWebSocketFactory.create(context, deviceKeyManager, tlsStack)
 
         assertNotNull(factory)
     }
@@ -117,7 +178,7 @@ class MtlsWebSocketFactoryTest {
         writeFile(CLIENT_CERT_FILE, CertTestUtil.derToPem(leaf.encoded))
         writeFile(RELAY_CA_FILE, CertTestUtil.derToPem(ca.encoded))
 
-        val factory = MtlsWebSocketFactory.create(context, deviceKeyManager)
+        val factory = MtlsWebSocketFactory.create(context, deviceKeyManager, tlsStack)
 
         assertNotNull(factory)
     }
@@ -130,7 +191,7 @@ class MtlsWebSocketFactoryTest {
         writeFile(CLIENT_CERT_FILE, CertTestUtil.derToPem(leaf.encoded))
         writeFile(RELAY_CA_FILE, "")
 
-        val factory = MtlsWebSocketFactory.create(context, deviceKeyManager)
+        val factory = MtlsWebSocketFactory.create(context, deviceKeyManager, tlsStack)
 
         assertNotNull(factory)
     }
@@ -146,7 +207,7 @@ class MtlsWebSocketFactoryTest {
             override fun getOrCreateKeyPair(): KeyPair = error("simulated keystore failure")
         }
 
-        val factory = MtlsWebSocketFactory.create(context, throwingKeyManager)
+        val factory = MtlsWebSocketFactory.create(context, throwingKeyManager, tlsStack)
 
         assertNotNull(factory)
     }
@@ -163,7 +224,7 @@ class MtlsWebSocketFactoryTest {
             sendBinaryPayload = byteArrayOf(4, 2),
             closeCodeToSend = 1000
         ).use { server ->
-            val factory = MtlsWebSocketFactory.create(context, deviceKeyManager)
+            val factory = MtlsWebSocketFactory.create(context, deviceKeyManager, tlsStack)
             val openLatch = CountDownLatch(1)
             val binaryLatch = CountDownLatch(1)
             val closingLatch = CountDownLatch(1)
@@ -229,7 +290,7 @@ class MtlsWebSocketFactoryTest {
         serverThread.start()
 
         try {
-            val factory = MtlsWebSocketFactory.create(context, deviceKeyManager)
+            val factory = MtlsWebSocketFactory.create(context, deviceKeyManager, tlsStack)
             val latch = CountDownLatch(1)
             val capturedError = AtomicReference<Throwable?>(null)
             val listener = object : WebSocketListener {

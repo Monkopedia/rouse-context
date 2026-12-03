@@ -8,6 +8,7 @@ import com.rousecontext.tunnel.MtlsIdentity
 import com.rousecontext.tunnel.ProviderBlocklist
 import com.rousecontext.tunnel.RelayApiClient
 import com.rousecontext.tunnel.RelayApiResult
+import com.rousecontext.tunnel.TlsStack
 import com.rousecontext.tunnel.createMtlsRelayHttpClient
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
@@ -37,6 +38,7 @@ import kotlin.test.fail
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import okhttp3.Dns
+import org.conscrypt.Conscrypt
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Timeout
@@ -531,6 +533,8 @@ class RelayApiClientIntegrationTest {
         val (trustingSsl, trustingTm) = buildTrustingSslContext(ca.caCert)
         val httpClient = createMtlsRelayHttpClient(
             certSource = identityHolder,
+            // The same provider the app bundles (#865), OpenJDK build.
+            tlsStack = TlsStack { Conscrypt.newProvider() },
             trustManagers = arrayOf(trustingTm),
             configureOkHttp = {
                 hostnameVerifier { _, _ -> true }

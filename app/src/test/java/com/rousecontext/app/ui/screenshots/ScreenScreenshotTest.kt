@@ -49,6 +49,7 @@ import com.rousecontext.app.ui.screens.NotificationSetupScreen
 import com.rousecontext.app.ui.screens.OutreachSetupScreen
 import com.rousecontext.app.ui.screens.PickerIntegration
 import com.rousecontext.app.ui.screens.PickerIntegrationState
+import com.rousecontext.app.ui.screens.SecureTlsUnavailableBanner
 import com.rousecontext.app.ui.screens.SecurityCheckIntervalOption
 import com.rousecontext.app.ui.screens.SettingUpScreen
 import com.rousecontext.app.ui.screens.SettingUpState
@@ -304,6 +305,18 @@ class ScreenScreenshotTest {
                 CertBanner.TerminalFailure(TerminalReason.CnMismatch)
             )
         )
+    }
+
+    // #865: the bundled TLS stack failed to load, so Rouse refuses every
+    // connection (fail closed) and says so above the integrations it would serve.
+    @Test
+    fun dashboardTlsUnavailableDark() = captureDark("13d_dashboard_tls_unavailable") {
+        MainDashboardScreen(state = dashboardTlsUnavailableState())
+    }
+
+    @Test
+    fun dashboardTlsUnavailableLight() = captureLight("13d_dashboard_tls_unavailable") {
+        MainDashboardScreen(state = dashboardTlsUnavailableState())
     }
 
     @Test
@@ -1190,7 +1203,11 @@ class ScreenScreenshotTest {
         )
     )
 
-    private fun dashboardCertState(banner: CertBanner) = DashboardState(
+    private fun dashboardTlsUnavailableState() = dashboardCertState(banner = null).copy(
+        secureTlsUnavailableBanner = SecureTlsUnavailableBanner
+    )
+
+    private fun dashboardCertState(banner: CertBanner?) = DashboardState(
         certBanner = banner,
         integrations = listOf(
             IntegrationItem(

@@ -19,6 +19,7 @@ import com.rousecontext.app.ui.screens.DeliveryPendingBanner
 import com.rousecontext.app.ui.screens.IntegrationItem
 import com.rousecontext.app.ui.screens.IntegrationStatus
 import com.rousecontext.app.ui.screens.NotificationBanner
+import com.rousecontext.app.ui.screens.SecureTlsUnavailableBanner
 import com.rousecontext.app.ui.screens.SpuriousWakeBanner
 import com.rousecontext.mcp.core.TokenStore
 import com.rousecontext.notifications.FieldEncryptor
@@ -90,6 +91,12 @@ class MainDashboardViewModel(
      * this is `false`) never shows it. Issue #483.
      */
     private val deliveryWakeSupported: Boolean = false,
+    /**
+     * Whether the bundled TLS stack loaded (#865). Fixed for the process: a
+     * native library that failed to load does not come back. `false` shows
+     * [SecureTlsUnavailableBanner]; Rouse is then refusing every connection.
+     */
+    private val secureTlsAvailable: Boolean = true,
     /**
      * Ticker driving the rolling-24h "Recent Activity" cutoff. Each emission
      * is a fresh wall-clock timestamp that `flatMapLatest` uses to restart
@@ -211,6 +218,11 @@ class MainDashboardViewModel(
             integrations = items + thirdPartyItems,
             recentActivity = recent,
             certBanner = certBanner,
+            secureTlsUnavailableBanner = if (secureTlsAvailable) {
+                null
+            } else {
+                SecureTlsUnavailableBanner
+            },
             deliveryBanner = if (deliveryState == DeliveryActivation.NeedsSetup) {
                 DeliveryBanner
             } else {

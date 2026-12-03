@@ -3,9 +3,11 @@ package com.rousecontext.app.cert
 import android.content.Context
 import android.util.Log
 import com.rousecontext.tunnel.DeviceKeyManager
+import com.rousecontext.tunnel.TlsStack
 import com.rousecontext.tunnel.WebSocketFactory
 import com.rousecontext.tunnel.WebSocketHandle
 import com.rousecontext.tunnel.WebSocketListener
+import com.rousecontext.tunnel.tlsFrom
 import java.io.File
 import java.security.KeyStore
 import java.security.PrivateKey
@@ -13,7 +15,6 @@ import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Base64
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import okhttp3.OkHttpClient
@@ -33,6 +34,12 @@ import okio.ByteString.Companion.toByteString
  * Issue #200: the private key is obtained from [DeviceKeyManager] (hardware-backed
  * Android Keystore). Its raw bytes never surface in app memory; JSSE routes signing
  * through the Keystore provider at handshake time.
+ *
+ * TLS runs on [TlsStack], the bundled Conscrypt (#865), so the relay handshake
+ * offers X25519MLKEM768 first. If the stack failed to load, [create] returns a
+ * factory whose [WebSocketFactory.connect] throws
+ * [com.rousecontext.tunnel.TlsStackUnavailableException] before any network
+ * work: no platform fallback.
  */
 object MtlsWebSocketFactory {
 
@@ -52,17 +59,27 @@ object MtlsWebSocketFactory {
      * @param context Android context for accessing filesDir.
      * @param deviceKeyManager Hardware-backed key manager that owns the device identity
      *   private key. Must be the same instance the rest of the app uses.
-     * @return A [WebSocketFactory] configured for mTLS, or a plain factory if no cert
-     *         is available.
+     * @param tlsStack The TLS provider every connection uses.
+     * @return A [WebSocketFactory] configured for mTLS, a factory with no client cert
+     *         if no cert is available, or a refusing factory if [tlsStack] is down.
      */
-    fun create(context: Context, deviceKeyManager: DeviceKeyManager): WebSocketFactory {
-        val okHttpClient = buildOkHttpClient(context, deviceKeyManager)
+    fun create(
+        context: Context,
+        deviceKeyManager: DeviceKeyManager,
+        tlsStack: TlsStack
+    ): WebSocketFactory {
+        if (!tlsStack.isAvailable) {
+            Log.e(TAG, "TLS stack unavailable; refusing relay connections")
+            return RefusingWebSocketFactory(tlsStack)
+        }
+        val okHttpClient = buildOkHttpClient(context, deviceKeyManager, tlsStack)
         return OkHttpWebSocketFactory(okHttpClient)
     }
 
     private fun buildOkHttpClient(
         context: Context,
-        deviceKeyManager: DeviceKeyManager
+        deviceKeyManager: DeviceKeyManager,
+        tlsStack: TlsStack
     ): OkHttpClient {
         val certAndKey = loadCertAndKey(context, deviceKeyManager)
 
@@ -113,24 +130,23 @@ object MtlsWebSocketFactory {
                 init(trustStore)
             }
 
-            val trustManager = trustManagerFactory.trustManagers
-                .first { it is X509TrustManager } as X509TrustManager
-
-            val sslContext = SSLContext.getInstance("TLS").apply {
-                init(keyManagers, trustManagerFactory.trustManagers, null)
-            }
-
             OkHttpClient.Builder()
-                .sslSocketFactory(sslContext.socketFactory, trustManager)
+                .tlsFrom(tlsStack, keyManagers, trustManagerFactory.trustManagers)
                 .pingInterval(PING_INTERVAL_SECONDS, TimeUnit.SECONDS)
                 .build()
         } else {
-            Log.w(TAG, "No device cert available, creating plain OkHttpClient")
+            Log.w(TAG, "No device cert available, creating OkHttpClient without a client cert")
+            // Still the bundled stack: "no cert" must not mean "platform TLS".
             OkHttpClient.Builder()
+                .tlsFrom(tlsStack, keyManagers = null, systemTrustManagers())
                 .pingInterval(PING_INTERVAL_SECONDS, TimeUnit.SECONDS)
                 .build()
         }
     }
+
+    private fun systemTrustManagers() = TrustManagerFactory.getInstance(
+        TrustManagerFactory.getDefaultAlgorithm()
+    ).apply { init(null as KeyStore?) }.trustManagers
 
     private fun loadCertAndKey(
         context: Context,
@@ -200,6 +216,17 @@ object MtlsWebSocketFactory {
             certs.add(cert)
         }
         return certs
+    }
+}
+
+/**
+ * The factory used when the TLS stack failed to load (#865): every connect is
+ * refused synchronously, before DNS or a socket.
+ */
+private class RefusingWebSocketFactory(private val tlsStack: TlsStack) : WebSocketFactory {
+    override fun connect(url: String, listener: WebSocketListener): WebSocketHandle {
+        tlsStack.requireAvailable()
+        error("unreachable: RefusingWebSocketFactory is only built for an unavailable stack")
     }
 }
 

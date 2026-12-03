@@ -50,7 +50,7 @@ class LazyWebSocketFactoryTest {
 
     @Test
     fun `connect without cert files builds a plain factory and returns a handle`() {
-        val lazy = LazyWebSocketFactory(context, deviceKeyManager)
+        val lazy = LazyWebSocketFactory(context, deviceKeyManager, BundledConscrypt.newStack())
         val listener = NoopListener()
 
         val handle = lazy.connect("ws://127.0.0.1:1/", listener)
@@ -62,7 +62,7 @@ class LazyWebSocketFactoryTest {
 
     @Test
     fun `invalidate before connect does not throw`() {
-        val lazy = LazyWebSocketFactory(context, deviceKeyManager)
+        val lazy = LazyWebSocketFactory(context, deviceKeyManager, BundledConscrypt.newStack())
 
         // No delegate has been created yet; invalidate() must tolerate the null
         // state so onboarding-completed callbacks fire safely whether or not the
@@ -79,7 +79,7 @@ class LazyWebSocketFactoryTest {
         // so a subsequent connect() rebuilds from fresh cert state. There is no
         // direct observable state, so we assert the second connect() still works
         // (which requires rebuilding the delegate from the current filesDir).
-        val lazy = LazyWebSocketFactory(context, deviceKeyManager)
+        val lazy = LazyWebSocketFactory(context, deviceKeyManager, BundledConscrypt.newStack())
 
         lazy.connect("ws://127.0.0.1:1/", NoopListener())
         lazy.invalidate()
@@ -94,7 +94,7 @@ class LazyWebSocketFactoryTest {
         // an OkHttpClient per connect thrashes connection pools. The production
         // code caches until invalidate(). Two back-to-back connects must succeed
         // identically.
-        val lazy = LazyWebSocketFactory(context, deviceKeyManager)
+        val lazy = LazyWebSocketFactory(context, deviceKeyManager, BundledConscrypt.newStack())
 
         val first = lazy.connect("ws://127.0.0.1:1/", NoopListener())
         val second = lazy.connect("ws://127.0.0.1:1/", NoopListener())

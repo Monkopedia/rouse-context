@@ -163,6 +163,16 @@ data object DeliveryPendingBanner
  */
 data object BatteryOptimizationBanner
 
+/**
+ * Shown when the bundled TLS stack (Conscrypt, #865) failed to load. Rouse then
+ * fails closed: it makes no relay connection and accepts no AI-client session,
+ * because the only alternative is classical, non-post-quantum TLS. Informational
+ * only: nothing in the app can repair a missing native library. Styled like the
+ * terminal certificate banner, which is the other "this device can't connect
+ * securely" state.
+ */
+data object SecureTlsUnavailableBanner
+
 private const val MAX_RECENT_ITEMS = 5
 
 @Immutable
@@ -172,6 +182,7 @@ data class DashboardState(
     val integrations: List<IntegrationItem> = emptyList(),
     val recentActivity: List<AuditHistoryEntry> = emptyList(),
     val certBanner: CertBanner? = null,
+    val secureTlsUnavailableBanner: SecureTlsUnavailableBanner? = null,
     val deliveryBanner: DeliveryBanner? = null,
     val deliveryPendingBanner: DeliveryPendingBanner? = null,
     val batteryOptimizationBanner: BatteryOptimizationBanner? = null,
@@ -180,7 +191,14 @@ data class DashboardState(
     val hasMoreIntegrationsToAdd: Boolean = true,
     val isLoading: Boolean = false,
     val errorMessage: String? = null
-)
+) {
+    /**
+     * A full-width banner already sits at the top and brought its own bottom
+     * spacing, so the next item must not add a top spacer of its own.
+     */
+    val hasLeadingBanner: Boolean
+        get() = certBanner != null || secureTlsUnavailableBanner != null
+}
 
 /**
  * Content-only dashboard composable used inside the persistent Scaffold
@@ -584,7 +602,7 @@ private fun LazyListScope.deliveryBannerItems(state: DashboardState, onSetUpDeli
     // High priority — without a distributor the device can't be woken at all.
     if (state.deliveryBanner != null) {
         item {
-            if (state.certBanner == null) {
+            if (!state.hasLeadingBanner) {
                 Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
             }
             DeliveryBannerCard(onSetUp = onSetUpDelivery)
@@ -594,7 +612,7 @@ private fun LazyListScope.deliveryBannerItems(state: DashboardState, onSetUpDeli
 
     if (state.deliveryPendingBanner != null) {
         item {
-            if (state.certBanner == null && state.deliveryBanner == null) {
+            if (!state.hasLeadingBanner && state.deliveryBanner == null) {
                 Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
             }
             DeliveryPendingBannerCard()
@@ -611,10 +629,21 @@ private fun LazyListScope.dashboardBannerItems(
     onSetUpDelivery: () -> Unit,
     onFixBatteryOptimization: () -> Unit
 ) {
-    // Cert banner (most urgent — show first).
-    state.certBanner?.let { banner ->
+    // TLS stack down (#865): nothing can connect at all, so this leads.
+    if (state.secureTlsUnavailableBanner != null) {
         item {
             Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
+            SecureTlsUnavailableBannerCard()
+            Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
+        }
+    }
+
+    // Cert banner (most urgent after the above — show first).
+    state.certBanner?.let { banner ->
+        item {
+            if (state.secureTlsUnavailableBanner == null) {
+                Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
+            }
             CertBannerCard(banner, onRetryRenewal)
             Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
         }
@@ -630,7 +659,7 @@ private fun LazyListScope.dashboardBannerItems(
     // can show at once.
     if (state.batteryOptimizationBanner != null) {
         item {
-            if (state.certBanner == null && state.deliveryBanner == null) {
+            if (!state.hasLeadingBanner && state.deliveryBanner == null) {
                 Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
             }
             BatteryOptimizationBannerCard(onFix = onFixBatteryOptimization)
@@ -641,7 +670,7 @@ private fun LazyListScope.dashboardBannerItems(
     // Notification permission banner (independent of cert state).
     if (state.notificationBanner != null) {
         item {
-            if (state.certBanner == null) {
+            if (!state.hasLeadingBanner) {
                 Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
             }
             NotificationBannerCard(onClick = onOpenNotificationSettings)
@@ -652,7 +681,7 @@ private fun LazyListScope.dashboardBannerItems(
     // Spurious wake banner (informational; only when rolling 24h count is high).
     state.spuriousWakeBanner?.let { banner ->
         item {
-            if (state.certBanner == null && state.notificationBanner == null) {
+            if (!state.hasLeadingBanner && state.notificationBanner == null) {
                 Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
             }
             SpuriousWakeBannerCard(banner, onClick = onOpenSettings)
@@ -663,11 +692,47 @@ private fun LazyListScope.dashboardBannerItems(
     // Connection status (debug builds only).
     if (BuildConfig.DEBUG) {
         item {
-            if (state.certBanner == null) {
+            if (!state.hasLeadingBanner) {
                 Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
             }
             ConnectionStatusRow(state.connectionStatus, state.activeSessionCount)
             Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
+        }
+    }
+}
+
+@Composable
+private fun SecureTlsUnavailableBannerCard() {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer
+        )
+    ) {
+        Row(
+            modifier = Modifier.padding(dimensionResource(R.dimen.spacing_lg)),
+            verticalAlignment = Alignment.Top
+        ) {
+            Icon(
+                Icons.Default.ErrorOutline,
+                contentDescription = null,
+                modifier = Modifier.size(dimensionResource(R.dimen.icon_size_sm)),
+                tint = MaterialTheme.colorScheme.onErrorContainer
+            )
+            Spacer(modifier = Modifier.width(dimensionResource(R.dimen.spacing_md)))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    stringResource(R.string.screen_dashboard_tls_unavailable_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    stringResource(R.string.screen_dashboard_tls_unavailable_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer
+                )
+            }
         }
     }
 }

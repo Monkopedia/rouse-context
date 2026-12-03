@@ -21,6 +21,7 @@ import com.rousecontext.notifications.FgsLimitNotifier
 import com.rousecontext.notifications.ForegroundNotifier
 import com.rousecontext.notifications.NotificationChannels
 import com.rousecontext.notifications.SessionSummaryNotifier
+import com.rousecontext.tunnel.TlsStack
 import com.rousecontext.tunnel.TunnelClient
 import com.rousecontext.tunnel.TunnelState
 import kotlin.time.Duration.Companion.seconds
@@ -59,6 +60,7 @@ class TunnelForegroundService : LifecycleService() {
     private val connectPushReporter: ConnectPushReporter by inject()
     private val fgsTypeSelector: FgsTypeSelector by inject()
     private val dataSyncBudget: DataSyncBudget by inject()
+    private val tlsStack: TlsStack by inject()
 
     /** Set true when idle timeout fires or user explicitly stops - suppresses reconnect. */
     @Volatile
@@ -266,6 +268,15 @@ class TunnelForegroundService : LifecycleService() {
             // showing a stale "Connecting…". Reuses updateNotification() so the
             // copy stays identical.
             reconcileNotification()
+            if (!tlsStack.isAvailable) {
+                // Fail closed (#865): never fall back to platform TLS. The
+                // WebSocket factory would refuse anyway; stopping here keeps
+                // the service from sitting in a reconnect loop.
+                Log.e(TAG, "TLS stack unavailable, refusing to connect; stopping service")
+                intentionalDisconnect = true
+                stopSelf()
+                return@launch
+            }
             if (providerRegistry.enabledPaths().isEmpty()) {
                 Log.i(TAG, "No integrations enabled, stopping service")
                 stopSelf()

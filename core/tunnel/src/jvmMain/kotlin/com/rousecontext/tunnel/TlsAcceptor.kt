@@ -143,7 +143,14 @@ class TlsAcceptor(
      * Android API level, `null` off Android. Picks how ALPN is advertised
      * (#864); defaults to the running platform's, tests pass one directly.
      */
-    private val sdkInt: Int? = AndroidSdk.current
+    private val sdkInt: Int? = AndroidSdk.current,
+    /**
+     * The bundled TLS provider's ALPN setter. Production passes
+     * `Conscrypt.setApplicationProtocols`, which works on every API level, so
+     * no version branch is taken (#865). `null` (tests, plain JVM) falls back
+     * to [ServerAlpn]'s standard-API path.
+     */
+    private val bundledAlpn: ((SSLEngine, Array<String>) -> Unit)? = null
 ) {
     /**
      * Result of a successful TLS accept: suspend-native plaintext I/O.
@@ -433,19 +440,22 @@ class TlsAcceptor(
     }
 
     /**
-     * Build the server-side [SSLEngine], advertising HTTP/1.1 via ALPN where
-     * the platform allows it. On Android 24-25 (and 26-28 if the platform
-     * Conscrypt hook is unreachable) no ALPN is sent; clients then default to
-     * HTTP/1.1. See [ServerAlpn] (#864).
+     * Build the server-side [SSLEngine], advertising HTTP/1.1 via ALPN. With
+     * the app's bundled-Conscrypt hook that works on every API level; without
+     * it, Android 24-28 sends no ALPN and clients default to HTTP/1.1. See
+     * [ServerAlpn] (#864, #865).
      */
     private fun createServerEngine(): SSLEngine {
         val engine = sslContext.createSSLEngine()
         engine.useClientMode = false
-        ServerAlpn.advertise(engine, arrayOf("http/1.1"), sdkInt)
+        ServerAlpn.advertise(engine, arrayOf(HTTP_1_1), sdkInt, bundledAlpn)
         return engine
     }
 
     companion object {
+        /** The one application protocol the device's MCP endpoint speaks. */
+        const val HTTP_1_1 = "http/1.1"
+
         /**
          * Create a [TlsAcceptor] from a JVM [SSLContext].
          */

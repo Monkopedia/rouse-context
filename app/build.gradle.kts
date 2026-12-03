@@ -277,6 +277,14 @@ android {
         resources {
             excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
         }
+        jniLibs {
+            // Reproducibility pin for F-Droid (#865). The bundled Conscrypt's
+            // .so files ship already stripped, but AGP re-strips native libs
+            // with whatever NDK the builder has installed (and skips it when
+            // there is none), so CI and F-Droid could package different bytes.
+            // Keeping the AAR's bytes as-is makes the APK independent of the NDK.
+            keepDebugSymbols += "**/libconscrypt_jni.so"
+        }
     }
 
     testOptions {
@@ -314,6 +322,10 @@ dependencies {
 
     // OkHttp (mTLS WebSocket client for tunnel — JSSE properly presents client certs)
     implementation(libs.okhttp)
+    // Bundled Conscrypt: the TLS stack for every Rouse-owned SSLContext (#865),
+    // so both legs negotiate X25519MLKEM768. Scoped provider only -- never
+    // installed app-wide (see RouseTls).
+    implementation(libs.conscrypt.android)
 
     implementation(libs.splashscreen)
     implementation(libs.androidx.core.ktx)
@@ -418,6 +430,9 @@ dependencies {
     // silently omits it).
     testImplementation(libs.bouncycastle.jsse)
     testImplementation(libs.bouncycastle.prov)
+    // The Android AAR's native library cannot load on the host JVM; unit tests
+    // run the same org.conscrypt API from the OpenJDK build instead (#865).
+    testImplementation(libs.conscrypt.openjdk.uber)
 }
 
 // Integration-tier tests that boot the real relay binary and exercise the
@@ -435,6 +450,15 @@ dependencies {
 // #467) `integrationTest` covers whichever distribution is selected — CI runs
 // it once bare (FOSS, incl. the keypair round-trip from src/testFoss) and once
 // with `-Pgoogle` (Firebase-backed), so both are exercised end-to-end.
+// conscrypt-android's classes need its native library, which only exists for
+// Android ABIs. Unit tests (Robolectric and plain JVM) get the identical
+// org.conscrypt API from conscrypt-openjdk-uber instead (testImplementation
+// above), so drop the AAR from the host-side test classpaths: two copies of
+// org.conscrypt.* on one classpath would make the winner order-dependent (#865).
+configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configureEach {
+    exclude(group = "org.conscrypt", module = "conscrypt-android")
+}
+
 private val integrationPackage = "com.rousecontext.app.integration"
 
 // Per-distribution test output directories (issue #640).

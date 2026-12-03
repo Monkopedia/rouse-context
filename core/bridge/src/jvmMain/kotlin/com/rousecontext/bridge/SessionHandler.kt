@@ -52,7 +52,8 @@ class SessionHandler(
      * How an incoming [MuxStream] becomes a TLS session. Defaults to the real
      * [TlsAcceptor]; exists as a parameter so tests can drive the byte-copy
      * loops with a stub [TlsAcceptor.TlsSession] instead of standing up a real
-     * handshake. Production wiring never passes it.
+     * handshake. The app passes a [TlsAcceptor] whose ALPN hook matches its
+     * bundled TLS provider (#865).
      */
     private val tlsAccept: suspend (SSLContext, MuxStream) -> TlsAcceptor.TlsSession =
         { sslContext, stream -> TlsAcceptor.create(sslContext).accept(stream) },

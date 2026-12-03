@@ -4,6 +4,7 @@ import android.util.Log
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.rousecontext.mcp.core.ProviderRegistry
+import com.rousecontext.tunnel.TlsStack
 import com.rousecontext.work.DataSyncBudget
 import com.rousecontext.work.FcmTokenRegistrar
 import com.rousecontext.work.FgsTypeSelector
@@ -39,12 +40,14 @@ class FcmReceiver : FirebaseMessagingService() {
     private val providerRegistry: ProviderRegistry by inject()
     private val dataSyncBudget: DataSyncBudget by inject()
     private val fgsTypeSelector: FgsTypeSelector by inject()
+    private val tlsStack: TlsStack by inject()
 
     override fun onMessageReceived(message: RemoteMessage) {
         Log.d(TAG, "FCM received: type=${message.data["type"]}")
         WakeDispatcher(
             context = this,
             providerRegistry = providerRegistry,
+            tlsStack = tlsStack,
             budget = dataSyncBudget,
             fgsTypeSelector = fgsTypeSelector
         ).dispatch(message.data)

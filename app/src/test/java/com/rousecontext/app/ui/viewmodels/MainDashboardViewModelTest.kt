@@ -9,6 +9,7 @@ import com.rousecontext.app.testing.MainDispatcherRule
 import com.rousecontext.app.ui.screens.CertBanner
 import com.rousecontext.app.ui.screens.ConnectionStatus
 import com.rousecontext.app.ui.screens.IntegrationStatus
+import com.rousecontext.app.ui.screens.SecureTlsUnavailableBanner
 import com.rousecontext.app.ui.screens.TerminalReason
 import com.rousecontext.mcp.core.McpServerProvider
 import com.rousecontext.mcp.core.TokenStore
@@ -324,6 +325,30 @@ class MainDashboardViewModelTest {
                 TerminalReason.CnMismatch,
                 (banner as CertBanner.TerminalFailure).reason
             )
+        }
+    }
+
+    @Test
+    fun `TLS stack unavailable surfaces the fail-closed banner (#865)`() = runTest(testDispatcher) {
+        val vm = createViewModel(secureTlsAvailable = false)
+        vm.state.test {
+            var state = awaitItem()
+            while (state.isLoading) {
+                state = awaitItem()
+            }
+            assertEquals(SecureTlsUnavailableBanner, state.secureTlsUnavailableBanner)
+        }
+    }
+
+    @Test
+    fun `TLS stack available shows no fail-closed banner`() = runTest(testDispatcher) {
+        val vm = createViewModel(secureTlsAvailable = true)
+        vm.state.test {
+            var state = awaitItem()
+            while (state.isLoading) {
+                state = awaitItem()
+            }
+            assertNull(state.secureTlsUnavailableBanner)
         }
     }
 
@@ -669,7 +694,8 @@ class MainDashboardViewModelTest {
         batteryExemptFlow: kotlinx.coroutines.flow.Flow<Boolean> = flowOf(true),
         deliveryWakeSupported: Boolean = false,
         deliveryActivationFlow: kotlinx.coroutines.flow.Flow<DeliveryActivation> =
-            flowOf(DeliveryActivation.NotApplicable)
+            flowOf(DeliveryActivation.NotApplicable),
+        secureTlsAvailable: Boolean = true
     ): MainDashboardViewModel {
         val auditDao = mockk<AuditDao> {
             coEvery { queryByDateRange(any(), any(), any()) } returns emptyList()
@@ -695,7 +721,8 @@ class MainDashboardViewModelTest {
             spuriousWakesFlow = spuriousWakesFlow,
             batteryOptimizationExempt = batteryExemptFlow,
             deliveryActivation = deliveryActivationFlow,
-            deliveryWakeSupported = deliveryWakeSupported
+            deliveryWakeSupported = deliveryWakeSupported,
+            secureTlsAvailable = secureTlsAvailable
         )
     }
 

@@ -77,6 +77,10 @@ kotlin {
                 implementation(libs.ktor.server.content.negotiation)
                 implementation(libs.ktor.serialization.json)
                 implementation(libs.junit.jupiter.api)
+                // Real Conscrypt for the post-quantum TLS tests (#865). The
+                // module itself stays provider-agnostic; :app supplies the
+                // Android build of the same provider.
+                implementation(libs.conscrypt.openjdk.uber)
                 runtimeOnly(libs.junit.jupiter.engine)
                 // Integration test: MCP and bridge modules for end-to-end tests
                 implementation(project(":core:mcp"))

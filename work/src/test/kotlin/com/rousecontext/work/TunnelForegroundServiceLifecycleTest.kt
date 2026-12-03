@@ -13,6 +13,7 @@ import com.rousecontext.notifications.ForegroundNotifier
 import com.rousecontext.notifications.NotificationChannels
 import com.rousecontext.notifications.SessionSummaryNotifier
 import com.rousecontext.tunnel.MuxStream
+import com.rousecontext.tunnel.TlsStack
 import com.rousecontext.tunnel.TunnelClient
 import com.rousecontext.tunnel.TunnelError
 import com.rousecontext.tunnel.TunnelState
@@ -22,6 +23,7 @@ import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import io.mockk.verify
+import javax.net.ssl.SSLContext
 import kotlin.time.Duration
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
@@ -74,6 +76,12 @@ class TunnelForegroundServiceLifecycleTest {
     private val budgetStore = InMemoryBudgetStore()
     private lateinit var budget: DataSyncBudget
 
+    /**
+     * TLS stack the service checks before connecting (#865). A ready stand-in
+     * by default; the fail-closed test swaps in one that failed to load.
+     */
+    private var tlsStack = TlsStack { SSLContext.getDefault().provider }
+
     /** Breadcrumbs the service hands to the crash reporter. */
     private val crashLogs = mutableListOf<String>()
 
@@ -125,6 +133,7 @@ class TunnelForegroundServiceLifecycleTest {
             modules(
                 module {
                     single<TunnelClient> { client }
+                    single { tlsStack }
                     single { mockk<SessionHandler>(relaxed = true) }
                     single { WakelockManager(FakeWakeLockHandle()) }
                     single { idleTimeoutManager }
@@ -277,6 +286,30 @@ class TunnelForegroundServiceLifecycleTest {
 
         assertTrue(
             "Service should stop itself when no integrations are enabled",
+            shadowOf(service).isStoppedBySelf
+        )
+    }
+
+    // -- #865: fail closed when the bundled TLS stack did not load --
+
+    @Test
+    fun `onStartCommand makes no connection attempt and stops when the TLS stack is down`() {
+        tlsStack = TlsStack { throw UnsatisfiedLinkError("simulated: no libconscrypt_jni.so") }
+
+        val controller = Robolectric.buildService(TunnelForegroundService::class.java)
+        val service = controller.get()
+        controller.create()
+        drainMain()
+        controller.startCommand(0, 1)
+        drainMain()
+
+        assertEquals(
+            "No relay connection may be attempted without the bundled TLS stack",
+            0,
+            fakeTunnelClient.connectCount
+        )
+        assertTrue(
+            "Service should stop itself rather than sit in a reconnect loop",
             shadowOf(service).isStoppedBySelf
         )
     }

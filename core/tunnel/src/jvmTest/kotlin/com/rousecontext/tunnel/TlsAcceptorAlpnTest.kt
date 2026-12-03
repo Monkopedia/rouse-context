@@ -66,45 +66,58 @@ class TlsAcceptorAlpnTest {
     }
 
     @Test
-    fun `below API 29 the platform Conscrypt hook gets the engine and http-1_1`() {
-        val engine = AlpnRecordingEngine(apiLevelOfParameters = 28)
-        var hookedEngine: SSLEngine? = null
-        var hookedProtocols: Array<String>? = null
+    fun `the bundled provider hook advertises on API 24 without touching SSLParameters`() =
+        runBlocking {
+            // #865: production passes Conscrypt.setApplicationProtocols, which
+            // works on every level -- the version branch must not be taken.
+            val engine = AlpnRecordingEngine(apiLevelOfParameters = 24)
+            var hookedEngine: SSLEngine? = null
+            var hookedProtocols: Array<String>? = null
 
-        val outcome = ServerAlpn.advertise(engine, arrayOf("http/1.1"), sdkInt = 28) { e, p ->
-            hookedEngine = e
-            hookedProtocols = p
-            true
+            val session = TlsAcceptor(
+                ScriptedSslContext(engine),
+                sdkInt = 24,
+                bundledAlpn = { e, p ->
+                    hookedEngine = e
+                    hookedProtocols = p
+                }
+            ).accept(SilentStream())
+
+            assertNotNull(session)
+            assertEquals(engine, hookedEngine)
+            assertContentEquals(arrayOf("http/1.1"), hookedProtocols)
+            assertNull(engine.advertised, "SSLParameters must not be touched below API 29")
         }
 
-        assertEquals(ServerAlpn.Outcome.PLATFORM_CONSCRYPT, outcome)
-        assertEquals(engine, hookedEngine)
-        assertContentEquals(arrayOf("http/1.1"), hookedProtocols)
-        assertNull(engine.advertised)
+    @Test
+    fun `the bundled provider hook wins on every level`() {
+        listOf(24, 28, 29, null).forEach { level ->
+            val engine = AlpnRecordingEngine(apiLevelOfParameters = level)
+            var calls = 0
+
+            val outcome = ServerAlpn.advertise(engine, arrayOf("http/1.1"), sdkInt = level) {
+                    _,
+                    _
+                ->
+                calls++
+            }
+
+            assertEquals(ServerAlpn.Outcome.BUNDLED_PROVIDER, outcome, "level $level")
+            assertEquals(1, calls, "level $level")
+            assertNull(engine.advertised, "level $level")
+        }
     }
 
     @Test
-    fun `below API 29 a failed platform Conscrypt hook leaves ALPN unadvertised`() {
-        val engine = AlpnRecordingEngine(apiLevelOfParameters = 26)
+    fun `without a hook below API 29 ALPN is left unadvertised`() {
+        listOf(24, 25, 26, 28).forEach { level ->
+            val engine = AlpnRecordingEngine(apiLevelOfParameters = level)
 
-        val outcome = ServerAlpn.advertise(engine, arrayOf("http/1.1"), sdkInt = 26) { _, _ ->
-            false
+            val outcome = ServerAlpn.advertise(engine, arrayOf("http/1.1"), sdkInt = level)
+
+            assertEquals(ServerAlpn.Outcome.NOT_ADVERTISED, outcome, "level $level")
+            assertNull(engine.advertised)
         }
-
-        assertEquals(ServerAlpn.Outcome.NOT_ADVERTISED, outcome)
-        assertNull(engine.advertised)
-    }
-
-    @Test
-    fun `the real platform Conscrypt lookup fails gracefully where the class is absent`() {
-        // On the JVM there is no com.android.org.conscrypt -- the same shape as
-        // API 24-25, where the platform has no static ALPN entry point at all.
-        val engine = AlpnRecordingEngine(apiLevelOfParameters = 25)
-
-        val outcome = ServerAlpn.advertise(engine, arrayOf("http/1.1"), sdkInt = 25)
-
-        assertEquals(ServerAlpn.Outcome.NOT_ADVERTISED, outcome)
-        assertNull(engine.advertised)
     }
 
     @Test

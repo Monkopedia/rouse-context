@@ -56,6 +56,48 @@ internal object CertTestUtil {
         }
     }
 
+    /**
+     * An EC P-256 key and a self-signed cert for it, the same key type as the
+     * device's AndroidKeyStore key. Uses the running JDK's keytool, which
+     * supports EC; a stray older keytool on PATH may not.
+     */
+    fun generateEcIdentity(
+        cn: String
+    ): Pair<java.security.interfaces.ECPrivateKey, X509Certificate> {
+        val tempFile = File.createTempFile("app-ec-test-", ".p12")
+        tempFile.deleteOnExit()
+        tempFile.delete()
+        try {
+            val process = ProcessBuilder(
+                File(System.getProperty("java.home"), "bin/keytool").path,
+                "-genkeypair",
+                "-alias", "test",
+                "-keyalg", "EC",
+                "-keysize", "256",
+                "-sigalg", "SHA256withECDSA",
+                "-dname", "CN=$cn",
+                "-ext", "san=dns:$cn",
+                "-validity", "30",
+                "-storetype", "PKCS12",
+                "-keystore", tempFile.absolutePath,
+                "-storepass", "test123",
+                "-keypass", "test123"
+            )
+                .redirectErrorStream(true)
+                .start()
+            val output = process.inputStream.bufferedReader().readText()
+            require(process.waitFor() == 0) { "keytool failed (cn=$cn): $output" }
+
+            val keyStore = KeyStore.getInstance("PKCS12")
+            tempFile.inputStream().use { keyStore.load(it, "test123".toCharArray()) }
+            val key = keyStore.getKey("test", "test123".toCharArray())
+                as java.security.interfaces.ECPrivateKey
+            return key to (keyStore.getCertificate("test") as X509Certificate)
+        } finally {
+            tempFile.delete()
+        }
+    }
+
     /** DER -> single-cert PEM, using the same 64-char line length the production code uses. */
     fun derToPem(der: ByteArray): String {
         val base64 = Base64.getMimeEncoder(LINE_LENGTH, "\n".toByteArray()).encodeToString(der)
