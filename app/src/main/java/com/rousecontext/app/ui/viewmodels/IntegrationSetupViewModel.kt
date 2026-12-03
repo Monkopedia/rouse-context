@@ -11,6 +11,7 @@ import com.rousecontext.app.state.DeviceRegistrationStatus
 import com.rousecontext.app.ui.format.DisplayDateFormat
 import com.rousecontext.app.ui.screens.SettingUpState
 import com.rousecontext.app.ui.screens.SettingUpVariant
+import com.rousecontext.integrations.external.ExternalIntegrationIds
 import com.rousecontext.tunnel.CertProvisioningFlow
 import com.rousecontext.tunnel.CertProvisioningResult
 import com.rousecontext.tunnel.CertificateStore
@@ -110,7 +111,11 @@ class IntegrationSetupViewModel(
             SettingUpState(variant = SettingUpVariant.Requesting)
         )
         viewModelScope.launch {
-            stateStore.setUserEnabled(id, true)
+            // A third-party provider (#851) was already enabled on its enable
+            // screen; its state lives in ExternalProviderManager, not here.
+            if (!ExternalIntegrationIds.isExternal(id)) {
+                stateStore.setUserEnabled(id, true)
+            }
             beginProvisioningAsync()
         }
     }
@@ -276,9 +281,13 @@ class IntegrationSetupViewModel(
      */
     private suspend fun idsToPush(): List<String> {
         externalIntegrations.awaitReady()
+        // The provider being set up rides along explicitly: its record is
+        // saved before setup starts, but enabledIds updates asynchronously.
+        val external = externalIntegrations.enabledIds.value +
+            listOfNotNull(integrationId.takeIf { ExternalIntegrationIds.isExternal(it) })
         return integrationIds.filter {
             it == integrationId || stateStore.isUserEnabled(it)
-        } + externalIntegrations.enabledIds.value.sorted()
+        } + external.sorted()
     }
 
     /**

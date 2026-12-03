@@ -53,6 +53,14 @@ class ExternalProviderProxy(
     @Volatile
     private var lastKnownTools: List<Tool>? = null
 
+    /**
+     * The description the provider gave [toolName] in its last tool list in
+     * this process, or null if it has not listed tools yet (#851: shown in the
+     * UI as the provider's claim, "<App> says: ...").
+     */
+    fun toolDescription(toolName: String): String? =
+        lastKnownTools?.firstOrNull { it.name == toolName }?.description
+
     override fun register(server: Server) = Unit
 
     override fun configureSession(session: ServerSession) {

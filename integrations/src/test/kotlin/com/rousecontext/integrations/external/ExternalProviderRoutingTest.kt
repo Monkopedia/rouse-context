@@ -18,7 +18,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withTimeout
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -53,7 +55,12 @@ class ExternalProviderRoutingTest {
             (if (params != null) ""","params":$params""" else "") +
             (if (id != null) ""","id":$id""" else "") + "}"
 
-    private class Session(val client: HttpClient, val token: String, val sessionId: String) {
+    private class Session(
+        val client: HttpClient,
+        val token: String,
+        val sessionId: String,
+        val proxy: ExternalProviderProxy
+    ) {
         suspend fun post(body: String) = client.post("/mcp") {
             header("Authorization", "Bearer $token")
             header("Mcp-Session-Id", sessionId)
@@ -101,7 +108,7 @@ class ExternalProviderRoutingTest {
             contentType(ContentType.Application.Json)
             setBody(rpc("initialize", initializeParams, id = 1))
         }
-        block(Session(client, token, init.headers["Mcp-Session-Id"]!!))
+        block(Session(client, token, init.headers["Mcp-Session-Id"]!!, proxy))
         connection.disconnect()
     }
 
@@ -112,6 +119,15 @@ class ExternalProviderRoutingTest {
         val echo = it.post(rpc("tools/call", """{"name":"echo","arguments":{"text":"hey"}}""", 3))
         assertTrue(echo, echo.contains("\"hey\""))
     }
+
+    @Test
+    fun `tool descriptions are remembered from the last live listing`() =
+        routed(FakeProvider(providerScope)) {
+            assertNull(it.proxy.toolDescription("echo"))
+            it.post(rpc("tools/list", id = 2))
+            assertEquals("Echo", it.proxy.toolDescription("echo"))
+            assertNull(it.proxy.toolDescription("no_such_tool"))
+        }
 
     @Test
     fun `the provider gets an opaque caller id and no name by default`() =

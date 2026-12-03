@@ -8,6 +8,8 @@ import com.rousecontext.api.McpIntegration
 import com.rousecontext.api.deriveIntegrationState
 import com.rousecontext.app.McpUrlProvider
 import com.rousecontext.app.delivery.DeliveryActivation
+import com.rousecontext.app.thirdparty.ThirdPartyDirectory
+import com.rousecontext.app.thirdparty.auditLabel
 import com.rousecontext.app.ui.screens.BatteryOptimizationBanner
 import com.rousecontext.app.ui.screens.CertBanner
 import com.rousecontext.app.ui.screens.ConnectionStatus
@@ -102,7 +104,9 @@ class MainDashboardViewModel(
      * so the cutoff can be advanced deterministically without leaking a
      * `while(true) { delay() }` past the test's lifetime.
      */
-    cutoffTicker: Flow<Long> = defaultCutoffTicker()
+    cutoffTicker: Flow<Long> = defaultCutoffTicker(),
+    /** Third-party providers (#851): their cards follow the built-ins. */
+    private val thirdParty: ThirdPartyDirectory = ThirdPartyDirectory.None
 ) : ViewModel() {
 
     private val tunnelStateFlow = tunnelClient.state
@@ -136,8 +140,9 @@ class MainDashboardViewModel(
         },
         spuriousWakesFlowStarted,
         deliveryActivationStarted,
-        batteryExemptStarted
-    ) { inputs, spurious, deliveryState, batteryExempt ->
+        batteryExemptStarted,
+        thirdParty.changes.onStart { emit(Unit) }
+    ) { inputs, spurious, deliveryState, batteryExempt, _ ->
         val tunnelState = inputs.tunnelState
         val recentEntries = inputs.recentEntries
         val certBanner = inputs.certBanner
@@ -170,8 +175,23 @@ class MainDashboardViewModel(
             }
         }
 
+        val thirdPartyItems = thirdParty.enabledProviders().map { provider ->
+            IntegrationItem(
+                id = provider.integrationId,
+                name = provider.app.name,
+                status = if (tokenStore.hasTokens(provider.integrationId)) {
+                    IntegrationStatus.ACTIVE
+                } else {
+                    IntegrationStatus.PENDING
+                },
+                url = urlProvider.buildUrl(provider.integrationId) ?: "",
+                thirdParty = provider.app,
+                condition = provider.condition
+            )
+        }
+
         val recent = recentEntries.map { entry ->
-            AuditHistoryViewModel.toHistoryEntry(entry, fieldEncryptor)
+            AuditHistoryViewModel.toHistoryEntry(entry, fieldEncryptor, thirdParty::auditLabel)
         }
 
         val hasMoreToAdd = integrations.any { integration ->
@@ -182,12 +202,13 @@ class MainDashboardViewModel(
                 hasTokens = tokenStore.hasTokens(integration.id)
             )
             derived != IntegrationState.Active && derived != IntegrationState.Pending
-        }
+        } ||
+            thirdParty.pickerEntries().isNotEmpty()
 
         DashboardState(
             connectionStatus = connection,
             activeSessionCount = sessionCount,
-            integrations = items,
+            integrations = items + thirdPartyItems,
             recentActivity = recent,
             certBanner = certBanner,
             deliveryBanner = if (deliveryState == DeliveryActivation.NeedsSetup) {

@@ -63,7 +63,8 @@ import org.robolectric.annotation.GraphicsMode
  *   ForegroundNotifier          -> 01..05 foreground_*
  *   AuthRequestNotifier         -> 06 auth_request
  *   PerToolCallNotifier         -> 07 per_tool_call, 07a long tool name,
- *                                  07b other integration
+ *                                  07b other integration,
+ *                                  07c third-party provider (#851)
  *   SessionSummaryNotifier      -> 08 session_summary (multi-integration),
  *                                  08a one call / one integration,
  *                                  08b many calls / one integration
@@ -313,6 +314,49 @@ class NotificationScreenshotTest {
         notifier.onToolCallRecorded(
             sampleToolCallEvent().copy(
                 toolName = "query_heart_rate_variability_rolling_window_statistics"
+            )
+        )
+        lastPosted()
+    }
+
+    @Test
+    fun perToolCallThirdPartyLight() = captureLight(
+        "07c_per_tool_call_third_party",
+        "PerToolCallNotifier",
+        "Third-party provider (#851)",
+        postPerToolCallThirdParty()
+    )
+
+    @Test
+    fun perToolCallThirdPartyDark() = captureDark(
+        "07c_per_tool_call_third_party",
+        "PerToolCallNotifier",
+        "Third-party provider (#851)",
+        postPerToolCallThirdParty()
+    )
+
+    private fun postPerToolCallThirdParty(): Notification = runBlocking {
+        val notifier = PerToolCallNotifier(
+            context = context,
+            settingsProvider = FakeSettingsProvider(PostSessionMode.EACH_USAGE),
+            integrationDisplayNames = emptyMap(),
+            activityClass = DummyActivity::class.java,
+            idCounter = freshIdCounter(),
+            thirdPartyBody = { id ->
+                if (id ==
+                    "ext-0123456789ab"
+                ) {
+                    "Recipe Box \u00b7 Third-party, from F-Droid"
+                } else {
+                    null
+                }
+            }
+        )
+        notifier.onToolCallRecorded(
+            sampleToolCallEvent().copy(
+                providerId = "ext-0123456789ab",
+                toolName = "search_recipes",
+                clientLabel = "Claude"
             )
         )
         lastPosted()

@@ -128,7 +128,12 @@ data class AuditHistoryEntry(
      * entirely per the variant 7 design (#366) — a placeholder would collide
      * with the real `Unknown (#N)` labels produced by [UnknownClientLabeler].
      */
-    val clientLabel: String? = null
+    val clientLabel: String? = null,
+    /**
+     * Set for a call to a third-party provider (#851): the app's name, shown
+     * with the "Third-party" chip. Audit rows never show the install source.
+     */
+    val thirdPartyApp: String? = null
 )
 
 /**

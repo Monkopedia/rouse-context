@@ -14,6 +14,62 @@ Newest entries on top.
 
 ---
 
+## 2026-12-03 — Third-party MCP providers: picker section, enable screen, labels, Manage states (#851)
+
+**Decision:** Installed third-party MCP provider apps (#843) appear in Add
+Integration under "From other apps". Each opens an enable screen before
+anything is enabled; enabling pins the signing certificate and checks the relay
+blocklist, then setup continues exactly like a built-in's (cert provisioning,
+secret push, the integration's URL screen). Every surface labels a provider
+with an outlined "Third-party" chip and its app name: Home card (with install
+source), client approval, audit rows (no install source), audit detail (with
+install source), and per-call notifications (plain-text "Third-party"
+sub-text). Provider-supplied text is shown as the provider's claim ("<App>
+says: …"). The Manage page gets the provider header, an "Update needed" or
+"Blocked" card, the "Share your AI client's name with this app" toggle under
+Privacy, and Disable; a provider paused by a signing change shows only "Signing
+changed — review again" with "Leave paused" or "Disable". Built-in integrations
+get Rouse-styled glyph icons on Home, the picker and the Manage header.
+
+**Approved by:** the owner, in session on 2026-11-30: the mockups in PR #845 at
+its final commit 9fc61edb, plus the decisions recorded on #843 (2026-11-30):
+- identity is the verified install source ("from F-Droid", "from Google Play",
+  "sideloaded", "install source unknown"), never a developer name or website;
+- an install-source change with the same signing key keeps trusting the
+  provider and updates the label; a certificate change pauses it (disable, then
+  re-add);
+- audit rows show only the chip and app name; the source stays on cards and
+  the enable, Manage and detail screens;
+- an unsupported protocol version after enabling leaves the provider enabled
+  with an "Update needed" warning, and its tools return an error;
+- a provider may declare a response limit up to the global 4 MB cap, never above;
+- misbehaving details (#844) live on the existing Manage page.
+The "Blocked" state (relay blocklist, #852) was added to #851's scope from the
+#854 review, in the #845 style: greyed out in the picker with the list's reason
+text, flagged on the Home card and Manage page, and refused at enable.
+
+**Context:** #850 (merged in #856) added discovery, binding and routing for
+providers, enabled only through a debug-only adb receiver. #851 is the user's
+path.
+
+**Alternatives considered:** a separate review screen for signing changes (the
+mock's 8b is rendered in place on the provider's Manage route instead, so a
+notification's Manage deep link lands on it); a per-call approval for
+third-party tools (open item 1 on #845, not built: the client-approval screen
+gets attribution only).
+
+**Trade-off accepted:** deliberate deviations from the mocks, all listed in the
+PR: no "Misbehaving" badge, budget section or "cut off" audit marker yet (#844
+has no data; the Manage page keeps the slot); audit detail shows "Duration",
+not "Duration / size" (response size isn't recorded); per-call notifications
+omit the "<App> says: …" line (open item 2 on #845); the tool description on
+audit detail appears only once the provider's tools were listed in the current
+process; tool names in rows are the bare tool name, as for built-ins today.
+
+**Relevant:** #843, #844, #845 (9fc61edb), #850/#856, #851, #852/#854.
+
+---
+
 ## 2026-12-01 — Pause a few minutes before Android's dataSync limit, with a hybrid recovery
 
 **Decision:** Rouse keeps its own persisted accounting of `dataSync`

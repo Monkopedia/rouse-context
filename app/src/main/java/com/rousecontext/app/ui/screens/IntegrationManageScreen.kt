@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.History
@@ -36,6 +38,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.rousecontext.app.R
+import com.rousecontext.app.thirdparty.ThirdPartyCondition
+import com.rousecontext.app.thirdparty.ThirdPartyProvider
 import com.rousecontext.app.ui.components.ListDivider
 import com.rousecontext.app.ui.components.ListRow
 import com.rousecontext.app.ui.components.SectionHeader
@@ -65,8 +69,20 @@ data class IntegrationManageState(
     val status: IntegrationStatus = IntegrationStatus.ACTIVE,
     val url: String = "",
     val recentActivity: List<AuditHistoryEntry> = emptyList(),
-    val authorizedClients: List<AuthorizedClient> = emptyList()
-)
+    val authorizedClients: List<AuthorizedClient> = emptyList(),
+    /** Picks the built-in glyph in the header; empty shows no header. */
+    val integrationId: String = "",
+    /** Set for a third-party provider (#851). */
+    val thirdParty: ThirdPartyProvider? = null
+) {
+    /** A provider paused on a signing change shows only the review (#843). */
+    val needsSigningReview: Boolean
+        get() = thirdParty?.condition is ThirdPartyCondition.SigningChanged
+
+    /** Built-ins have a settings screen; a provider only if it declares one. */
+    val hasSettings: Boolean
+        get() = thirdParty == null || thirdParty.settingsActivity != null
+}
 
 /**
  * Content-only variant used inside the persistent Scaffold in AppNavigation.
@@ -82,10 +98,12 @@ fun IntegrationManageContent(
     onEntryClick: (Long) -> Unit = {},
     onSettings: () -> Unit = {},
     onDisable: () -> Unit = {},
-    onBack: () -> Unit = {}
+    onBack: () -> Unit = {},
+    onShareClientNameChange: (Boolean) -> Unit = {}
 ) {
+    val title = manageTitle(state)
     ConfigureNavBar(
-        title = state.integrationName,
+        title = title,
         showBackButton = true,
         showBottomBar = false,
         showTopBar = true,
@@ -95,29 +113,79 @@ fun IntegrationManageContent(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(state.integrationName)
+                Text(title)
                 Spacer(modifier = Modifier.weight(1f))
-                IconButton(onClick = onSettings) {
-                    Icon(
-                        imageVector = Icons.Default.Settings,
-                        contentDescription = stringResource(
-                            R.string.screen_integration_manage_settings_content_description
+                if (state.hasSettings && !state.needsSigningReview) {
+                    IconButton(onClick = onSettings) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = stringResource(
+                                R.string.screen_integration_manage_settings_content_description
+                            )
                         )
-                    )
+                    }
                 }
             }
         }
     )
 
-    IntegrationManageBody(
+    ManageOrReview(
         state = state,
         onAddClient = onAddClient,
         onViewAllActivity = onViewAllActivity,
         onViewAllClients = onViewAllClients,
         onRevokeClient = onRevokeClient,
         onEntryClick = onEntryClick,
-        onDisable = onDisable
+        onDisable = onDisable,
+        onBack = onBack,
+        onShareClientNameChange = onShareClientNameChange
     )
+}
+
+@Composable
+private fun manageTitle(state: IntegrationManageState): String = if (state.needsSigningReview) {
+    stringResource(R.string.third_party_review_title, state.integrationName)
+} else {
+    state.integrationName
+}
+
+@Composable
+@Suppress("LongParameterList")
+private fun ManageOrReview(
+    state: IntegrationManageState,
+    onAddClient: () -> Unit,
+    onViewAllActivity: () -> Unit,
+    onViewAllClients: () -> Unit,
+    onRevokeClient: (String) -> Unit,
+    onEntryClick: (Long) -> Unit,
+    onDisable: () -> Unit,
+    onBack: () -> Unit,
+    onShareClientNameChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val provider = state.thirdParty
+    val condition = provider?.condition
+    if (provider != null && condition is ThirdPartyCondition.SigningChanged) {
+        ThirdPartySigningReview(
+            provider = provider,
+            condition = condition,
+            onLeavePaused = onBack,
+            onDisable = onDisable,
+            modifier = modifier
+        )
+    } else {
+        IntegrationManageBody(
+            state = state,
+            onAddClient = onAddClient,
+            onViewAllActivity = onViewAllActivity,
+            onViewAllClients = onViewAllClients,
+            onRevokeClient = onRevokeClient,
+            onEntryClick = onEntryClick,
+            onDisable = onDisable,
+            onShareClientNameChange = onShareClientNameChange,
+            modifier = modifier
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -131,13 +199,14 @@ fun IntegrationManageScreen(
     onEntryClick: (Long) -> Unit = {},
     onSettings: () -> Unit = {},
     onDisable: () -> Unit = {},
-    onBack: () -> Unit = {}
+    onBack: () -> Unit = {},
+    onShareClientNameChange: (Boolean) -> Unit = {}
 ) {
     Scaffold(
         topBar = {
             TopAppBar(
                 colors = appBarColors(),
-                title = { Text(state.integrationName) },
+                title = { Text(manageTitle(state)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
@@ -147,19 +216,21 @@ fun IntegrationManageScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = onSettings) {
-                        Icon(
-                            Icons.Default.Settings,
-                            contentDescription = stringResource(
-                                R.string.screen_integration_manage_settings_content_description
+                    if (state.hasSettings && !state.needsSigningReview) {
+                        IconButton(onClick = onSettings) {
+                            Icon(
+                                Icons.Default.Settings,
+                                contentDescription = stringResource(
+                                    R.string.screen_integration_manage_settings_content_description
+                                )
                             )
-                        )
+                        }
                     }
                 }
             )
         }
     ) { padding ->
-        IntegrationManageBody(
+        ManageOrReview(
             state = state,
             onAddClient = onAddClient,
             onViewAllActivity = onViewAllActivity,
@@ -167,6 +238,8 @@ fun IntegrationManageScreen(
             onRevokeClient = onRevokeClient,
             onEntryClick = onEntryClick,
             onDisable = onDisable,
+            onBack = onBack,
+            onShareClientNameChange = onShareClientNameChange,
             modifier = Modifier.padding(padding)
         )
     }
@@ -181,6 +254,7 @@ private fun IntegrationManageBody(
     onRevokeClient: (String) -> Unit = {},
     onEntryClick: (Long) -> Unit = {},
     onDisable: () -> Unit = {},
+    onShareClientNameChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val maxVisibleClients = 4
@@ -191,120 +265,23 @@ private fun IntegrationManageBody(
             .fillMaxSize()
             .padding(horizontal = dimensionResource(R.dimen.spacing_lg))
     ) {
-        Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_md)))
-
-        // -- Authorized Clients (top) --
-        SectionHeader(stringResource(R.string.screen_integration_manage_authorized_clients))
-
-        if (state.authorizedClients.isEmpty()) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(dimensionResource(R.dimen.spacing_xl)),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.People,
-                        contentDescription = null,
-                        modifier = Modifier.size(dimensionResource(R.dimen.spacing_xxl)),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_sm)))
-                    Text(
-                        text = stringResource(
-                            R.string.screen_integration_manage_waiting_title
-                        ),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_xs)))
-                    Text(
-                        text = stringResource(
-                            R.string.screen_integration_manage_waiting_subtitle
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            }
-        } else {
-            val visibleClients = state.authorizedClients.take(maxVisibleClients)
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column {
-                    visibleClients.forEachIndexed { index, client ->
-                        ListRow {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    client.name,
-                                    style = MaterialTheme.typography.bodyLarge
-                                )
-                                Text(
-                                    stringResource(
-                                        R.string.screen_integration_manage_client_meta,
-                                        client.authorizedDate,
-                                        client.lastUsed
-                                    ),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            TextButton(
-                                onClick = { onRevokeClient(client.clientId) }
-                            ) {
-                                Text(
-                                    stringResource(R.string.screen_integration_manage_revoke),
-                                    color = MaterialTheme.colorScheme.error
-                                )
-                            }
-                        }
-                        if (index < visibleClients.lastIndex) {
-                            ListDivider()
-                        }
-                    }
-                }
-            }
-        }
-
-        // View all / Add Client row
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = if (state.authorizedClients.size > maxVisibleClients) {
-                Arrangement.SpaceBetween
-            } else {
-                Arrangement.End
-            }
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
         ) {
-            if (state.authorizedClients.size > maxVisibleClients) {
-                TextButton(onClick = onViewAllClients) {
-                    Text(
-                        stringResource(
-                            R.string.screen_integration_manage_view_all_count,
-                            state.authorizedClients.size
-                        )
-                    )
-                }
-            }
-            TextButton(onClick = onAddClient) {
-                Icon(
-                    imageVector = Icons.Default.PersonAdd,
-                    contentDescription = null,
-                    modifier = Modifier.size(dimensionResource(R.dimen.spacing_lg))
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(stringResource(R.string.screen_integration_manage_add_client))
-            }
-        }
+            Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_md)))
 
-        Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_sm)))
+            ManageHeader(state)
 
-        // -- Recent Activity --
-        if (state.status != IntegrationStatus.PENDING) {
-            SectionHeader(stringResource(R.string.screen_integration_manage_recent_activity))
+            // #844's misbehaving details (budget section) go here, on this page,
+            // for built-ins and third-party alike, once integration-health data
+            // exists. Nothing measures it yet, so the slot is empty.
 
-            if (state.recentActivity.isEmpty()) {
+            // -- Authorized Clients (top) --
+            SectionHeader(stringResource(R.string.screen_integration_manage_authorized_clients))
+
+            if (state.authorizedClients.isEmpty()) {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier
@@ -313,7 +290,7 @@ private fun IntegrationManageBody(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Icon(
-                            imageVector = Icons.Default.History,
+                            imageVector = Icons.Default.People,
                             contentDescription = null,
                             modifier = Modifier.size(dimensionResource(R.dimen.spacing_xxl)),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
@@ -321,41 +298,165 @@ private fun IntegrationManageBody(
                         Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_sm)))
                         Text(
                             text = stringResource(
-                                R.string.screen_integration_manage_no_recent_activity
+                                R.string.screen_integration_manage_waiting_title
                             ),
                             style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_xs)))
+                        Text(
+                            text = stringResource(
+                                R.string.screen_integration_manage_waiting_subtitle
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
                         )
                     }
                 }
             } else {
-                val visibleActivity = state.recentActivity.take(maxVisibleActivity)
+                val visibleClients = state.authorizedClients.take(maxVisibleClients)
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column {
-                        visibleActivity.forEachIndexed { index, entry ->
-                            ToolCallRow(
-                                entry = entry,
-                                onClick = { onEntryClick(entry.id) }
-                            )
-                            if (index < visibleActivity.lastIndex) {
+                        visibleClients.forEachIndexed { index, client ->
+                            ListRow {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        client.name,
+                                        style = MaterialTheme.typography.bodyLarge
+                                    )
+                                    Text(
+                                        stringResource(
+                                            R.string.screen_integration_manage_client_meta,
+                                            client.authorizedDate,
+                                            client.lastUsed
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { onRevokeClient(client.clientId) }
+                                ) {
+                                    Text(
+                                        stringResource(R.string.screen_integration_manage_revoke),
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                            if (index < visibleClients.lastIndex) {
                                 ListDivider()
                             }
                         }
                     }
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    TextButton(onClick = onViewAllActivity) {
-                        Text(stringResource(R.string.screen_integration_manage_view_all))
+            }
+
+            // View all / Add Client row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = if (state.authorizedClients.size > maxVisibleClients) {
+                    Arrangement.SpaceBetween
+                } else {
+                    Arrangement.End
+                }
+            ) {
+                if (state.authorizedClients.size > maxVisibleClients) {
+                    TextButton(onClick = onViewAllClients) {
+                        Text(
+                            stringResource(
+                                R.string.screen_integration_manage_view_all_count,
+                                state.authorizedClients.size
+                            )
+                        )
+                    }
+                }
+                TextButton(onClick = onAddClient) {
+                    Icon(
+                        imageVector = Icons.Default.PersonAdd,
+                        contentDescription = null,
+                        modifier = Modifier.size(dimensionResource(R.dimen.spacing_lg))
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.screen_integration_manage_add_client))
+                }
+            }
+
+            Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_sm)))
+
+            // -- Recent Activity --
+            if (state.status != IntegrationStatus.PENDING) {
+                SectionHeader(stringResource(R.string.screen_integration_manage_recent_activity))
+
+                if (state.recentActivity.isEmpty()) {
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(dimensionResource(R.dimen.spacing_xl)),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.History,
+                                contentDescription = null,
+                                modifier = Modifier.size(dimensionResource(R.dimen.spacing_xxl)),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(
+                                modifier = Modifier.height(dimensionResource(R.dimen.spacing_sm))
+                            )
+                            Text(
+                                text = stringResource(
+                                    R.string.screen_integration_manage_no_recent_activity
+                                ),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                } else {
+                    val visibleActivity = state.recentActivity.take(maxVisibleActivity)
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column {
+                            visibleActivity.forEachIndexed { index, entry ->
+                                ToolCallRow(
+                                    entry = entry,
+                                    onClick = { onEntryClick(entry.id) }
+                                )
+                                if (index < visibleActivity.lastIndex) {
+                                    ListDivider()
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(onClick = onViewAllActivity) {
+                            Text(stringResource(R.string.screen_integration_manage_view_all))
+                        }
                     }
                 }
             }
+
+            state.thirdParty?.let { provider ->
+                Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_sm)))
+                SectionHeader(stringResource(R.string.third_party_manage_privacy))
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    ShareClientNameToggle(
+                        appName = provider.app.name,
+                        checked = provider.shareClientName,
+                        onCheckedChange = onShareClientNameChange
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_md)))
         }
 
-        Spacer(modifier = Modifier.weight(1f))
+        Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_sm)))
 
         // Disable button (solid, error colored)
         androidx.compose.material3.Button(

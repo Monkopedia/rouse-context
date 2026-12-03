@@ -233,9 +233,18 @@ A provider learns who is calling only through one namespaced `_meta` key on ever
 - `client_name` is the client's registered display name. It is present **only** if the user allowed it for this provider. That toggle is on the enable screen (#851), it is stored in the record, and it defaults to off.
 - Nothing else is passed: no bearer token, refresh token, URL, URL secret, hostname or Rouse client id. The client's own `_meta` on the request is not forwarded, so a client cannot impersonate this key.
 
-### Debug-only enabling (until #851)
+### User interface (#851)
 
-`DebugProviderReceiver` exists in debug builds only. It requires `android.permission.DUMP`, which the adb shell holds and apps cannot.
+The screens follow the mockups approved on #845 (final commit 9fc61edb); the decision is logged in `docs/ux-decisions.md`.
+
+- **Add Integration** lists installed providers under "From other apps", each with its launcher icon, name, the "Third-party" chip and its install source ("from F-Droid", "from Google Play", "sideloaded" or "install source unknown", from `PackageManager.getInstallSourceInfo`). A provider whose declared protocol is unsupported is greyed out with "Needs an update"; one on the relay blocklist is greyed out as blocked, with the list's reason when it has one.
+- **Enable screen** shows the install source, package, short signing-certificate fingerprint, the "separate app, not part of Rouse Context" statement, the declared response limit (never above 4 MB), what the provider says it does, and the "Share your AI client's name with this app" toggle (off). Enable calls `ExternalProviderManager.enable`, which pins the certificate and checks the blocklist; setup then continues like a built-in's (cert provisioning, secret push, URL screen).
+- **Labels:** the chip and app name on the Home card (with install source), the client-approval screen, audit rows (no install source) and audit detail (with install source and "<App> says: …" for the tool's description, when this process has listed the provider's tools). Per-call notifications carry the plain-text "Third-party" sub-text and "<App> · Third-party, <source>" as their body.
+- **Manage page:** the header with icon, chip and source; "Update needed" (still enabled, its tools return an error) or "Blocked" cards; the client-name toggle under Privacy; Disable. A provider paused on a signing change shows only the "Signing changed — review again" review, with "Leave paused" or "Disable".
+
+### Debug-only enabling from adb
+
+`DebugProviderReceiver` exists in debug builds only. The enable screen is the user's path; the receiver stays for scripted on-device tests and for `list`, which reports state the UI doesn't show. It requires `android.permission.DUMP`, which the adb shell holds and apps cannot.
 
 ```
 adb shell am broadcast -a com.rousecontext.debug.PROVIDERS --es op enable \

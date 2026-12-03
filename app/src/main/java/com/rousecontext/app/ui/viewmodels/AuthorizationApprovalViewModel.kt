@@ -3,6 +3,7 @@ package com.rousecontext.app.ui.viewmodels
 import android.app.NotificationManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.rousecontext.app.thirdparty.ThirdPartyDirectory
 import com.rousecontext.app.ui.screens.AuthorizationApprovalItem
 import com.rousecontext.app.ui.screens.AuthorizationApprovalUiState
 import com.rousecontext.mcp.core.AuthorizationCodeManager
@@ -31,7 +32,9 @@ import kotlinx.coroutines.flow.stateIn
 class AuthorizationApprovalViewModel(
     private val authorizationCodeManager: AuthorizationCodeManager,
     private val deviceCodeManager: DeviceCodeManager,
-    private val notificationManager: NotificationManager
+    private val notificationManager: NotificationManager,
+    /** Labels requests for a third-party provider's integration (#851). */
+    private val thirdParty: ThirdPartyDirectory = ThirdPartyDirectory.None
 ) : ViewModel() {
 
     /**
@@ -111,11 +114,14 @@ class AuthorizationApprovalViewModel(
         createdAt = createdAt
     )
 
-    private fun PendingAuthRequest.toUiItem(): AuthorizationApprovalItem =
-        AuthorizationApprovalItem(
+    private fun PendingAuthRequest.toUiItem(): AuthorizationApprovalItem {
+        val app = thirdParty.app(integration)
+        return AuthorizationApprovalItem(
             displayCode = displayCode,
-            integration = integration
+            integration = app?.name ?: integration,
+            thirdParty = app
         )
+    }
 
     /**
      * Cancel all auth request notifications. The notifier uses incrementing IDs

@@ -49,8 +49,9 @@
         </receiver>
         <!--
           Debug-only: enable/disable/list third-party MCP providers (#850)
-          until the enable screen lands (#851). Requires DUMP, which the adb
-          shell holds and apps cannot. See DebugProviderReceiver.
+          from adb, for scripted device tests (the user path is the #851
+          enable screen). Requires DUMP, which the adb shell holds and apps
+          cannot. See DebugProviderReceiver.
         -->
         <receiver
             android:name=".debug.DebugProviderReceiver"

@@ -12,6 +12,7 @@ import androidx.navigation.NavType
 import androidx.navigation.compose.composable
 import androidx.navigation.navArgument
 import com.rousecontext.app.R
+import com.rousecontext.app.thirdparty.ThirdPartyDirectory
 import com.rousecontext.app.ui.navigation.ConfigureNavBar
 import com.rousecontext.app.ui.navigation.Routes
 import com.rousecontext.app.ui.screens.AuditDetailContent
@@ -39,6 +40,7 @@ fun NavGraphBuilder.auditDetailDestination(navController: NavController) {
             ?.getLong("entryId") ?: return@composable
         val auditDao: AuditDao = koinInject()
         val fieldEncryptor: FieldEncryptor = koinInject()
+        val thirdParty: ThirdPartyDirectory = koinInject()
         var detailState by remember {
             mutableStateOf<AuditDetailUiState>(AuditDetailUiState.Loading)
         }
@@ -56,7 +58,12 @@ fun NavGraphBuilder.auditDetailDestination(navController: NavController) {
                         // rotation, corrupt row, etc.) render nothing instead
                         // of leaking the encrypted blob into the detail UI.
                         argumentsJson = fieldEncryptor.decrypt(entry.argumentsJson),
-                        resultJson = fieldEncryptor.decrypt(entry.resultJson)
+                        resultJson = fieldEncryptor.decrypt(entry.resultJson),
+                        thirdParty = thirdParty.app(entry.provider),
+                        toolDescription = thirdParty.toolDescription(
+                            entry.provider,
+                            entry.toolName
+                        )
                     )
                 )
             } else {
