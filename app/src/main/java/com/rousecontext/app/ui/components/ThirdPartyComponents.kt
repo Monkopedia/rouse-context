@@ -51,7 +51,6 @@ import com.rousecontext.app.ui.theme.LocalExtendedColors
 
 private val CHIP_CORNER = 10.dp
 
-/** The "Third-party" label used on every surface: outlined, with a puzzle piece. */
 /** The text of a [ThirdPartyLabel]: the app's name, or "Removed app" (#875, #880). */
 @Composable
 fun ThirdPartyLabel.text(): String = when (this) {
@@ -59,6 +58,7 @@ fun ThirdPartyLabel.text(): String = when (this) {
     ThirdPartyLabel.Removed -> stringResource(R.string.third_party_removed_app)
 }
 
+/** The "Third-party" label used on every surface: outlined, with a puzzle piece. */
 @Composable
 fun ThirdPartyChip(modifier: Modifier = Modifier) {
     val fg = MaterialTheme.colorScheme.onSurfaceVariant
