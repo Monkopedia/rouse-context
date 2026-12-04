@@ -5,9 +5,11 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.test.core.app.ApplicationProvider
 import com.rousecontext.mcp.core.ProviderRegistry
+import com.rousecontext.tunnel.TlsStack
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import javax.net.ssl.SSLContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -62,9 +64,14 @@ class WakeDispatcherBudgetTest {
         return DataSyncBudget(store, clock, limitMs = LIMIT, marginMs = MARGIN)
     }
 
-    private fun dispatcher(budget: DataSyncBudget, fgsType: Int) = WakeDispatcher(
+    private fun dispatcher(
+        budget: DataSyncBudget,
+        fgsType: Int,
+        tlsStack: TlsStack = TlsStack { SSLContext.getDefault().provider }
+    ) = WakeDispatcher(
         context = app,
         providerRegistry = registry,
+        tlsStack = tlsStack,
         budget = budget,
         fgsTypeSelector = { fgsType },
         onBudgetExhausted = { pausedNotices++ }
@@ -99,6 +106,19 @@ class WakeDispatcherBudgetTest {
     fun `specialUse is not subject to the budget`() {
         dispatcher(budget(usedMs = LIMIT), SPECIAL_USE).dispatch(mapOf("type" to "wake"))
         assertNotNull(shadowOf(app).nextStartedService)
+        assertEquals(0, pausedNotices)
+    }
+
+    @Test
+    fun `wake while the TLS stack is down starts nothing (#865 fail closed)`() {
+        val broken = TlsStack { throw UnsatisfiedLinkError("simulated: no libconscrypt_jni.so") }
+
+        dispatcher(budget(usedMs = 0L), DATA_SYNC, broken).dispatch(mapOf("type" to "wake"))
+
+        assertNull(
+            "the tunnel service must not start without the bundled TLS stack",
+            shadowOf(app).nextStartedService
+        )
         assertEquals(0, pausedNotices)
     }
 

@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.google.firebase.messaging.RemoteMessage
 import com.rousecontext.mcp.core.McpServerProvider
 import com.rousecontext.mcp.core.ProviderRegistry
+import com.rousecontext.tunnel.TlsStack
 import com.rousecontext.work.AndroidDataSyncBudgetClock
 import com.rousecontext.work.DataSyncBudget
 import com.rousecontext.work.FcmTokenRegistrar
@@ -15,6 +16,7 @@ import com.rousecontext.work.TunnelForegroundService
 import io.mockk.mockk
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
@@ -57,6 +59,7 @@ class FcmReceiverTest {
             modules(
                 module {
                     single<ProviderRegistry> { fakeRegistry }
+                    single { TlsStack { SSLContext.getDefault().provider } }
                     // FcmReceiver also injects FcmTokenRegistrar but only uses
                     // it inside onNewToken, which these tests don't exercise.
                     single { mockk<FcmTokenRegistrar>(relaxed = true) }

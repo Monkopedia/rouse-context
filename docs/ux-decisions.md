@@ -14,6 +14,70 @@ Newest entries on top.
 
 ---
 
+## 2026-12-03 — Fail closed with a dashboard banner if the bundled TLS stack won't load
+
+**Decision:** Rouse runs every TLS connection it owns on a bundled Conscrypt
+(post-quantum X25519MLKEM768 on both legs, #865). If that library fails to load
+on a device, Rouse does not fall back to the platform's classical TLS. It makes
+no relay connection (WebSocket or REST), ignores wake and renew pushes, does not
+start the tunnel service, and refuses any inbound AI-client session. The Home
+dashboard shows one error banner at the top: "Secure connections unavailable.
+Rouse couldn't load its encryption library on this device, so it won't connect
+to AI clients. Restarting or updating the app may fix this."
+
+**Approved by:** the fail-closed policy is Jason's decision, in session,
+2026-12-03 (recorded on #865, "Decisions" comment): "if conscrypt won't load
+then error out and don't do anything I think, falling back is not good." That
+is: refuse to connect or accept, with no fallback, and show a clear error.
+
+**Delegated decisions (made in implementation, overridable):** how that clear
+error is surfaced was left to the implementer; each of these can be changed
+without revisiting the policy above.
+- *One Home banner, no button.* A single informational card at the top of the
+  dashboard (above the cert banner), styled like the terminal certificate
+  banner (error container, error icon). No action, no new screen or
+  navigation: nothing in the app can repair a missing native library.
+- *Pushes are dropped silently.* Wake and renew pushes are ignored and the
+  tunnel service is not started; no notification is posted.
+- *No onboarding-specific surface.* On an affected device onboarding fails at
+  its first relay call through the existing onboarding error state.
+- *Integration rows unchanged.* Integrations keep their normal "Active"/
+  "Pending" labels; the banner is the only indicator.
+- *Copy: "Restarting or updating the app may fix this."* (reviewer decision on
+  PR #869, recorded as delegated) rather than "Reinstalling": on Android a
+  reinstall usually means uninstall + install, which wipes the device identity
+  and integrations, while an in-place update re-extracts the native libraries
+  and keeps data.
+
+**Context:** #865 bundles Conscrypt so the end-to-end session that carries
+health and notification data can negotiate X25519MLKEM768 (Claude's connector
+was measured offering it). The native library can, rarely, fail to load (an
+OEM loader quirk, a broken sideload). The design's original recommendation was
+a silent classical fallback; the owner rejected it.
+
+**Alternatives considered:**
+- *Silent fallback to platform TLS, logged* (the design's recommendation):
+  always works, but quietly drops the post-quantum guarantee the feature exists
+  for. Rejected by the owner.
+- *Fallback with a warning banner:* same downgrade, merely visible. Rejected
+  with the above.
+- *A dedicated error screen or a repair flow:* nothing in the app can repair a
+  missing native library, so a flow would have nothing to offer beyond the
+  message.
+
+**Trade-off accepted:** on an affected device Rouse is fully offline instead of
+working classically. We trade availability on rare broken installs for never
+running the private leg without post-quantum key exchange. The banner is the
+only signal; there is no notification, since nothing runs in the background to
+post one.
+
+**Relevant:** #865 (design, measurement, decisions), PR #869 (implementation and
+review), #864/#867 (ALPN below API 29; the bundled Conscrypt sets ALPN on every
+level), screenshot goldens
+`app/screenshots/13d_dashboard_tls_unavailable_{light,dark}.png`.
+
+---
+
 ## 2026-12-03 — Third-party MCP providers: picker section, enable screen, labels, Manage states (#851)
 
 **Decision:** Installed third-party MCP provider apps (#843) appear in Add

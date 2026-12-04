@@ -19,6 +19,7 @@ import com.rousecontext.app.ui.screens.DeliveryPendingBanner
 import com.rousecontext.app.ui.screens.IntegrationItem
 import com.rousecontext.app.ui.screens.IntegrationStatus
 import com.rousecontext.app.ui.screens.NotificationBanner
+import com.rousecontext.app.ui.screens.SecureTlsUnavailableBanner
 import com.rousecontext.app.ui.screens.SpuriousWakeBanner
 import com.rousecontext.mcp.core.TokenStore
 import com.rousecontext.notifications.FieldEncryptor
@@ -91,6 +92,14 @@ class MainDashboardViewModel(
      */
     private val deliveryWakeSupported: Boolean = false,
     /**
+     * Whether the bundled TLS stack loaded (#865). Fixed for the process: a
+     * native library that failed to load does not come back. `false` shows
+     * [SecureTlsUnavailableBanner]; Rouse is then refusing every connection.
+     * A flow so production can resolve it off the main thread: the first read
+     * loads Conscrypt's native library.
+     */
+    secureTlsAvailable: Flow<Boolean> = flowOf(true),
+    /**
      * Ticker driving the rolling-24h "Recent Activity" cutoff. Each emission
      * is a fresh wall-clock timestamp that `flatMapLatest` uses to restart
      * the DAO query with a moved-forward lower bound. Fixes #370: the
@@ -141,8 +150,8 @@ class MainDashboardViewModel(
         spuriousWakesFlowStarted,
         deliveryActivationStarted,
         batteryExemptStarted,
-        thirdParty.changes.onStart { emit(Unit) }
-    ) { inputs, spurious, deliveryState, batteryExempt, _ ->
+        combine(thirdParty.changes.onStart { emit(Unit) }, secureTlsAvailable) { _, tls -> tls }
+    ) { inputs, spurious, deliveryState, batteryExempt, secureTlsAvailable ->
         val tunnelState = inputs.tunnelState
         val recentEntries = inputs.recentEntries
         val certBanner = inputs.certBanner
@@ -211,6 +220,11 @@ class MainDashboardViewModel(
             integrations = items + thirdPartyItems,
             recentActivity = recent,
             certBanner = certBanner,
+            secureTlsUnavailableBanner = if (secureTlsAvailable) {
+                null
+            } else {
+                SecureTlsUnavailableBanner
+            },
             deliveryBanner = if (deliveryState == DeliveryActivation.NeedsSetup) {
                 DeliveryBanner
             } else {

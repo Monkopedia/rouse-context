@@ -295,6 +295,8 @@
     <string name="screen_dashboard_cert_terminal_subtitle">The device can\'t re-establish a secure connection.</string>
     <string name="screen_dashboard_cert_terminal_key_gen">Keystore error: a new key could not be generated.</string>
     <string name="screen_dashboard_cert_terminal_cn_mismatch">The relay returned an unexpected certificate.</string>
+    <string name="screen_dashboard_tls_unavailable_title">Secure connections unavailable</string>
+    <string name="screen_dashboard_tls_unavailable_subtitle">Rouse couldn\'t load its encryption library on this device, so it won\'t connect to AI clients. Restarting or updating the app may fix this.</string>
     <string name="screen_dashboard_empty_integrations_title">No integrations enabled yet.</string>
     <string name="screen_dashboard_empty_integrations_subtitle">Connect AI assistants to your phone\'s data.</string>
     <string name="screen_dashboard_empty_add_first">Add your first</string>

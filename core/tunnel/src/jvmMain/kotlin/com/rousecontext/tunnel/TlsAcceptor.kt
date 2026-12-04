@@ -1,11 +1,5 @@
 package com.rousecontext.tunnel
 
-import java.security.KeyFactory
-import java.security.KeyStore
-import java.security.cert.CertificateFactory
-import java.security.cert.X509Certificate
-import java.security.spec.PKCS8EncodedKeySpec
-import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLEngineResult
@@ -143,7 +137,14 @@ class TlsAcceptor(
      * Android API level, `null` off Android. Picks how ALPN is advertised
      * (#864); defaults to the running platform's, tests pass one directly.
      */
-    private val sdkInt: Int? = AndroidSdk.current
+    private val sdkInt: Int? = AndroidSdk.current,
+    /**
+     * The bundled TLS provider's ALPN setter. Production passes
+     * `Conscrypt.setApplicationProtocols`, which works on every API level, so
+     * no version branch is taken (#865). `null` (tests, plain JVM) falls back
+     * to [ServerAlpn]'s standard-API path.
+     */
+    private val bundledAlpn: ((SSLEngine, Array<String>) -> Unit)? = null
 ) {
     /**
      * Result of a successful TLS accept: suspend-native plaintext I/O.
@@ -433,118 +434,26 @@ class TlsAcceptor(
     }
 
     /**
-     * Build the server-side [SSLEngine], advertising HTTP/1.1 via ALPN where
-     * the platform allows it. On Android 24-25 (and 26-28 if the platform
-     * Conscrypt hook is unreachable) no ALPN is sent; clients then default to
-     * HTTP/1.1. See [ServerAlpn] (#864).
+     * Build the server-side [SSLEngine], advertising HTTP/1.1 via ALPN. With
+     * the app's bundled-Conscrypt hook that works on every API level; without
+     * it, Android 24-28 sends no ALPN and clients default to HTTP/1.1. See
+     * [ServerAlpn] (#864, #865).
      */
     private fun createServerEngine(): SSLEngine {
         val engine = sslContext.createSSLEngine()
         engine.useClientMode = false
-        ServerAlpn.advertise(engine, arrayOf("http/1.1"), sdkInt)
+        ServerAlpn.advertise(engine, arrayOf(HTTP_1_1), sdkInt, bundledAlpn)
         return engine
     }
 
     companion object {
+        /** The one application protocol the device's MCP endpoint speaks. */
+        const val HTTP_1_1 = "http/1.1"
+
         /**
          * Create a [TlsAcceptor] from a JVM [SSLContext].
          */
         fun create(sslContext: SSLContext): TlsAcceptor = TlsAcceptor(sslContext)
-
-        /**
-         * Create a [TlsAcceptor] from certificate and private key DER bytes.
-         */
-        fun fromCertAndKey(
-            certDer: ByteArray,
-            keyDer: ByteArray,
-            keyAlgorithm: String = "RSA"
-        ): TlsAcceptor {
-            val certFactory = CertificateFactory.getInstance("X.509")
-            val cert = certFactory.generateCertificate(certDer.inputStream()) as X509Certificate
-
-            val keyFactory = KeyFactory.getInstance(keyAlgorithm)
-            val privateKey = keyFactory.generatePrivate(PKCS8EncodedKeySpec(keyDer))
-
-            val keyStore = KeyStore.getInstance(KeyStore.getDefaultType())
-            keyStore.load(null, null)
-            keyStore.setKeyEntry("device", privateKey, charArrayOf(), arrayOf(cert))
-
-            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
-            kmf.init(keyStore, charArrayOf())
-
-            val sslContext = SSLContext.getInstance("TLS")
-            sslContext.init(kmf.keyManagers, null, null)
-
-            return TlsAcceptor(sslContext)
-        }
-
-        /**
-         * Create a [TlsAcceptor] from PEM-encoded certificate chain and private key.
-         *
-         * @param certPem PEM-encoded certificate chain (may contain multiple certs)
-         * @param keyPem PEM-encoded PKCS#8 private key
-         */
-        fun fromPem(certPem: String, keyPem: String): TlsAcceptor {
-            val certFactory = CertificateFactory.getInstance("X.509")
-            val certs = parsePemCertificates(certFactory, certPem)
-            require(certs.isNotEmpty()) { "No certificates found in PEM" }
-
-            val privateKey = parsePemPrivateKey(keyPem)
-
-            val keyStore = KeyStore.getInstance(KeyStore.getDefaultType())
-            keyStore.load(null, null)
-            keyStore.setKeyEntry(
-                "device",
-                privateKey,
-                charArrayOf(),
-                certs.toTypedArray()
-            )
-
-            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
-            kmf.init(keyStore, charArrayOf())
-
-            val sslContext = SSLContext.getInstance("TLS")
-            sslContext.init(kmf.keyManagers, null, null)
-
-            return TlsAcceptor(sslContext)
-        }
-
-        private fun parsePemCertificates(
-            factory: CertificateFactory,
-            pem: String
-        ): List<X509Certificate> {
-            val regex = Regex(
-                "-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----",
-                RegexOption.DOT_MATCHES_ALL
-            )
-            return regex.findAll(pem).map { match ->
-                val base64 = match.groupValues[1].replace("\\s".toRegex(), "")
-                val der = java.util.Base64.getDecoder().decode(base64)
-                factory.generateCertificate(der.inputStream()) as X509Certificate
-            }.toList()
-        }
-
-        private fun parsePemPrivateKey(pem: String): java.security.PrivateKey {
-            // Support PKCS#8 ("PRIVATE KEY") and EC/RSA-specific headers
-            val pattern =
-                "-----BEGIN (?:RSA |EC )?PRIVATE KEY-----" +
-                    "(.+?)" +
-                    "-----END (?:RSA |EC )?PRIVATE KEY-----"
-            val regex = Regex(pattern, RegexOption.DOT_MATCHES_ALL)
-            val match = regex.find(pem)
-                ?: throw IllegalArgumentException("No private key found in PEM")
-            val base64 = match.groupValues[1].replace("\\s".toRegex(), "")
-            val keyBytes = java.util.Base64.getDecoder().decode(base64)
-
-            // Try EC first (our ACME keys are EC P-256), then RSA
-            return try {
-                val keyFactory = KeyFactory.getInstance("EC")
-                keyFactory.generatePrivate(PKCS8EncodedKeySpec(keyBytes))
-            } catch (_: Exception) {
-                val keyFactory = KeyFactory.getInstance("RSA")
-                keyFactory.generatePrivate(PKCS8EncodedKeySpec(keyBytes))
-            }
-        }
     }
 }
 
@@ -923,10 +832,10 @@ private class SuspendTlsSession(
      *    whenever the session is 1.2.
      *
      *    TLS 1.2 is in scope because nothing pins this acceptor to 1.3.
-     *    `fromCertAndKey` and `fromPem` build `SSLContext.getInstance("TLS")`
-     *    and `createServerEngine` sets only `useClientMode` and
-     *    `applicationProtocols`, so the enabled set is the platform default --
-     *    measured as `[TLSv1.3, TLSv1.2]` on this JDK. A TLS-1.2-only peer
+     *    `createServerEngine` sets only `useClientMode` and
+     *    `applicationProtocols`, so the enabled set is the provider default --
+     *    measured as `[TLSv1.3, TLSv1.2]` on this JDK (and Conscrypt also
+     *    enables both). A TLS-1.2-only peer
      *    reaches the second row above against the acceptor exactly as it ships.
      *
      *    Two corrections follow. **#664 under-claims itself**: on TLS 1.2 the

@@ -14,6 +14,7 @@ import com.rousecontext.app.MainActivity
 import com.rousecontext.app.McpUrlProvider
 import com.rousecontext.app.auth.DeviceCredentialProvider
 import com.rousecontext.app.cert.AndroidKeystoreDeviceKeyManager
+import com.rousecontext.app.cert.BundledConscrypt
 import com.rousecontext.app.cert.FileCertificateStore
 import com.rousecontext.app.cert.FileMtlsCertSource
 import com.rousecontext.app.cert.LazyWebSocketFactory
@@ -110,6 +111,8 @@ import com.rousecontext.tunnel.OnboardingFlow
 import com.rousecontext.tunnel.ProviderBlocklist
 import com.rousecontext.tunnel.RelayApiClient
 import com.rousecontext.tunnel.SelfCertVerifier
+import com.rousecontext.tunnel.TlsAcceptor
+import com.rousecontext.tunnel.TlsStack
 import com.rousecontext.tunnel.TunnelClient
 import com.rousecontext.tunnel.TunnelClientImpl
 import com.rousecontext.tunnel.createMtlsRelayHttpClient
@@ -142,6 +145,8 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.module.dsl.singleOf
@@ -254,6 +259,13 @@ val appModule = module {
     // `google` flavor additionally binds AnonymousAuthClient / DeviceAuthTokenProvider
     // which its DeviceCredentialProvider wraps. Issues #461 / #462.
 
+    // --- TLS (#865) ---
+    // The bundled Conscrypt every Rouse-owned SSLContext comes from: the relay
+    // WebSocket and REST (leg A) and the end-to-end session server (leg B).
+    // Fails closed: if the native library does not load, nothing connects or
+    // accepts, and the dashboard says so.
+    single<TlsStack> { BundledConscrypt.newStack() }
+
     // --- Onboarding ---
     single { CsrGenerator() }
     single {
@@ -268,7 +280,7 @@ val appModule = module {
         // `/renew`) without a rebuild.
         val httpScheme = if (BuildConfig.RELAY_SCHEME == "wss") "https" else "http"
         val certSource = FileMtlsCertSource(androidContext(), get<DeviceKeyManager>())
-        val httpClient = createMtlsRelayHttpClient(certSource)
+        val httpClient = createMtlsRelayHttpClient(certSource, tlsStack = get())
         RelayApiClient(
             baseUrl = "$httpScheme://${BuildConfig.RELAY_HOST}",
             httpClient = httpClient,
@@ -664,7 +676,8 @@ val appModule = module {
     single<TlsCertProvider> {
         CertStoreTlsCertProvider(
             certStore = get<CertificateStore>(),
-            deviceKeyManager = get<DeviceKeyManager>()
+            deviceKeyManager = get<DeviceKeyManager>(),
+            tlsStack = get()
         )
     }
     single<McpSessionFactory> {
@@ -673,7 +686,14 @@ val appModule = module {
     single<SessionHandler> {
         SessionHandler(
             certProvider = get(),
-            mcpSessionFactory = get()
+            mcpSessionFactory = get(),
+            // The server engine is a bundled-Conscrypt one (#865), whose ALPN
+            // setter works on every API level; the default SSLParameters path
+            // does not exist below Android 29 (#864).
+            tlsAccept = { sslContext, stream ->
+                TlsAcceptor(sslContext, bundledAlpn = BundledConscrypt::advertiseAlpn)
+                    .accept(stream)
+            }
         )
     }
 
@@ -685,7 +705,7 @@ val appModule = module {
         "${BuildConfig.RELAY_SCHEME}://${BuildConfig.RELAY_HOST}:${BuildConfig.RELAY_PORT}/ws"
     }
 
-    single { LazyWebSocketFactory(androidContext(), get<DeviceKeyManager>()) }
+    single { LazyWebSocketFactory(androidContext(), get<DeviceKeyManager>(), get()) }
 
     single<TunnelClient> {
         TunnelClientImpl(
@@ -808,7 +828,11 @@ val appModule = module {
                 triggers = refresher.ticks
             ),
             deliveryWakeSupported = get<BackgroundDelivery>().isSupported,
-            thirdParty = get()
+            thirdParty = get(),
+            secureTlsAvailable = get<TlsStack>().let { stack ->
+                // The first read loads Conscrypt's native library; keep it off main.
+                flow { emit(stack.isAvailable) }.flowOn(Dispatchers.IO)
+            }
         )
     }
     viewModel { AddIntegrationViewModel(get(), get(), get(), thirdParty = get()) }

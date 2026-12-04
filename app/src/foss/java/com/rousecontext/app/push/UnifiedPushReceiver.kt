@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.annotation.VisibleForTesting
 import com.rousecontext.app.delivery.UnifiedPushBackgroundDelivery
 import com.rousecontext.mcp.core.ProviderRegistry
+import com.rousecontext.tunnel.TlsStack
 import com.rousecontext.work.DataSyncBudget
 import com.rousecontext.work.FgsTypeSelector
 import com.rousecontext.work.WakeDispatcher
@@ -60,6 +61,7 @@ open class UnifiedPushReceiver :
     private val providerRegistry: ProviderRegistry by inject()
     private val dataSyncBudget: DataSyncBudget by inject()
     private val fgsTypeSelector: FgsTypeSelector by inject()
+    private val tlsStack: TlsStack by inject()
     private val delivery: UnifiedPushBackgroundDelivery by inject()
     private val appScope: CoroutineScope by inject(named("appScope"))
 
@@ -115,6 +117,7 @@ open class UnifiedPushReceiver :
         WakeDispatcher(
             context = context,
             providerRegistry = providerRegistry,
+            tlsStack = tlsStack,
             budget = dataSyncBudget,
             fgsTypeSelector = fgsTypeSelector
         ).dispatch(data)

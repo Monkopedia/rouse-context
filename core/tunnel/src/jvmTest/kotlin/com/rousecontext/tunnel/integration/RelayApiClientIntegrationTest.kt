@@ -8,6 +8,7 @@ import com.rousecontext.tunnel.MtlsIdentity
 import com.rousecontext.tunnel.ProviderBlocklist
 import com.rousecontext.tunnel.RelayApiClient
 import com.rousecontext.tunnel.RelayApiResult
+import com.rousecontext.tunnel.TlsStack
 import com.rousecontext.tunnel.createMtlsRelayHttpClient
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
@@ -37,6 +38,7 @@ import kotlin.test.fail
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import okhttp3.Dns
+import org.conscrypt.Conscrypt
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Timeout
@@ -528,10 +530,15 @@ class RelayApiClientIntegrationTest {
         // mode, accepting handshakes with no client cert. Onboarding writes
         // into this holder between /register and /rotate-secret.
         val identityHolder = AtomicMtlsIdentityHolder()
-        val (trustingSsl, trustingTm) = buildTrustingSslContext(ca.caCert)
+        val (trustingSsl, _) = buildTrustingSslContext(ca.caCert)
         val httpClient = createMtlsRelayHttpClient(
             certSource = identityHolder,
-            trustManagers = arrayOf(trustingTm),
+            // The same provider the app bundles (#865), OpenJDK build.
+            tlsStack = TlsStack { Conscrypt.newProvider() },
+            // Conscrypt's own trust manager, as on Android (where the platform
+            // one is Conscrypt too). The desktop JDK's SunJSSE trust manager
+            // rejects the TLS 1.3 authType "GENERIC" that Conscrypt passes.
+            trustManagers = arrayOf(conscryptTrustManager(ca.caCert)),
             configureOkHttp = {
                 hostnameVerifier { _, _ -> true }
                 dns(Ipv4OnlyDns)
@@ -781,6 +788,16 @@ class RelayApiClientIntegrationTest {
         val ctx = SSLContext.getInstance("TLS")
         ctx.init(null, arrayOf(tm), null)
         return ctx to tm
+    }
+
+    private fun conscryptTrustManager(caCert: X509Certificate): X509TrustManager {
+        val trustStore = KeyStore.getInstance(KeyStore.getDefaultType())
+        trustStore.load(null, null)
+        trustStore.setCertificateEntry("ca", caCert)
+        val provider = Conscrypt.newProviderBuilder().provideTrustManager(true).build()
+        val tmf = javax.net.ssl.TrustManagerFactory.getInstance("PKIX", provider)
+        tmf.init(trustStore)
+        return tmf.trustManagers.first { it is X509TrustManager } as X509TrustManager
     }
 
     private fun buildMtlsSslContext(

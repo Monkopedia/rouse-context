@@ -4,7 +4,7 @@ import javax.net.ssl.SSLEngine
 
 /**
  * Advertise ALPN on a server-mode [SSLEngine] across the whole supported
- * Android range (#864).
+ * Android range (#864, #865).
  *
  * `SSLParameters.setApplicationProtocols` is Java 9 API. Android added it in
  * API 29; minSdk is 24. On API 24-28 the call links to nothing and ART throws
@@ -12,84 +12,55 @@ import javax.net.ssl.SSLEngine
  * `catch (e: Exception)` and killed every inbound session. This module is
  * plain JVM, so Android lint never saw the call.
  *
- * | platform          | path                                                   |
- * |-------------------|--------------------------------------------------------|
- * | JVM, Android 29+  | `SSLParameters.setApplicationProtocols`                |
- * | Android 28        | `com.android.org.conscrypt.Conscrypt.setApplicationProtocols(SSLEngine, String[])` |
- * | Android 26-27     | `com.android.org.conscrypt.Conscrypt$Engines.setAlpnProtocols(SSLEngine, String[])` |
- * | Android 24-25     | none: ALPN is not advertised                           |
+ * | caller                          | path                                      |
+ * |---------------------------------|-------------------------------------------|
+ * | app (bundled Conscrypt, #865)   | `Conscrypt.setApplicationProtocols`, every API level |
+ * | no hook: JVM, Android 29+       | `SSLParameters.setApplicationProtocols`   |
+ * | no hook: Android 24-28          | none: ALPN is not advertised              |
  *
- * The 26-28 entry points are public static methods of the platform's
- * repackaged Conscrypt (AOSP `external/conscrypt`, tags android-8.0.0_r1,
- * android-8.1.0_r1, android-9.0.0_r1), reached by reflection because they
- * are not SDK API. On 24-25 the only hook is a package-private field of a
- * hidden class, which is not worth the fragility. Any reflective failure --
- * class absent, hidden-API denial on 28, a non-Conscrypt engine -- falls back
- * to not advertising.
+ * The app's server engines always come from the bundled Conscrypt (it fails
+ * closed rather than fall back to the platform stack), so it passes that
+ * provider's static setter and no version branch is taken. That replaced the
+ * reflective calls into the platform's hidden `com.android.org.conscrypt`
+ * that #867 used for API 26-28: there is no platform engine left to reach.
+ * This module stays provider-agnostic, hence the hook rather than a direct
+ * `org.conscrypt` call.
  *
  * Not advertising is safe for this server: RFC 7301 section 3.2 says a client
  * whose offer gets no ALPN reply proceeds without one, and HTTP clients then
- * speak HTTP/1.1. Measured against a no-ALPN TLS server: curl (also with
- * `--http2`), Python `urllib` offering `h2,http/1.1`, Node `fetch` and Go
- * `net/http` with `ForceAttemptHTTP2` all completed HTTP/1.x requests. The
- * cost on 24-25 is only that the negotiated protocol is implicit.
- *
- * A bundled Conscrypt (#865) would make `Conscrypt.setApplicationProtocols`
- * available on every level and replace the reflective branch.
+ * speak HTTP/1.1 (measured on #867: curl, Python `urllib`, Node `fetch`, Go
+ * `net/http`).
  */
 internal object ServerAlpn {
     const val FIRST_SDK_WITH_SSL_PARAMETERS_ALPN = 29
 
     /** Which mechanism, if any, advertised the protocols. For tests. */
-    enum class Outcome { SSL_PARAMETERS, PLATFORM_CONSCRYPT, NOT_ADVERTISED }
+    enum class Outcome { BUNDLED_PROVIDER, SSL_PARAMETERS, NOT_ADVERTISED }
 
     /**
      * @param sdkInt the Android API level, or `null` off Android (desktop JVM,
      *   where the standard API always exists).
-     * @param platformConscrypt the below-29 fallback; returns whether it set
-     *   the protocols. A parameter so tests can observe the branch.
+     * @param bundledProvider the bundled TLS provider's ALPN setter, used on
+     *   every level when present; `null` takes the standard-API path.
      */
     fun advertise(
         engine: SSLEngine,
         protocols: Array<String>,
         sdkInt: Int?,
-        platformConscrypt: (SSLEngine, Array<String>) -> Boolean = ::setViaPlatformConscrypt
+        bundledProvider: ((SSLEngine, Array<String>) -> Unit)? = null
     ): Outcome {
+        if (bundledProvider != null) {
+            bundledProvider(engine, protocols)
+            return Outcome.BUNDLED_PROVIDER
+        }
         if (sdkInt == null || sdkInt >= FIRST_SDK_WITH_SSL_PARAMETERS_ALPN) {
             val params = engine.sslParameters
             params.applicationProtocols = protocols
             engine.sslParameters = params
             return Outcome.SSL_PARAMETERS
         }
-        return if (platformConscrypt(engine, protocols)) {
-            Outcome.PLATFORM_CONSCRYPT
-        } else {
-            Outcome.NOT_ADVERTISED
-        }
+        return Outcome.NOT_ADVERTISED
     }
-
-    private val PLATFORM_ENTRY_POINTS = listOf(
-        // API 28
-        "com.android.org.conscrypt.Conscrypt" to "setApplicationProtocols",
-        // API 26-27
-        "com.android.org.conscrypt.Conscrypt\$Engines" to "setAlpnProtocols"
-    )
-
-    private fun setViaPlatformConscrypt(engine: SSLEngine, protocols: Array<String>): Boolean =
-        PLATFORM_ENTRY_POINTS.any { (className, methodName) ->
-            try {
-                Class.forName(className)
-                    .getMethod(methodName, SSLEngine::class.java, Array<String>::class.java)
-                    .invoke(null, engine, protocols)
-                true
-            } catch (_: ReflectiveOperationException) {
-                false
-            } catch (_: SecurityException) {
-                false
-            } catch (_: LinkageError) {
-                false
-            }
-        }
 }
 
 /**

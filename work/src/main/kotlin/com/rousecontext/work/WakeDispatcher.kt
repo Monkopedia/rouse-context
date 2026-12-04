@@ -10,6 +10,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import com.rousecontext.mcp.core.ProviderRegistry
 import com.rousecontext.notifications.FgsLimitNotifier
+import com.rousecontext.tunnel.TlsStack
 
 /**
  * Flavor-agnostic handler for an incoming wake/renew push payload.
@@ -31,10 +32,16 @@ import com.rousecontext.notifications.FgsLimitNotifier
  * "paused" notification, the same one shown when Android itself refuses the
  * start. This is the only production caller of `startForegroundService`, so it
  * is the one place the check is needed.
+ *
+ * A push that arrives while the bundled TLS stack is unavailable (#865) is
+ * dropped outright: the tunnel would refuse to connect anyway, and starting a
+ * foreground service only to have it fail is noise. The dashboard carries the
+ * error; see `SecureTlsUnavailableBanner`.
  */
 class WakeDispatcher(
     private val context: Context,
     private val providerRegistry: ProviderRegistry,
+    private val tlsStack: TlsStack,
     private val budget: DataSyncBudget,
     private val fgsTypeSelector: FgsTypeSelector,
     private val onBudgetExhausted: (
@@ -45,6 +52,10 @@ class WakeDispatcher(
 
     /** Resolve [data] to an action and execute it (gated on enabled integrations). */
     fun dispatch(data: Map<String, String>) {
+        if (!tlsStack.isAvailable) {
+            Log.e(TAG, "Ignoring push: TLS stack unavailable, Rouse is refusing connections")
+            return
+        }
         when (val action = FcmDispatch.resolve(data)) {
             is FcmAction.StartService -> dispatchIfIntegrationsEnabled("wake") {
                 startTunnelService()

@@ -6,10 +6,8 @@ import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.serialization.kotlinx.json.json
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
 import javax.net.ssl.TrustManagerFactory
-import javax.net.ssl.X509TrustManager
 import kotlinx.serialization.json.Json
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
@@ -31,8 +29,15 @@ import okhttp3.OkHttpClient
  * cert" session identity. Onboarding issues a handful of REST calls, so
  * the per-call handshake cost is not a concern.
  *
+ * TLS comes from [tlsStack] (#865), the same provider the mux WebSocket
+ * uses, so REST handshakes offer X25519MLKEM768 too. If the stack failed to
+ * load, every call throws [TlsStackUnavailableException] before any network
+ * work: there is no platform fallback.
+ *
  * @param certSource Lazy source for the client identity; returns `null`
  *   before provisioning completes.
+ * @param tlsStack Where the [SSLContext] comes from. Required, so no caller
+ *   can quietly end up on the platform provider.
  * @param trustManagers Server-auth trust managers. Defaults to the JVM's
  *   system trust store, which on Android contains the public CAs that
  *   chain up to real relay certs (GTS / Let's Encrypt). Tests override
@@ -44,28 +49,24 @@ import okhttp3.OkHttpClient
  */
 fun createMtlsRelayHttpClient(
     certSource: MtlsCertSource,
+    tlsStack: TlsStack,
     trustManagers: Array<out TrustManager> = defaultSystemTrustManagers(),
     configureOkHttp: (OkHttpClient.Builder.() -> Unit)? = null
 ): HttpClient {
     val keyManagers = arrayOf(LazyMtlsKeyManager(certSource))
-    val sslContext = SSLContext.getInstance("TLS").apply {
-        init(keyManagers, trustManagers, null)
-        // Disable TLS session caching so every request re-runs the full
-        // handshake and re-consults the LazyMtlsKeyManager. Without this,
-        // TLS 1.3 PSK / 1.2 session resumption can reuse a session
-        // negotiated before provisioning wrote a cert, and the resumed
-        // connection presents no client cert — the exact issue #237
-        // failure mode we are fixing.
-        clientSessionContext?.sessionCacheSize = 1
-        clientSessionContext?.sessionTimeout = 1
-    }
-    val trustManager = trustManagers.firstOrNull { it is X509TrustManager } as? X509TrustManager
-        ?: error("createMtlsRelayHttpClient requires at least one X509TrustManager")
-
     return HttpClient(OkHttp) {
         engine {
             config {
-                sslSocketFactory(sslContext.socketFactory, trustManager)
+                tlsFrom(tlsStack, keyManagers, trustManagers) {
+                    // Disable TLS session caching so every request re-runs the full
+                    // handshake and re-consults the LazyMtlsKeyManager. Without this,
+                    // TLS 1.3 PSK / 1.2 session resumption can reuse a session
+                    // negotiated before provisioning wrote a cert, and the resumed
+                    // connection presents no client cert — the exact issue #237
+                    // failure mode we are fixing.
+                    clientSessionContext?.sessionCacheSize = 1
+                    clientSessionContext?.sessionTimeout = 1
+                }
                 // Disable idle-connection reuse so each request's handshake
                 // re-consults the LazyMtlsKeyManager; see the kdoc above.
                 connectionPool(
