@@ -131,7 +131,12 @@ async fn request_subdomain_rate_limits_after_burst() {
         let resp = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
         match resp.status().as_u16() {
             200 => success += 1,
-            429 => rate_limited += 1,
+            429 => {
+                // #785: every 429 carries a sane Retry-After.
+                let secs = retry_after_header_secs(resp.headers());
+                assert!(secs >= 1, "Retry-After must be at least 1 s, got {secs}");
+                rate_limited += 1;
+            }
             s => panic!("unexpected status {s}"),
         }
     }

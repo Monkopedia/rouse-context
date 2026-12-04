@@ -12,7 +12,8 @@ pub mod status;
 pub mod ws;
 
 use axum::extract::Request;
-use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderName, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -29,7 +30,44 @@ pub struct ApiError {
     pub retry_after_secs: Option<u64>,
 }
 
+/// Upper bound on any `Retry-After` the relay sends: one year.
+///
+/// Well above the longest legitimate delay (the 30-day default rotation
+/// cooldown), and far below what overflows the app's millisecond arithmetic.
+/// The ACME path otherwise passes the CA's own value through unbounded.
+pub const MAX_RETRY_AFTER_SECS: u64 = 365 * 86_400;
+
+/// A 429 response: the status, a standard `Retry-After` header, and the
+/// [`ApiError`] body.
+///
+/// The delay is sent both as the header (what HTTP clients, including the
+/// Android app's `RelayApiClient`, read) and as the body's `retry_after_secs`
+/// (what older clients and humans read). See #785.
+pub type RateLimitedResponse = (StatusCode, [(HeaderName, String); 1], Json<ApiError>);
+
 impl ApiError {
+    /// Build a 429 whose header and body carry the same delay.
+    ///
+    /// The delay is floored at 1 s (a sub-second remaining wait truncates to
+    /// 0, and `Retry-After: 0` would invite an immediate retry) and capped at
+    /// [`MAX_RETRY_AFTER_SECS`].
+    fn too_many_requests(
+        error: &str,
+        message: impl Into<String>,
+        retry_after_secs: u64,
+    ) -> RateLimitedResponse {
+        let secs = retry_after_secs.clamp(1, MAX_RETRY_AFTER_SECS);
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(RETRY_AFTER, secs.to_string())],
+            Json(ApiError {
+                error: error.to_string(),
+                message: message.into(),
+                retry_after_secs: Some(secs),
+            }),
+        )
+    }
+
     pub fn bad_request(message: impl Into<String>) -> (StatusCode, Json<ApiError>) {
         (
             StatusCode::BAD_REQUEST,
@@ -74,46 +112,19 @@ impl ApiError {
         )
     }
 
-    pub fn rate_limited(
-        message: impl Into<String>,
-        retry_after_secs: u64,
-    ) -> (StatusCode, Json<ApiError>) {
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(ApiError {
-                error: "rate_limited".to_string(),
-                message: message.into(),
-                retry_after_secs: Some(retry_after_secs),
-            }),
-        )
+    pub fn rate_limited(message: impl Into<String>, retry_after_secs: u64) -> RateLimitedResponse {
+        Self::too_many_requests("rate_limited", message, retry_after_secs)
     }
 
-    pub fn cooldown(
-        message: impl Into<String>,
-        retry_after_secs: u64,
-    ) -> (StatusCode, Json<ApiError>) {
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(ApiError {
-                error: "cooldown".to_string(),
-                message: message.into(),
-                retry_after_secs: Some(retry_after_secs),
-            }),
-        )
+    pub fn cooldown(message: impl Into<String>, retry_after_secs: u64) -> RateLimitedResponse {
+        Self::too_many_requests("cooldown", message, retry_after_secs)
     }
 
     pub fn acme_rate_limited(
         message: impl Into<String>,
         retry_after_secs: u64,
-    ) -> (StatusCode, Json<ApiError>) {
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(ApiError {
-                error: "acme_rate_limited".to_string(),
-                message: message.into(),
-                retry_after_secs: Some(retry_after_secs),
-            }),
-        )
+    ) -> RateLimitedResponse {
+        Self::too_many_requests("acme_rate_limited", message, retry_after_secs)
     }
 
     pub fn acme_failure(message: impl Into<String>) -> (StatusCode, Json<ApiError>) {
@@ -177,7 +188,12 @@ impl IntoResponse for ApiError {
             "timeout" => StatusCode::GATEWAY_TIMEOUT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (status, Json(self)).into_response()
+        match self.retry_after_secs {
+            Some(secs) if status == StatusCode::TOO_MANY_REQUESTS => {
+                Self::too_many_requests(&self.error, self.message, secs).into_response()
+            }
+            _ => (status, Json(self)).into_response(),
+        }
     }
 }
 
@@ -306,4 +322,67 @@ pub fn build_router(state: std::sync::Arc<AppState>) -> axum::Router {
     };
 
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::header::RETRY_AFTER;
+
+    fn retry_after(resp: &Response) -> Option<&str> {
+        resp.headers().get(RETRY_AFTER).map(|v| v.to_str().unwrap())
+    }
+
+    #[test]
+    fn every_429_constructor_sets_retry_after_header() {
+        for resp in [
+            ApiError::rate_limited("m", 42).into_response(),
+            ApiError::cooldown("m", 42).into_response(),
+            ApiError::acme_rate_limited("m", 42).into_response(),
+        ] {
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(retry_after(&resp), Some("42"));
+        }
+    }
+
+    #[test]
+    fn retry_after_header_is_at_least_one_second() {
+        // A sub-second remaining cooldown truncates to 0; a 0 header would
+        // invite an immediate retry, so the relay rounds up to 1.
+        let resp = ApiError::cooldown("m", 0).into_response();
+        assert_eq!(retry_after(&resp), Some("1"));
+    }
+
+    #[test]
+    fn retry_after_is_capped_at_one_year() {
+        // The ACME path passes the CA's own Retry-After through; an absurd
+        // value must not reach the app, whose scheduler and date formatting
+        // overflow on it (#785 review).
+        for resp in [
+            ApiError::acme_rate_limited("m", u64::MAX).into_response(),
+            ApiError::cooldown("m", MAX_RETRY_AFTER_SECS + 1).into_response(),
+        ] {
+            assert_eq!(retry_after(&resp), Some("31536000"));
+        }
+        let resp = ApiError::rate_limited("m", MAX_RETRY_AFTER_SECS).into_response();
+        assert_eq!(retry_after(&resp), Some("31536000"));
+    }
+
+    #[test]
+    fn api_error_into_response_sets_retry_after_on_429() {
+        let resp = ApiError {
+            error: "rate_limited".to_string(),
+            message: "m".to_string(),
+            retry_after_secs: Some(7),
+        }
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(retry_after(&resp), Some("7"));
+    }
+
+    #[test]
+    fn non_429_errors_have_no_retry_after() {
+        let resp = ApiError::bad_request("m").into_response();
+        assert_eq!(retry_after(&resp), None);
+    }
 }

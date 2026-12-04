@@ -593,3 +593,20 @@ pub fn build_test_state_with_ca_and_generator(
         test_metrics: None,
     })
 }
+
+/// The `Retry-After` header of a 429 response, parsed as delay-seconds.
+///
+/// Panics if the header is absent or not a non-negative integer, so a test
+/// that calls this asserts the header's presence and shape in one step
+/// (#785: the relay used to send the delay only in the JSON body).
+#[allow(dead_code)]
+pub fn retry_after_header_secs(headers: &axum::http::HeaderMap) -> u64 {
+    let value = headers
+        .get(axum::http::header::RETRY_AFTER)
+        .expect("429 response must carry a Retry-After header");
+    value
+        .to_str()
+        .expect("Retry-After must be ASCII")
+        .parse::<u64>()
+        .expect("Retry-After must be integer delay-seconds")
+}

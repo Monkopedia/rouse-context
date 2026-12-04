@@ -229,6 +229,138 @@ class RelayApiClientTest {
         httpClient.close()
     }
 
+    /**
+     * A /renew 429 as the relay actually sends it (#785): `Retry-After` header
+     * plus the JSON error envelope. Returns the [RelayApiResult] the client
+     * hands to `CertRenewalFlow`, which `CertRenewalWorker` honours.
+     */
+    private suspend fun renewAgainst429(
+        retryAfterHeader: String?,
+        body: String
+    ): RelayApiResult<RenewResponse> {
+        val headers = buildList {
+            add(HttpHeaders.ContentType to listOf("application/json"))
+            if (retryAfterHeader != null) add(HttpHeaders.RetryAfter to listOf(retryAfterHeader))
+        }
+        val httpClient = HttpClient(MockEngine) {
+            engine {
+                addHandler { _ ->
+                    respond(
+                        content = ByteReadChannel(body),
+                        status = HttpStatusCode.TooManyRequests,
+                        headers = headersOf(*headers.toTypedArray())
+                    )
+                }
+            }
+            install(ContentNegotiation) {
+                json(Json { ignoreUnknownKeys = true })
+            }
+        }
+        val api = RelayApiClient(baseUrl = "https://relay.example", httpClient = httpClient)
+        return try {
+            api.renewWithKeypair(
+                csrPem = "csr",
+                subdomain = "brave-falcon",
+                csrSignature = "sig",
+                proof = KeypairProof(timestampSecs = 1L, nonce = "n", signature = "s")
+            )
+        } finally {
+            httpClient.close()
+        }
+    }
+
+    @Test
+    fun `renew 429 passes the relay Retry-After header through`(): Unit = runBlocking {
+        val result = renewAgainst429(
+            retryAfterHeader = "604800",
+            body = """{"error":"acme_rate_limited","message":"m","retry_after_secs":604800}"""
+        )
+
+        assertEquals(RelayApiResult.RateLimited(retryAfterSeconds = 604_800L), result)
+    }
+
+    @Test
+    fun `renew 429 header wins over the body field`(): Unit = runBlocking {
+        val result = renewAgainst429(
+            retryAfterHeader = "30",
+            body = """{"error":"rate_limited","message":"m","retry_after_secs":999}"""
+        )
+
+        assertEquals(RelayApiResult.RateLimited(retryAfterSeconds = 30L), result)
+    }
+
+    @Test
+    fun `renew 429 without header falls back to body retry_after_secs`(): Unit = runBlocking {
+        // A relay older than #785 sends the delay only in the JSON body.
+        val result = renewAgainst429(
+            retryAfterHeader = null,
+            body = """{"error":"acme_rate_limited","message":"m","retry_after_secs":3600}"""
+        )
+
+        assertEquals(RelayApiResult.RateLimited(retryAfterSeconds = 3_600L), result)
+    }
+
+    @Test
+    fun `renew 429 with unparseable header falls back to body`(): Unit = runBlocking {
+        val result = renewAgainst429(
+            retryAfterHeader = "soon",
+            body = """{"error":"rate_limited","message":"m","retry_after_secs":45}"""
+        )
+
+        assertEquals(RelayApiResult.RateLimited(retryAfterSeconds = 45L), result)
+    }
+
+    @Test
+    fun `renew 429 with negative header falls back to body`(): Unit = runBlocking {
+        val result = renewAgainst429(
+            retryAfterHeader = "-5",
+            body = """{"error":"rate_limited","message":"m","retry_after_secs":45}"""
+        )
+
+        assertEquals(RelayApiResult.RateLimited(retryAfterSeconds = 45L), result)
+    }
+
+    @Test
+    fun `renew 429 caps an absurd header at one year`(): Unit = runBlocking {
+        val result = renewAgainst429(
+            retryAfterHeader = "9000000000000000",
+            body = """{"error":"acme_rate_limited","message":"m"}"""
+        )
+
+        assertEquals(RelayApiResult.RateLimited(retryAfterSeconds = 365L * 86_400L), result)
+        assertEquals(365L * 86_400L, RelayApiClient.MAX_RETRY_AFTER_SECONDS)
+    }
+
+    @Test
+    fun `renew 429 caps an absurd body field at one year`(): Unit = runBlocking {
+        val result = renewAgainst429(
+            retryAfterHeader = null,
+            body = """{"error":"acme_rate_limited","message":"m",""" +
+                """"retry_after_secs":9000000000000000}"""
+        )
+
+        assertEquals(
+            RelayApiResult.RateLimited(retryAfterSeconds = RelayApiClient.MAX_RETRY_AFTER_SECONDS),
+            result
+        )
+    }
+
+    @Test
+    fun `renew 429 with no delay anywhere stays null for the caller default`(): Unit = runBlocking {
+        // null is the existing contract: CertRenewalWorker substitutes its
+        // own default backoff when the relay names no delay.
+        val noBody = renewAgainst429(retryAfterHeader = null, body = "")
+        val notJson = renewAgainst429(retryAfterHeader = null, body = "Too Many Requests")
+        val noField = renewAgainst429(
+            retryAfterHeader = null,
+            body = """{"error":"rate_limited","message":"m"}"""
+        )
+
+        assertEquals(RelayApiResult.RateLimited(retryAfterSeconds = null), noBody)
+        assertEquals(RelayApiResult.RateLimited(retryAfterSeconds = null), notJson)
+        assertEquals(RelayApiResult.RateLimited(retryAfterSeconds = null), noField)
+    }
+
     @Test
     fun `requestSubdomain server error surfaces as Error with status code`(): Unit = runBlocking {
         val httpClient = HttpClient(MockEngine) {
