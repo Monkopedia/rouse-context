@@ -1,0 +1,392 @@
+//! Issue #829: certificate issuance must survive the `/register` client
+//! going away.
+//!
+//! axum drops the handler future when the client closes the request. Before
+//! #829 issuance ran inline in that future, so a client that gave up during
+//! the DNS-propagation wait silently cancelled issuance and left the
+//! `_acme-challenge` TXT record behind. These tests drive
+//! [`DetachedAcmeClient`] (issuance in a relay-owned task, one per
+//! subdomain, results held for retries) over a real [`RealAcmeClient`] and
+//! the stateful mock ACME server from #842, with a DNS stub whose
+//! propagation wait is held open until the test releases it.
+
+mod mock_acme;
+
+use async_trait::async_trait;
+use mock_acme::{client, spawn, Authz, Mock};
+use rouse_relay::acme::{AcmeClient, DetachedAcmeClient};
+use rouse_relay::dns_challenge::{DnsChallengeProvider, DnsError, TxtHandle};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Notify, Semaphore};
+
+/// DNS stub whose propagation wait blocks until [`GatedDns::release`].
+struct GatedDns {
+    calls: Mutex<Vec<String>>,
+    entered: Notify,
+    gate: Semaphore,
+}
+
+impl GatedDns {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            entered: Notify::new(),
+            gate: Semaphore::new(0),
+        })
+    }
+    fn release(&self) {
+        // Plenty of permits: every waiter, present and future, gets through.
+        self.gate.add_permits(1000);
+    }
+    fn count(&self, call: &str) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == call)
+            .count()
+    }
+    async fn wait_entered(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.entered.notified())
+            .await
+            .expect("issuance never reached the propagation wait");
+    }
+}
+
+#[async_trait]
+impl DnsChallengeProvider for GatedDns {
+    async fn publish_txt(&self, _name: &str, _value: &str) -> Result<TxtHandle, DnsError> {
+        self.calls.lock().unwrap().push("publish".to_string());
+        Ok(TxtHandle("gated".to_string()))
+    }
+    async fn wait_for_propagation(&self, _name: &str, _value: &str) -> Result<(), DnsError> {
+        self.entered.notify_one();
+        let _permit = self.gate.acquire().await.expect("gate open");
+        Ok(())
+    }
+    async fn delete_txt(&self, _handle: &TxtHandle) {
+        self.calls.lock().unwrap().push("delete".to_string());
+    }
+    async fn cleanup_stale(&self, _name: &str) -> Result<(), DnsError> {
+        Ok(())
+    }
+}
+
+fn device_csr(key: &rcgen::KeyPair) -> Vec<u8> {
+    let mut params = rcgen::CertificateParams::new(vec!["*.sub.example.com".to_string()]).unwrap();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params.serialize_request(key).unwrap().der().to_vec()
+}
+
+/// The leaf cert's SubjectPublicKeyInfo equals the key's.
+fn cert_has_key(cert_pem: &str, key: &rcgen::KeyPair) -> bool {
+    let leaf = pem::parse(cert_pem).unwrap();
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf.contents()).unwrap();
+    cert.tbs_certificate.subject_pki.raw == key.public_key_der()
+}
+
+async fn pending_mock() -> Mock {
+    spawn(vec![1], vec![(1, Authz::new("pending", "pending"))]).await
+}
+
+fn detached(mock: &Mock, dns: Arc<GatedDns>) -> Arc<DetachedAcmeClient> {
+    Arc::new(DetachedAcmeClient::new(Arc::new(client(mock, dns))))
+}
+
+/// Start `/register`-style issuance in a task the test can drop, as axum
+/// drops the handler future when the client disconnects.
+fn start(
+    tracked: &Arc<DetachedAcmeClient>,
+    csr: Vec<u8>,
+) -> tokio::task::JoinHandle<Result<rouse_relay::acme::CertificateBundle, String>> {
+    let tracked = tracked.clone();
+    tokio::spawn(async move {
+        tracked
+            .issue_certificate("sub", Some(&csr))
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Wait until `cond` holds, or fail after 10 s.
+async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The client drops mid-propagation-wait. Issuance still completes in the
+/// background, and a later retry with the same key (a freshly signed CSR)
+/// gets that cert without a new order.
+#[tokio::test]
+async fn client_drop_mid_wait_completes_and_later_retry_gets_cert() {
+    let mock = pending_mock().await;
+    let dns = GatedDns::new();
+    let tracked = detached(&mock, dns.clone());
+    let key = rcgen::KeyPair::generate().unwrap();
+
+    let first = start(&tracked, device_csr(&key));
+    dns.wait_entered().await;
+    first.abort();
+    let _ = first.await;
+
+    dns.release();
+    eventually("background issuance downloads the cert", || {
+        mock.count("cert/") == 1
+    })
+    .await;
+    eventually("TXT record deleted", || dns.count("delete") == 1).await;
+
+    let bundle = tracked
+        .issue_certificate("sub", Some(&device_csr(&key)))
+        .await
+        .expect("retry gets the background cert");
+    assert!(cert_has_key(&bundle.cert_pem, &key));
+    assert_eq!(mock.count("newOrder"), 1, "calls: {:?}", mock.calls());
+    assert_eq!(mock.count("finalize/"), 1, "calls: {:?}", mock.calls());
+    assert_eq!(dns.count("publish"), 1);
+    assert_eq!(dns.count("delete"), 1);
+}
+
+/// The client drops and retries while the first issuance is still waiting:
+/// the retry joins it rather than starting a second one.
+#[tokio::test]
+async fn retry_during_wait_joins_in_flight_issuance() {
+    let mock = pending_mock().await;
+    let dns = GatedDns::new();
+    let tracked = detached(&mock, dns.clone());
+    let key = rcgen::KeyPair::generate().unwrap();
+
+    let first = start(&tracked, device_csr(&key));
+    dns.wait_entered().await;
+    first.abort();
+    let _ = first.await;
+
+    let retry = start(&tracked, device_csr(&key));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    dns.release();
+    let bundle = retry.await.unwrap().expect("retry joins and gets the cert");
+    assert!(cert_has_key(&bundle.cert_pem, &key));
+    assert_eq!(mock.count("newOrder"), 1, "calls: {:?}", mock.calls());
+    assert_eq!(mock.count("chall/"), 1, "calls: {:?}", mock.calls());
+    assert_eq!(dns.count("publish"), 1);
+    assert_eq!(dns.count("delete"), 1);
+}
+
+/// Concurrent retries for the same subdomain and key share one issuance.
+#[tokio::test]
+async fn concurrent_retries_share_single_issuance() {
+    let mock = pending_mock().await;
+    let dns = GatedDns::new();
+    let tracked = detached(&mock, dns.clone());
+    let key = rcgen::KeyPair::generate().unwrap();
+
+    let handles: Vec<_> = (0..4).map(|_| start(&tracked, device_csr(&key))).collect();
+    dns.wait_entered().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    dns.release();
+    for h in handles {
+        let bundle = h.await.unwrap().expect("every caller gets the cert");
+        assert!(cert_has_key(&bundle.cert_pem, &key));
+    }
+    assert_eq!(mock.count("newOrder"), 1, "calls: {:?}", mock.calls());
+    assert_eq!(mock.count("finalize/"), 1, "calls: {:?}", mock.calls());
+    assert_eq!(dns.count("publish"), 1);
+    assert_eq!(dns.count("delete"), 1);
+}
+
+/// A different key for the same subdomain does not run alongside the
+/// in-flight issuance: it waits, then issues its own cert.
+#[tokio::test]
+async fn other_key_waits_for_in_flight_issuance() {
+    let mock = spawn(
+        vec![1, 2],
+        vec![
+            (1, Authz::new("pending", "pending")),
+            (2, Authz::new("pending", "pending")),
+        ],
+    )
+    .await;
+    let dns = GatedDns::new();
+    let tracked = detached(&mock, dns.clone());
+    let key_a = rcgen::KeyPair::generate().unwrap();
+    let key_b = rcgen::KeyPair::generate().unwrap();
+
+    let a = start(&tracked, device_csr(&key_a));
+    dns.wait_entered().await;
+    let b = start(&tracked, device_csr(&key_b));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        mock.count("newOrder"),
+        1,
+        "second issuance started while the first was in flight: {:?}",
+        mock.calls()
+    );
+
+    dns.release();
+    let a = a.await.unwrap().expect("first key's cert");
+    let b = b.await.unwrap().expect("second key's cert");
+    assert!(cert_has_key(&a.cert_pem, &key_a));
+    assert!(cert_has_key(&b.cert_pem, &key_b));
+    assert_eq!(mock.count("newOrder"), 2, "calls: {:?}", mock.calls());
+}
+
+/// Raw `RealAcmeClient`: dropping the issuance future after the TXT record
+/// is published still deletes it.
+#[tokio::test]
+async fn cancelled_issuance_deletes_txt_record() {
+    let mock = pending_mock().await;
+    let dns = GatedDns::new();
+    let acme = Arc::new(client(&mock, dns.clone()));
+
+    let task = {
+        let acme = acme.clone();
+        tokio::spawn(async move { acme.issue_certificate("sub", None).await.is_ok() })
+    };
+    dns.wait_entered().await;
+    task.abort();
+    let _ = task.await;
+
+    eventually("TXT record deleted after cancellation", || {
+        dns.count("delete") == 1
+    })
+    .await;
+    assert_eq!(dns.count("publish"), 1);
+}
+
+/// A failed validation deletes the TXT record and is not cached: the next
+/// attempt starts a fresh issuance.
+#[tokio::test]
+async fn failed_issuance_deletes_txt_record_and_is_not_cached() {
+    let mock = pending_mock().await;
+    mock.inner.lock().unwrap().chall_fails = true;
+    let dns = GatedDns::new();
+    dns.release();
+    let tracked = detached(&mock, dns.clone());
+    let key = rcgen::KeyPair::generate().unwrap();
+
+    tracked
+        .issue_certificate("sub", Some(&device_csr(&key)))
+        .await
+        .expect_err("validation failure fails issuance");
+    assert_eq!(dns.count("publish"), 1);
+    assert_eq!(dns.count("delete"), 1);
+
+    mock.inner.lock().unwrap().chall_fails = false;
+    let bundle = tracked
+        .issue_certificate("sub", Some(&device_csr(&key)))
+        .await
+        .expect("a retry after a failure issues afresh");
+    assert!(cert_has_key(&bundle.cert_pem, &key));
+    assert_eq!(mock.count("newOrder"), 2, "calls: {:?}", mock.calls());
+    assert_eq!(dns.count("delete"), 2);
+}
+
+/// Issuance that never finishes is abandoned at the timeout: the caller
+/// gets an error, the TXT record is deleted and the entry is dropped.
+#[tokio::test]
+async fn timed_out_issuance_is_abandoned_and_cleans_up() {
+    let mock = pending_mock().await;
+    let dns = GatedDns::new();
+    let tracked = Arc::new(
+        DetachedAcmeClient::new(Arc::new(client(&mock, dns.clone())))
+            .with_timeout(Duration::from_millis(300)),
+    );
+    let key = rcgen::KeyPair::generate().unwrap();
+
+    let (logs, result) = capture_logs(async {
+        let r = tracked
+            .issue_certificate("sub", Some(&device_csr(&key)))
+            .await;
+        eventually("TXT record deleted after timeout", || {
+            dns.count("delete") == 1
+        })
+        .await;
+        r
+    })
+    .await;
+    assert!(result.is_err(), "timed-out issuance must fail");
+    assert_eq!(tracked.tracked_count(), 0);
+    assert!(
+        logs.lines()
+            .any(|l| l.contains("WARN") && l.contains("timed out") && l.contains("sub")),
+        "expected a WARN naming the subdomain, logs:\n{logs}"
+    );
+}
+
+/// Finished entries are dropped once the retention window passes.
+#[tokio::test]
+async fn finished_entries_are_cleaned_up() {
+    let mock = pending_mock().await;
+    let dns = GatedDns::new();
+    dns.release();
+    let tracked = Arc::new(
+        DetachedAcmeClient::new(Arc::new(client(&mock, dns.clone())))
+            .with_retention(Duration::from_millis(200)),
+    );
+    let key = rcgen::KeyPair::generate().unwrap();
+    tracked
+        .issue_certificate("sub", Some(&device_csr(&key)))
+        .await
+        .expect("cert");
+    assert_eq!(tracked.tracked_count(), 1, "result held for retries");
+    eventually("finished entry dropped", || tracked.tracked_count() == 0).await;
+}
+
+/// Dropping the raw issuance future logs a WARN naming the subdomain.
+#[tokio::test]
+async fn cancelled_issuance_logs_warn_with_subdomain() {
+    let mock = pending_mock().await;
+    let dns = GatedDns::new();
+    let acme = Arc::new(client(&mock, dns.clone()));
+
+    let (logs, ()) = capture_logs(async {
+        let task = {
+            let acme = acme.clone();
+            tokio::spawn(async move { acme.issue_certificate("sub", None).await.is_ok() })
+        };
+        dns.wait_entered().await;
+        task.abort();
+        let _ = task.await;
+        eventually("TXT record deleted", || dns.count("delete") == 1).await;
+    })
+    .await;
+    assert!(
+        logs.lines()
+            .any(|l| l.contains("WARN") && l.contains("cancelled") && l.contains("sub")),
+        "expected a cancellation WARN naming the subdomain, logs:\n{logs}"
+    );
+}
+
+#[derive(Clone, Default)]
+struct Buf(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Buf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Run `fut` with a thread-local subscriber capturing log output. Tests run
+/// on a current-thread runtime, so spawned tasks log to it too.
+async fn capture_logs<T>(fut: impl std::future::Future<Output = T>) -> (String, T) {
+    let buf = Buf::default();
+    let writer = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let out = fut.await;
+    let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    (logs, out)
+}

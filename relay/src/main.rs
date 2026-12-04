@@ -167,7 +167,11 @@ async fn main() {
     // Build external service clients — use real implementations when a service account is available
     let firestore: Arc<dyn rouse_relay::firestore::FirestoreClient> =
         build_firestore_client(&config);
-    let acme: Arc<dyn rouse_relay::acme::AcmeClient> = build_acme_client(&config);
+    // Issuance runs in relay-owned tasks so a client dropping `/register`
+    // does not cancel it; retries join or collect the result (#829).
+    let acme: Arc<dyn rouse_relay::acme::AcmeClient> = Arc::new(
+        rouse_relay::acme::DetachedAcmeClient::new(build_acme_client(&config)),
+    );
 
     let (fcm, firebase_auth): (
         Arc<dyn rouse_relay::fcm::FcmClient>,

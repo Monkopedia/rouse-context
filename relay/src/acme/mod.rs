@@ -12,18 +12,22 @@
 //!   finalize, cert download).
 //! - [`client`] — [`RealAcmeClient`] struct and [`AcmeClient::issue_certificate`]
 //!   orchestration.
+//! - [`detached`] — [`DetachedAcmeClient`], which runs issuance in relay-owned
+//!   tasks so a dropped request does not cancel it (#829).
 
 use async_trait::async_trait;
 use thiserror::Error;
 
 mod account;
 mod client;
+mod detached;
 mod jws;
 mod protocol;
 mod types;
 
 pub use account::ExternalAccountBinding;
 pub use client::RealAcmeClient;
+pub use detached::{DetachedAcmeClient, DEFAULT_ISSUANCE_TIMEOUT, DEFAULT_RESULT_RETENTION};
 
 /// Google Trust Services (GTS) production ACME directory URL.
 ///
@@ -42,7 +46,7 @@ pub const LETS_ENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/d
 pub const LETS_ENCRYPT_STAGING_DIRECTORY: &str =
     "https://acme-staging-v02.api.letsencrypt.org/directory";
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum AcmeError {
     #[error("rate limited: retry after {retry_after_secs} seconds")]
     RateLimited { retry_after_secs: u64 },
