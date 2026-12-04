@@ -229,6 +229,9 @@ MaintainerNotes: |-
       * Toolchain at v1.0.16: AGP 8.13.2, Kotlin 2.2.21, JDK 21, compileSdk 36,
         minSdk 24, targetSdk 36 (raised from 35 in v1.0.11), Gradle 8.14.3.
       * FOSS-only runtime deps: UnifiedPush connector 2.5.0, ACRA 5.13.1.
+      * The APK bundles Conscrypt 2.10.0's native libraries from Maven Central
+        (Apache-2.0) for post-quantum TLS (#869); APK size grew from about 6 MB
+        to 16.7 MB.
 
     On bump: update versionName/versionCode here and in CurrentVersion(Code)
     from app/build.gradle.kts, and add a new Builds entry pinned to the new tag.

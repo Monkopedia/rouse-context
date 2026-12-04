@@ -1,7 +1,7 @@
 Apps can now add their own tools to Rouse. You choose which apps to enable.
 
 Connections between your AI app and your phone now use post-quantum
-encryption.
+encryption when the AI app supports it (Claude does).
 
 Also fixed:
 - Notification history no longer adds a duplicate row each time a
