@@ -7,6 +7,7 @@ import java.util.Base64
 import java.util.concurrent.TimeUnit
 import java.util.stream.Stream
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -19,6 +20,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assertions.fail
@@ -27,7 +29,12 @@ import org.junit.jupiter.api.TestFactory
 
 /**
  * Per-integration E2E test that auto-discovers all integrations from the device
- * and verifies each one exposes the expected tools.
+ * and verifies each one exposes the expected tools. Every integration with an
+ * `echo` tool must round-trip it, with arguments built from its inputSchema.
+ *
+ * The third-party path (#876): `:sample-provider` must be installed
+ * (`./gradlew :sample-provider:installDebug`); the run enables it and covers
+ * its `echo` like any built-in.
  *
  * Run with:
  * ```
@@ -46,6 +53,7 @@ class IntegrationToolsTest {
      */
     private val expectedTools: Map<String, List<String>> = mapOf(
         "test" to listOf("echo", "get_time", "device_info"),
+        SAMPLE_PROVIDER_ID to listOf("echo", "slow_count", "get_image", "read_big_text"),
         "outreach" to listOf(
             "launch_app",
             "open_link",
@@ -75,8 +83,14 @@ class IntegrationToolsTest {
 
     @TestFactory
     fun `each integration exposes expected tools`(): Stream<DynamicTest> {
+        enableSampleProvider()
         val integrations = discoverIntegrations()
         println("Discovered integrations: ${integrations.keys}")
+        assertTrue(
+            SAMPLE_PROVIDER_ID in integrations,
+            "Sample provider ($SAMPLE_PROVIDER_ID) has no relay secret: the third-party " +
+                "path would go untested. Discovered: ${integrations.keys}"
+        )
 
         return integrations.entries.stream().map { (integrationId, secret) ->
             DynamicTest.dynamicTest("integration '$integrationId' tools") {
@@ -103,9 +117,11 @@ class IntegrationToolsTest {
         )
         Thread.sleep(2000)
 
-        // Enable integration
-        enableIntegration(integrationId)
-        Thread.sleep(1000)
+        // Enable integration (third-party ones were enabled by enableSampleProvider)
+        if (!integrationId.startsWith(EXTERNAL_ID_PREFIX)) {
+            enableIntegration(integrationId)
+            Thread.sleep(1000)
+        }
 
         // Build MCP URL
         val subdomain = adb(
@@ -175,7 +191,7 @@ class IntegrationToolsTest {
         }
         val listRequest = listRequestBuilder.build()
 
-        client.newCall(listRequest).execute().use { response ->
+        val tools = client.newCall(listRequest).execute().use { response ->
             val bodyText = response.body?.string() ?: ""
             if (response.code != 200) {
                 fail<Unit>("[$integrationId] tools/list failed (${response.code}): $bodyText")
@@ -201,6 +217,84 @@ class IntegrationToolsTest {
                     )
                 }
             }
+            tools
+        }
+
+        if (tools.any { it.jsonObject["name"]?.jsonPrimitive?.content == "echo" }) {
+            callEcho(client, mcpUrl, accessToken, mcpSessionId, integrationId, tools)
+        }
+    }
+
+    /** Calls [integrationId]'s `echo` with arguments built from its inputSchema (#876). */
+    @Suppress("LongParameterList")
+    private fun callEcho(
+        client: OkHttpClient,
+        mcpUrl: String,
+        accessToken: String,
+        mcpSessionId: String?,
+        integrationId: String,
+        tools: JsonArray
+    ) {
+        val text = "hello from e2e ($integrationId)"
+        val callBody = buildJsonObject {
+            put("method", "tools/call")
+            put("jsonrpc", "2.0")
+            put("id", 3)
+            put(
+                "params",
+                buildJsonObject {
+                    put("name", "echo")
+                    put(
+                        "arguments",
+                        McpToolArguments.stringArguments(
+                            McpToolArguments.inputSchema(tools, "echo"),
+                            text
+                        )
+                    )
+                }
+            )
+        }
+        val request = Request.Builder()
+            .url(mcpUrl)
+            .post(callBody.toString().toRequestBody("application/json".toMediaType()))
+            .header("Authorization", "Bearer $accessToken")
+            .apply { mcpSessionId?.let { header("Mcp-Session-Id", it) } }
+            .build()
+        client.newCall(request).execute().use { response ->
+            val bodyText = response.body?.string() ?: ""
+            if (response.code != 200) {
+                fail<Unit>("[$integrationId] echo failed (${response.code}): $bodyText")
+            }
+            val echoed = json.parseToJsonElement(bodyText).jsonObject["result"]?.jsonObject
+                ?.get("content")?.jsonArray
+                ?.get(0)?.jsonObject
+                ?.get("text")?.jsonPrimitive?.content
+            assertEquals(text, echoed, "[$integrationId] echo did not round-trip: $bodyText")
+            println("[$integrationId] Echo: $echoed")
+        }
+    }
+
+    /**
+     * Enables `:sample-provider` through the debug test hook and waits for the
+     * secrets sync to give it a relay secret, so the run covers a third-party
+     * provider (#876).
+     */
+    private fun enableSampleProvider() {
+        val result = adb(
+            "shell", "content", "call",
+            "--uri", "content://com.rousecontext.debug.test",
+            "--method", "enable_provider",
+            "--extra", "package:s:$SAMPLE_PROVIDER_PACKAGE"
+        )
+        println("Enable provider '$SAMPLE_PROVIDER_PACKAGE': $result")
+        assertTrue(
+            result.contains("result=enabled"),
+            "Could not enable the sample provider ($result). Install it with " +
+                "./gradlew :sample-provider:installDebug"
+        )
+        repeat(SECRET_SYNC_POLLS) {
+            if (SAMPLE_PROVIDER_ID in discoverIntegrations()) return
+            Thread.sleep(1000)
         }
     }
 
@@ -384,6 +478,19 @@ class IntegrationToolsTest {
             "--extra", "id:s:$id"
         )
         println("Enable integration '$id': $result")
+    }
+
+    private companion object {
+        const val SAMPLE_PROVIDER_PACKAGE = "com.rousecontext.sampleprovider"
+        const val EXTERNAL_ID_PREFIX = "ext-"
+        const val SECRET_SYNC_POLLS = 30
+
+        /** The integration id the host gives [SAMPLE_PROVIDER_PACKAGE] (`ExternalIntegrationIds`). */
+        val SAMPLE_PROVIDER_ID: String = EXTERNAL_ID_PREFIX +
+            MessageDigest.getInstance("SHA-256")
+                .digest(SAMPLE_PROVIDER_PACKAGE.toByteArray())
+                .take(6)
+                .joinToString("") { "%02x".format(it) }
     }
 
     private fun approveAuth(displayCode: String) {

@@ -224,6 +224,35 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      # Robolectric fetches `org.robolectric:android-all-instrumented` jars
+      # (~150-215 MB per SDK) from Maven Central at TEST time, outside Gradle,
+      # into MavenArtifactFetcher's default local repo `~/.m2/repository`
+      # (no `robolectric.dependency.dir` is set). The Gradle cache does not
+      # cover it, so every run re-downloaded them, and Maven Central's 429s
+      # on GitHub runners failed #878's test job (run 47254230415).
+      # The jar set is a function of the Robolectric version (catalog entry)
+      # and the SDK levels the tests run at: robolectric.properties sdk=33,
+      # @Config sdk 34/35, plus Robolectric's per-module defaults for modules
+      # without a robolectric.properties (first run fetched 24 and 36 too).
+      # The sdk tag is a label for the configured set: bump it if that changes.
+      - name: Robolectric cache key
+        id: robolectric-key
+        run: |
+          version="$(sed -n 's/^robolectric = "\(.*\)"$/\1/p' gradle/libs.versions.toml)"
+          test -n "$version" || { echo "::error::robolectric version not found in gradle/libs.versions.toml"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # Restored files keep their archived mtimes, so anything newer than
+          # this marker at the end of the job was fetched during this run.
+          touch "$RUNNER_TEMP/robolectric-marker"
+      - name: Cache Robolectric android-all jars
+        id: robolectric-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ runner.os }}-${{ steps.robolectric-key.outputs.version }}-sdk33-34-35-36
+          restore-keys: |
+            robolectric-${{ runner.os }}-${{ steps.robolectric-key.outputs.version }}-
+            robolectric-${{ runner.os }}-
       - uses: gradle/actions/setup-gradle@v4
       - name: Generate debug keystore
         run: |
@@ -430,3 +459,15 @@ jobs:
           name: test-results-xml
           if-no-files-found: error
           path: "**/build/test-results/**/*.xml"
+      # Evidence for the Robolectric cache above: on a cache hit this should
+      # list zero jars fetched this run.
+      - name: Robolectric jar cache report
+        if: always()
+        env:
+          CACHE_HIT: ${{ steps.robolectric-cache.outputs.cache-hit }}
+        run: |
+          dir="$HOME/.m2/repository/org/robolectric"
+          echo "robolectric cache-hit=${CACHE_HIT:-false}"
+          find "$dir" -name '*.jar' -printf '%TY-%Tm-%Td %TH:%TM %s %P\n' 2>/dev/null | sort || true
+          fresh="$(find "$dir" -name '*.jar' -newer "$RUNNER_TEMP/robolectric-marker" 2>/dev/null | wc -l)"
+          echo "robolectric jars fetched this run: $fresh"

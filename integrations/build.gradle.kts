@@ -37,6 +37,13 @@ android {
     }
 }
 
+// Room schema exports land under integrations/schemas/<db-class-fqn>/<version>.json,
+// so each migration of NotificationDatabase has a committed record of the
+// schema it starts from (#830). Same layout as notifications/ (#344).
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 dependencies {
     coreLibraryDesugaring(libs.desugar.jdk.libs)
 
