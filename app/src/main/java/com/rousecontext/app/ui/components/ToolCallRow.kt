@@ -105,7 +105,10 @@ fun ToolCallRow(entry: AuditHistoryEntry, onClick: (() -> Unit)? = null) {
                     ThirdPartyChip()
                     Spacer(modifier = Modifier.width(dimensionResource(R.dimen.spacing_sm)))
                     Text(
-                        entry.thirdPartyApp,
+                        // #875: a removed provider is named generically, never by its id.
+                        entry.thirdPartyApp.ifEmpty {
+                            stringResource(R.string.third_party_removed_app)
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

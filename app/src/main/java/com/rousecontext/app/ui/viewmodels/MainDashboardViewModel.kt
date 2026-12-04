@@ -199,6 +199,10 @@ class MainDashboardViewModel(
             )
         }
 
+        // Before labelling [recent]: discovery lets a disabled provider that is
+        // still installed keep its name on past rows (#875).
+        val pickerEntries = thirdParty.pickerEntries()
+
         val recent = recentEntries.map { entry ->
             AuditHistoryViewModel.toHistoryEntry(entry, fieldEncryptor, thirdParty::auditLabel)
         }
@@ -212,7 +216,7 @@ class MainDashboardViewModel(
             )
             derived != IntegrationState.Active && derived != IntegrationState.Pending
         } ||
-            thirdParty.pickerEntries().isNotEmpty()
+            pickerEntries.isNotEmpty()
 
         DashboardState(
             connectionStatus = connection,

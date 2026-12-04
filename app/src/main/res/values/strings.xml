@@ -348,6 +348,8 @@
 
     <!-- Third-party MCP providers (#843, #851). Approved mockups: #845 at 9fc61edb. -->
     <string name="third_party_chip">Third-party</string>
+    <!-- #875: audit/activity rows of a third-party provider whose name is gone. -->
+    <string name="third_party_removed_app">Removed app</string>
     <string name="third_party_source_fdroid">from F-Droid</string>
     <string name="third_party_source_play">from Google Play</string>
     <string name="third_party_source_sideloaded">sideloaded</string>

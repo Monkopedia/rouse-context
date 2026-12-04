@@ -6,6 +6,8 @@ import com.rousecontext.api.McpIntegration
 import com.rousecontext.app.McpUrlProvider
 import com.rousecontext.app.delivery.DeliveryActivation
 import com.rousecontext.app.testing.MainDispatcherRule
+import com.rousecontext.app.thirdparty.FakeThirdPartyDirectory
+import com.rousecontext.app.thirdparty.REMOVED_THIRD_PARTY_APP
 import com.rousecontext.app.ui.screens.CertBanner
 import com.rousecontext.app.ui.screens.ConnectionStatus
 import com.rousecontext.app.ui.screens.IntegrationStatus
@@ -249,6 +251,42 @@ class MainDashboardViewModelTest {
             assertEquals(42L, state.recentActivity[0].durationMs)
         }
     }
+
+    @Test
+    fun `recent activity of a removed third-party provider never shows its id`() =
+        runTest(testDispatcher) {
+            // #875: the provider was disabled, so no live name is left for it.
+            val auditEntry = AuditEntry(
+                id = 1,
+                sessionId = "s1",
+                toolName = "search_recipes",
+                provider = FakeThirdPartyDirectory.RECIPE_ID,
+                timestampMillis = System.currentTimeMillis(),
+                durationMillis = 42,
+                success = true
+            )
+            val vm = MainDashboardViewModel(
+                integrations = emptyList(),
+                stateStore = mockk {
+                    coEvery { isUserEnabled(any()) } returns false
+                    coEvery { wasEverEnabled(any()) } returns false
+                    every { observeChanges() } returns flowOf(Unit)
+                },
+                tokenStore = mockk { every { hasTokens(any()) } returns false },
+                auditDao = mockk {
+                    every { observeRecent(any(), any(), any()) } returns flowOf(listOf(auditEntry))
+                },
+                urlProvider = fakeUrlProvider,
+                tunnelClient = fakeTunnelClient,
+                thirdParty = FakeThirdPartyDirectory()
+            )
+
+            vm.state.test {
+                awaitItem()
+                val row = awaitItem().recentActivity.single()
+                assertEquals(REMOVED_THIRD_PARTY_APP, row.thirdPartyApp)
+            }
+        }
 
     @Test
     fun `dashboard updates reactively when integration state changes`() = runTest(testDispatcher) {
