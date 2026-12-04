@@ -5,6 +5,7 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -40,6 +41,9 @@ import org.junit.jupiter.api.TestMethodOrder
  *   -Dmcp.url=https://foo-test.wet-scone.rousecontext.com/mcp \
  *   -Dadb.host=<your-dev-host>
  * ```
+ *
+ * `-Dmcp.integration=<id>` targets another integration with an `echo` tool,
+ * e.g. the sample provider's `ext-<hash>`; echo arguments follow its schema.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @TestMethodOrder(MethodOrderer.OrderAnnotation::class)
@@ -68,6 +72,12 @@ class McpEndToEndTest {
     private var accessToken: String? = null
     private var refreshToken: String? = null
     private var mcpSessionId: String? = null
+
+    /** The echo tool's inputSchema from step 07: its argument name differs per provider (#876). */
+    private var echoSchema: JsonObject? = null
+
+    private fun echoArguments(text: String): JsonObject =
+        McpToolArguments.stringArguments(echoSchema!!, text)
 
     @BeforeAll
     fun setup() {
@@ -437,6 +447,7 @@ class McpEndToEndTest {
             val toolNames = tools.map { it.jsonObject["name"]?.jsonPrimitive?.content }
             println("Tools: $toolNames")
             assertTrue(toolNames.contains("echo"), "Missing 'echo' tool")
+            echoSchema = McpToolArguments.inputSchema(tools, "echo")
         }
     }
 
@@ -451,12 +462,7 @@ class McpEndToEndTest {
                 "params",
                 buildJsonObject {
                     put("name", "echo")
-                    put(
-                        "arguments",
-                        buildJsonObject {
-                            put("message", "hello from e2e test")
-                        }
-                    )
+                    put("arguments", echoArguments("hello from e2e test"))
                 }
             )
         }
@@ -527,12 +533,7 @@ class McpEndToEndTest {
                 "params",
                 buildJsonObject {
                     put("name", "echo")
-                    put(
-                        "arguments",
-                        buildJsonObject {
-                            put("message", "hello after refresh")
-                        }
-                    )
+                    put("arguments", echoArguments("hello after refresh"))
                 }
             )
         }
@@ -602,12 +603,7 @@ class McpEndToEndTest {
                 "params",
                 buildJsonObject {
                     put("name", "echo")
-                    put(
-                        "arguments",
-                        buildJsonObject {
-                            put("message", "should fail")
-                        }
-                    )
+                    put("arguments", echoArguments("should fail"))
                 }
             )
         }
