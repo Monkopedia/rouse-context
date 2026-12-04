@@ -530,12 +530,15 @@ class RelayApiClientIntegrationTest {
         // mode, accepting handshakes with no client cert. Onboarding writes
         // into this holder between /register and /rotate-secret.
         val identityHolder = AtomicMtlsIdentityHolder()
-        val (trustingSsl, trustingTm) = buildTrustingSslContext(ca.caCert)
+        val (trustingSsl, _) = buildTrustingSslContext(ca.caCert)
         val httpClient = createMtlsRelayHttpClient(
             certSource = identityHolder,
             // The same provider the app bundles (#865), OpenJDK build.
             tlsStack = TlsStack { Conscrypt.newProvider() },
-            trustManagers = arrayOf(trustingTm),
+            // Conscrypt's own trust manager, as on Android (where the platform
+            // one is Conscrypt too). The desktop JDK's SunJSSE trust manager
+            // rejects the TLS 1.3 authType "GENERIC" that Conscrypt passes.
+            trustManagers = arrayOf(conscryptTrustManager(ca.caCert)),
             configureOkHttp = {
                 hostnameVerifier { _, _ -> true }
                 dns(Ipv4OnlyDns)
@@ -785,6 +788,16 @@ class RelayApiClientIntegrationTest {
         val ctx = SSLContext.getInstance("TLS")
         ctx.init(null, arrayOf(tm), null)
         return ctx to tm
+    }
+
+    private fun conscryptTrustManager(caCert: X509Certificate): X509TrustManager {
+        val trustStore = KeyStore.getInstance(KeyStore.getDefaultType())
+        trustStore.load(null, null)
+        trustStore.setCertificateEntry("ca", caCert)
+        val provider = Conscrypt.newProviderBuilder().provideTrustManager(true).build()
+        val tmf = javax.net.ssl.TrustManagerFactory.getInstance("PKIX", provider)
+        tmf.init(trustStore)
+        return tmf.trustManagers.first { it is X509TrustManager } as X509TrustManager
     }
 
     private fun buildMtlsSslContext(
