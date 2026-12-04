@@ -188,6 +188,115 @@ class NotificationCaptureServiceTest {
         assertNotNull(after[0].removedAt)
     }
 
+    /**
+     * #830: Android re-posts the same `sbn.key` for every update (progress bars,
+     * media, navigation, chat threads), each with a fresh postTime. An update
+     * must update the notification's row, not add another one.
+     */
+    @Test
+    fun `update of the same key keeps one row with the latest content`() = runBlocking {
+        service.onNotificationPosted(
+            mockSbn(key = "nav", pkg = "com.maps", text = "In 500 m", postTime = 1_000L)
+        )
+        service.onNotificationPosted(
+            mockSbn(key = "nav", pkg = "com.maps", text = "In 200 m", postTime = 2_000L)
+        )
+        service.onNotificationPosted(
+            mockSbn(key = "nav", pkg = "com.maps", text = "Turn left", postTime = 3_000L)
+        )
+        service.joinCaptureWork()
+
+        val records = dao.search()
+        assertEquals(1, records.size)
+        assertEquals("Turn left", records[0].text)
+        assertEquals(3_000L, records[0].postedAt)
+        assertNull(records[0].removedAt)
+    }
+
+    @Test
+    fun `distinct keys from one package keep separate rows`() = runBlocking {
+        service.onNotificationPosted(mockSbn(key = "a", pkg = "com.chat", postTime = 1_000L))
+        service.onNotificationPosted(mockSbn(key = "b", pkg = "com.chat", postTime = 2_000L))
+        service.joinCaptureWork()
+
+        assertEquals(2, dao.countInRange(0L, Long.MAX_VALUE))
+    }
+
+    /**
+     * #830: removal used to correlate on (package, postTime), so after updates
+     * only the latest duplicate was marked. The one row must be marked.
+     */
+    @Test
+    fun `remove after updates marks the single row removed`() = runBlocking {
+        service.onNotificationPosted(mockSbn(key = "dl", text = "10%", postTime = 1_000L))
+        service.onNotificationPosted(mockSbn(key = "dl", text = "90%", postTime = 2_000L))
+        service.onNotificationRemoved(mockSbn(key = "dl", text = "90%", postTime = 2_000L))
+        service.joinCaptureWork()
+
+        val records = dao.search()
+        assertEquals(1, records.size)
+        assertNotNull(records[0].removedAt)
+    }
+
+    @Test
+    fun `removal is matched by key even when postTime differs`() = runBlocking {
+        service.onNotificationPosted(mockSbn(key = "k1", postTime = 1_000L))
+        service.onNotificationRemoved(mockSbn(key = "k1", postTime = 9_999L))
+        service.joinCaptureWork()
+
+        assertNotNull(dao.search().single().removedAt)
+    }
+
+    @Test
+    fun `repost after removal starts a new row and leaves the old one removed`() = runBlocking {
+        service.onNotificationPosted(mockSbn(key = "chat", text = "first", postTime = 1_000L))
+        service.onNotificationRemoved(mockSbn(key = "chat", postTime = 1_000L))
+        service.onNotificationPosted(mockSbn(key = "chat", text = "second", postTime = 5_000L))
+        service.joinCaptureWork()
+
+        val records = dao.search() // newest first
+        assertEquals(2, records.size)
+        assertEquals("second", records[0].text)
+        assertNull(records[0].removedAt)
+        assertEquals("first", records[1].text)
+        assertNotNull(records[1].removedAt)
+    }
+
+    /** The identity column is stored in the clear, so it must not be the raw key. */
+    @Test
+    fun `stored identity is a digest of the key, not the key itself`() = runBlocking {
+        val rawKey = "0|com.chat|7|alice@example.com|10123"
+        service.onNotificationPosted(mockSbn(key = rawKey, pkg = "com.chat"))
+        service.joinCaptureWork()
+
+        val stored = dao.search().single().notificationKey
+        assertNotNull(stored)
+        assertFalse(stored!!.contains("alice"))
+        assertEquals(NotificationCaptureService.identityOf(rawKey), stored)
+    }
+
+    /** Rows captured before the migration have no key; removal still finds them. */
+    @Test
+    fun `removal falls back to package and time for pre-migration rows`() = runBlocking {
+        realDao.insert(
+            NotificationRecord(
+                packageName = "com.legacy",
+                title = "t",
+                text = "x",
+                postedAt = 4_000L,
+                category = null,
+                ongoing = false,
+                notificationKey = null
+            )
+        )
+        service.onNotificationRemoved(
+            mockSbn(key = "legacy", pkg = "com.legacy", postTime = 4_000L)
+        )
+        service.joinCaptureWork()
+
+        assertNotNull(dao.search().single().removedAt)
+    }
+
     @Test
     fun `onNotificationRemoved ignores own package`() = runBlocking {
         val sbn = mockSbn(pkg = "com.rousecontext.foo", postTime = 1_000L)
@@ -300,6 +409,7 @@ class NotificationCaptureServiceTest {
         // Swap in a dao that throws. Use a child service wired manually with
         // Koin, so the failure path exercises the catch block.
         val failingDao = mockk<NotificationDao>()
+        coEvery { failingDao.findOpenByKey(any()) } returns null
         coEvery { failingDao.insert(any()) } throws RuntimeException("boom")
 
         stopKoin()
@@ -327,8 +437,7 @@ class NotificationCaptureServiceTest {
     @Test
     fun `onNotificationRemoved swallows dao exceptions`() {
         val failingDao = mockk<NotificationDao>()
-        coEvery { failingDao.findByPackageAndTime(any(), any()) } throws
-            RuntimeException("boom")
+        coEvery { failingDao.findOpenByKey(any()) } throws RuntimeException("boom")
 
         stopKoin()
         startKoin {
@@ -346,7 +455,7 @@ class NotificationCaptureServiceTest {
         val sbn = mockSbn(pkg = "com.slack.android")
         failService.onNotificationRemoved(sbn)
         runBlocking { failService.joinCaptureWork() }
-        coVerify { failingDao.findByPackageAndTime(any(), any()) }
+        coVerify { failingDao.findOpenByKey(any()) }
 
         failController.destroy()
     }

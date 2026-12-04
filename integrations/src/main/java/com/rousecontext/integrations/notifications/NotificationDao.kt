@@ -50,8 +50,9 @@ interface NotificationDao {
     suspend fun deleteOlderThan(cutoffMillis: Long): Int
 
     /**
-     * Find a record by its posted timestamp and package name (used to correlate
-     * removal events with posted events when the notification key changes).
+     * Find a record by its posted timestamp and package name. Only used to
+     * correlate a removal with a row captured before schema version 2, which
+     * has no [NotificationRecord.notificationKey].
      */
     @Query(
         "SELECT * FROM notification_records " +
@@ -59,6 +60,38 @@ interface NotificationDao {
             "LIMIT 1"
     )
     suspend fun findByPackageAndTime(packageName: String, postedAt: Long): NotificationRecord?
+
+    /**
+     * The still-showing row for a notification identity (#830), if any. Rows
+     * already marked removed are skipped, so a re-post after dismissal starts
+     * a new row instead of reviving the old one.
+     */
+    @Query(
+        "SELECT * FROM notification_records " +
+            "WHERE notificationKey = :notificationKey AND removedAt IS NULL " +
+            "ORDER BY id DESC LIMIT 1"
+    )
+    suspend fun findOpenByKey(notificationKey: String): NotificationRecord?
+
+    /**
+     * Applies an update of a still-showing notification to its row. Leaves
+     * [NotificationRecord.actionsTaken] and [NotificationRecord.removedAt]
+     * alone, so an update never discards an action recorded on that row.
+     */
+    @Suppress("LongParameterList")
+    @Query(
+        "UPDATE notification_records SET title = :title, text = :text, " +
+            "postedAt = :postedAt, category = :category, ongoing = :ongoing " +
+            "WHERE id = :id"
+    )
+    suspend fun updateContent(
+        id: Long,
+        title: String?,
+        text: String?,
+        postedAt: Long,
+        category: String?,
+        ongoing: Boolean
+    )
 
     @Query(
         "UPDATE notification_records SET actionsTaken = :actionsTaken WHERE id = :id"

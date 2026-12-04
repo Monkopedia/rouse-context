@@ -5,14 +5,18 @@ import android.service.notification.StatusBarNotification
 import android.util.Log
 import androidx.annotation.VisibleForTesting
 import com.rousecontext.notifications.FieldEncryptor
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.koin.android.ext.android.inject
 
 /**
@@ -39,6 +43,16 @@ class NotificationCaptureService : NotificationListenerService() {
 
     private val encryptor: FieldEncryptor by inject()
 
+    /**
+     * Serializes every history write (#830). Each one is a read-then-write on a
+     * notification's row ([upsert], removal), so two overlapping updates of
+     * one key would otherwise both miss the row and both insert. The mutex is
+     * fair, and [launchWrite] reaches it on the caller's thread, so writes
+     * also apply in the order the system delivered the callbacks: a removal
+     * can no longer overtake the post it removes.
+     */
+    private val writeLock = Mutex()
+
     override fun onListenerConnected() {
         instance = this
         seedActiveNotifications()
@@ -55,23 +69,10 @@ class NotificationCaptureService : NotificationListenerService() {
                 val active = activeNotifications ?: return@launch
                 val candidates = active.filter { !isOwnPackage(it.packageName) }
                 for (sbn in candidates) {
-                    val existing = dao.findByPackageAndTime(sbn.packageName, sbn.postTime)
-                    if (existing != null) continue
-
-                    val extras = sbn.notification.extras
-                    val record = NotificationRecord(
-                        packageName = sbn.packageName,
-                        title = encryptor.encrypt(
-                            extras.getCharSequence("android.title")?.toString()
-                        ),
-                        text = encryptor.encrypt(
-                            extras.getCharSequence("android.text")?.toString()
-                        ),
-                        postedAt = sbn.postTime,
-                        category = sbn.notification.category,
-                        ongoing = sbn.isOngoing
-                    )
-                    dao.insert(record)
+                    // Upsert, so reconnecting re-seeds still-showing
+                    // notifications into their existing rows (#830).
+                    val record = recordOf(sbn)
+                    writeLock.withLock { upsert(record) }
                 }
             } catch (_: Exception) {
                 // Best-effort seeding - don't crash the listener service
@@ -88,20 +89,12 @@ class NotificationCaptureService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (isOwnPackage(sbn.packageName)) return
 
-        val extras = sbn.notification.extras
         // Encryption stays on the listener thread, serial as before, so a burst
         // of notifications adds no parallel keystore load. It sits inside the
         // guard (#840): a keystore failure drops this one notification instead
         // of the whole app.
         val record = try {
-            NotificationRecord(
-                packageName = sbn.packageName,
-                title = encryptor.encrypt(extras.getCharSequence("android.title")?.toString()),
-                text = encryptor.encrypt(extras.getCharSequence("android.text")?.toString()),
-                postedAt = sbn.postTime,
-                category = sbn.notification.category,
-                ongoing = sbn.isOngoing
-            )
+            recordOf(sbn)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -109,9 +102,55 @@ class NotificationCaptureService : NotificationListenerService() {
             return
         }
 
-        serviceScope.launch {
+        launchWrite { upsert(record) }
+    }
+
+    private fun recordOf(sbn: StatusBarNotification): NotificationRecord {
+        val extras = sbn.notification.extras
+        return NotificationRecord(
+            packageName = sbn.packageName,
+            title = encryptor.encrypt(extras.getCharSequence("android.title")?.toString()),
+            text = encryptor.encrypt(extras.getCharSequence("android.text")?.toString()),
+            postedAt = sbn.postTime,
+            category = sbn.notification.category,
+            ongoing = sbn.isOngoing,
+            notificationKey = identityOf(sbn.key)
+        )
+    }
+
+    /**
+     * Android re-posts the same key for every update of a notification, so an
+     * update rewrites the notification's still-showing row instead of adding
+     * one (#830). Call with [writeLock] held.
+     */
+    private suspend fun upsert(record: NotificationRecord) {
+        val open = record.notificationKey?.let { dao.findOpenByKey(it) }
+        if (open == null) {
+            dao.insert(record)
+        } else {
+            dao.updateContent(
+                id = open.id,
+                title = record.title,
+                text = record.text,
+                postedAt = record.postedAt,
+                category = record.category,
+                ongoing = record.ongoing
+            )
+        }
+    }
+
+    /**
+     * Launches a best-effort history write under [writeLock].
+     *
+     * [CoroutineStart.UNDISPATCHED] runs the coroutine on the caller's thread
+     * up to its first suspension, so it queues on the fair [writeLock] in the
+     * order the callbacks arrived; a dispatched start would let the IO pool
+     * reorder a post and its removal.
+     */
+    private fun launchWrite(block: suspend () -> Unit) {
+        serviceScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                dao.insert(record)
+                writeLock.withLock { block() }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -135,14 +174,16 @@ class NotificationCaptureService : NotificationListenerService() {
 
         val packageName = sbn.packageName
         val postedAt = sbn.postTime
-        serviceScope.launch {
-            try {
-                val existing = dao.findByPackageAndTime(packageName, postedAt)
-                if (existing != null) {
-                    dao.markRemoved(existing.id, System.currentTimeMillis())
-                }
-            } catch (_: Exception) {
-                // Best-effort persistence
+        val key = sbn.key
+        launchWrite {
+            // Matched by identity, not (package, postTime): after updates the
+            // removed sbn carries only the latest post's time (#830).
+            val target = dao.findOpenByKey(identityOf(key))
+                ?: dao.findByPackageAndTime(packageName, postedAt)
+                    // Fallback for rows captured before the key column existed.
+                    ?.takeIf { it.notificationKey == null && it.removedAt == null }
+            if (target != null) {
+                dao.markRemoved(target.id, System.currentTimeMillis())
             }
         }
     }
@@ -205,5 +246,15 @@ class NotificationCaptureService : NotificationListenerService() {
             private set
 
         fun isOwnPackage(packageName: String): Boolean = packageName.startsWith(OWN_PACKAGE_PREFIX)
+
+        /**
+         * The stored identity of a notification: SHA-256 of
+         * `StatusBarNotification.key`, hex-encoded. Deterministic, so it can be
+         * matched in SQL without decrypting anything, and one-way, so the
+         * app-chosen tag inside the key is not kept in the clear.
+         */
+        internal fun identityOf(sbnKey: String): String = MessageDigest.getInstance("SHA-256")
+            .digest(sbnKey.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
     }
 }
