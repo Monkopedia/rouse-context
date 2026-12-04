@@ -15,7 +15,7 @@ use super::jws::{acme_post, jwk_thumbprint};
 use super::protocol::{create_order, get_directory, poll_status, MAX_POLL_ATTEMPTS};
 use super::types::{base64url, AcmeAuthorization, AcmeChallenge, AcmeOrder};
 use super::{AcmeClient, AcmeError, CertificateBundle};
-use crate::dns_challenge::{DnsChallengeProvider, DnsError};
+use crate::dns_challenge::{DnsChallengeProvider, DnsError, TxtHandle};
 
 /// Real ACME client that performs DNS-01 challenges via an injected
 /// [`DnsChallengeProvider`].
@@ -414,10 +414,17 @@ impl RealAcmeClient {
             .publish_txt(&txt_name, &dns_value)
             .await
             .map_err(dns_to_acme_err)?;
+        // From here on the record is removed on every path, including this
+        // future being dropped (#829).
+        let txt = TxtGuard {
+            dns: self.dns.clone(),
+            handle: Some(handle),
+            txt_name: txt_name.clone(),
+        };
 
         // Verify DNS propagation by polling public DNS resolvers
         if let Err(e) = self.dns.wait_for_propagation(&txt_name, &dns_value).await {
-            self.dns.delete_txt(&handle).await;
+            txt.delete().await;
             return Err(dns_to_acme_err(e));
         }
 
@@ -425,8 +432,7 @@ impl RealAcmeClient {
             .respond_and_await(kid, nonce, authz_url, dns_challenge)
             .await;
 
-        // Always clean up the DNS TXT record
-        self.dns.delete_txt(&handle).await;
+        txt.delete().await;
         result
     }
 
@@ -663,6 +669,61 @@ fn cert_matches_csr_key(cert_pem: &str, csr_der: &[u8]) -> bool {
     cert.tbs_certificate.subject_pki.raw == csr.certification_request_info.subject_pki.raw
 }
 
+/// Deletes a published challenge TXT record. [`TxtGuard::delete`] removes it
+/// inline; if the guard is dropped first (the issuance future was
+/// cancelled), the delete runs in a spawned task.
+struct TxtGuard {
+    dns: Arc<dyn DnsChallengeProvider>,
+    handle: Option<TxtHandle>,
+    txt_name: String,
+}
+
+impl TxtGuard {
+    async fn delete(mut self) {
+        if let Some(handle) = &self.handle {
+            self.dns.delete_txt(handle).await;
+        }
+        self.handle = None;
+    }
+}
+
+impl Drop for TxtGuard {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        warn!(
+            txt_name = %self.txt_name,
+            "ACME issuance cancelled with the challenge TXT record published; deleting it"
+        );
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                let dns = self.dns.clone();
+                rt.spawn(async move { dns.delete_txt(&handle).await });
+            }
+            Err(_) => warn!(
+                txt_name = %self.txt_name,
+                "No runtime to delete the challenge TXT record; the next issuance's stale cleanup removes it"
+            ),
+        }
+    }
+}
+
+/// Logs a WARN naming the subdomain if issuance is dropped before it
+/// finishes, so a cancellation is never silent (#829).
+struct CancelGuard<'a> {
+    subdomain: &'a str,
+    finished: bool,
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            warn!(subdomain = %self.subdomain, "ACME certificate issuance cancelled before completion");
+        }
+    }
+}
+
 #[async_trait]
 impl AcmeClient for RealAcmeClient {
     async fn issue_certificate(
@@ -670,9 +731,14 @@ impl AcmeClient for RealAcmeClient {
         subdomain: &str,
         device_csr_der: Option<&[u8]>,
     ) -> Result<CertificateBundle, AcmeError> {
+        let mut cancelled = CancelGuard {
+            subdomain,
+            finished: false,
+        };
         let result = self
             .issue_certificate_inner(subdomain, device_csr_der)
             .await;
+        cancelled.finished = true;
         if let Err(e) = &result {
             // Callers turn this into an HTTP error for the device and do not
             // log it, so without this line an issuance failure leaves no trace
@@ -740,8 +806,6 @@ mod tests {
             Ok(())
         }
     }
-
-    use crate::dns_challenge::TxtHandle;
 
     /// The RealAcmeClient constructor accepts any DnsChallengeProvider.
     /// This test just verifies the wiring compiles and an Arc<Mock> can be
