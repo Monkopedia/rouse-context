@@ -322,14 +322,15 @@ class RelayApiClient(
      * all the relay sends) and falls back to the JSON envelope's
      * `retry_after_secs`, which relays older than #785 sent alone. Returns
      * null when neither names a usable delay; callers then apply their own
-     * default (e.g. `CertRenewalWorker`'s fallback backoff).
+     * default (e.g. `CertRenewalWorker`'s fallback backoff). Either value is
+     * capped at [MAX_RETRY_AFTER_SECONDS].
      */
     private suspend fun retryAfterSeconds(response: HttpResponse): Long? {
         response.headers[HttpHeaders.RetryAfter]
             ?.trim()
             ?.toLongOrNull()
             ?.takeIf { it >= 0 }
-            ?.let { return it }
+            ?.let { return it.coerceAtMost(MAX_RETRY_AFTER_SECONDS) }
         val body = try {
             response.bodyAsText()
         } catch (e: CancellationException) {
@@ -339,7 +340,9 @@ class RelayApiClient(
             return null
         }
         return try {
-            lenientJson.decodeFromString<RateLimitedBody>(body).retryAfterSecs?.takeIf { it >= 0 }
+            lenientJson.decodeFromString<RateLimitedBody>(body).retryAfterSecs
+                ?.takeIf { it >= 0 }
+                ?.coerceAtMost(MAX_RETRY_AFTER_SECONDS)
         } catch (_: SerializationException) {
             null
         } catch (_: IllegalArgumentException) {
@@ -354,6 +357,13 @@ class RelayApiClient(
     )
 
     companion object {
+        /**
+         * Upper bound on a relay-supplied retry delay: one year. Well above the
+         * longest legitimate delay (30-day rotation cooldown), and far below what
+         * overflows WorkManager's `setInitialDelay` or `now + seconds * 1000`.
+         */
+        const val MAX_RETRY_AFTER_SECONDS: Long = 365L * 86_400L
+
         private val lenientJson = Json { ignoreUnknownKeys = true }
 
         fun createDefaultClient(): HttpClient = HttpClient {

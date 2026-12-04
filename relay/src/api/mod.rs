@@ -30,6 +30,13 @@ pub struct ApiError {
     pub retry_after_secs: Option<u64>,
 }
 
+/// Upper bound on any `Retry-After` the relay sends: one year.
+///
+/// Well above the longest legitimate delay (the 30-day default rotation
+/// cooldown), and far below what overflows the app's millisecond arithmetic.
+/// The ACME path otherwise passes the CA's own value through unbounded.
+pub const MAX_RETRY_AFTER_SECS: u64 = 365 * 86_400;
+
 /// A 429 response: the status, a standard `Retry-After` header, and the
 /// [`ApiError`] body.
 ///
@@ -41,14 +48,15 @@ pub type RateLimitedResponse = (StatusCode, [(HeaderName, String); 1], Json<ApiE
 impl ApiError {
     /// Build a 429 whose header and body carry the same delay.
     ///
-    /// The delay is floored at 1 s: a sub-second remaining wait truncates to
-    /// 0, and `Retry-After: 0` would invite an immediate retry.
+    /// The delay is floored at 1 s (a sub-second remaining wait truncates to
+    /// 0, and `Retry-After: 0` would invite an immediate retry) and capped at
+    /// [`MAX_RETRY_AFTER_SECS`].
     fn too_many_requests(
         error: &str,
         message: impl Into<String>,
         retry_after_secs: u64,
     ) -> RateLimitedResponse {
-        let secs = retry_after_secs.max(1);
+        let secs = retry_after_secs.clamp(1, MAX_RETRY_AFTER_SECS);
         (
             StatusCode::TOO_MANY_REQUESTS,
             [(RETRY_AFTER, secs.to_string())],
@@ -343,6 +351,21 @@ mod tests {
         // invite an immediate retry, so the relay rounds up to 1.
         let resp = ApiError::cooldown("m", 0).into_response();
         assert_eq!(retry_after(&resp), Some("1"));
+    }
+
+    #[test]
+    fn retry_after_is_capped_at_one_year() {
+        // The ACME path passes the CA's own Retry-After through; an absurd
+        // value must not reach the app, whose scheduler and date formatting
+        // overflow on it (#785 review).
+        for resp in [
+            ApiError::acme_rate_limited("m", u64::MAX).into_response(),
+            ApiError::cooldown("m", MAX_RETRY_AFTER_SECS + 1).into_response(),
+        ] {
+            assert_eq!(retry_after(&resp), Some("31536000"));
+        }
+        let resp = ApiError::rate_limited("m", MAX_RETRY_AFTER_SECS).into_response();
+        assert_eq!(retry_after(&resp), Some("31536000"));
     }
 
     #[test]

@@ -321,6 +321,31 @@ class RelayApiClientTest {
     }
 
     @Test
+    fun `renew 429 caps an absurd header at one year`(): Unit = runBlocking {
+        val result = renewAgainst429(
+            retryAfterHeader = "9000000000000000",
+            body = """{"error":"acme_rate_limited","message":"m"}"""
+        )
+
+        assertEquals(RelayApiResult.RateLimited(retryAfterSeconds = 365L * 86_400L), result)
+        assertEquals(365L * 86_400L, RelayApiClient.MAX_RETRY_AFTER_SECONDS)
+    }
+
+    @Test
+    fun `renew 429 caps an absurd body field at one year`(): Unit = runBlocking {
+        val result = renewAgainst429(
+            retryAfterHeader = null,
+            body = """{"error":"acme_rate_limited","message":"m",""" +
+                """"retry_after_secs":9000000000000000}"""
+        )
+
+        assertEquals(
+            RelayApiResult.RateLimited(retryAfterSeconds = RelayApiClient.MAX_RETRY_AFTER_SECONDS),
+            result
+        )
+    }
+
+    @Test
     fun `renew 429 with no delay anywhere stays null for the caller default`(): Unit = runBlocking {
         // null is the existing contract: CertRenewalWorker substitutes its
         // own default backoff when the relay names no delay.

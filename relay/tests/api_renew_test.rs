@@ -637,3 +637,46 @@ async fn renew_acme_rate_limited_sends_retry_after_header() {
     assert_eq!(json["error"], "acme_rate_limited");
     assert_eq!(json["retry_after_secs"], 604_800);
 }
+
+/// An absurd CA `Retry-After` is capped at one year before it reaches the
+/// device, in both the header and the body (#785 review).
+#[tokio::test]
+async fn renew_acme_rate_limited_caps_absurd_ca_retry_after() {
+    let (signing_key, record) = setup_device();
+    let firestore = Arc::new(MockFirestore::new().with_device("brave-falcon", record));
+    let acme = MockAcme::rate_limited();
+    *acme.should_fail.lock().unwrap() = Some(rouse_relay::acme::AcmeError::RateLimited {
+        retry_after_secs: u64::MAX,
+    });
+    let app = make_app(firestore, acme, MockFirebaseAuth::new());
+
+    let csr_b64 = generate_real_csr();
+    let csr_der = BASE64.decode(&csr_b64).unwrap();
+    let csr_sig: Signature = signing_key.sign(&csr_der);
+    let ts = now_secs();
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/renew")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "subdomain": "brave-falcon",
+                "csr": csr_b64,
+                "signature": BASE64.encode(csr_sig.to_der().as_bytes()),
+                "auth_timestamp": ts,
+                "auth_nonce": "renew-nonce-cap",
+                "auth_signature": sign_renew_proof(&signing_key, ts, "renew-nonce-cap")
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+    assert_eq!(resp.status(), 429);
+    assert_eq!(retry_after_header_secs(resp.headers()), 365 * 86_400);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["retry_after_secs"], 365 * 86_400);
+}

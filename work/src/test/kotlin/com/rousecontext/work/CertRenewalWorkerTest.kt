@@ -15,6 +15,7 @@ import com.rousecontext.tunnel.FileProviderBlocklistStore
 import com.rousecontext.tunnel.ProviderBlocklist
 import com.rousecontext.tunnel.ProviderBlocklistFetcher
 import com.rousecontext.tunnel.ProviderBlocklistResponse
+import com.rousecontext.tunnel.RelayApiClient
 import com.rousecontext.tunnel.RelayApiResult
 import com.rousecontext.tunnel.RenewalResult
 import kotlinx.coroutines.runBlocking
@@ -151,6 +152,26 @@ class CertRenewalWorkerTest {
         assertTrue(
             "Delayed renewal must fire at ~retry_after (was ${scheduledAt - before}ms)",
             scheduledAt in (before + 90_000L)..(System.currentTimeMillis() + 90_000L)
+        )
+    }
+
+    @Test
+    fun `absurd retry_after is capped and still reschedules instead of throwing`() = runBlocking {
+        // WorkManager's setInitialDelay throws on a delay that overflows its
+        // millisecond arithmetic; the worker must cap first (#785 review).
+        val workManager = initTestWorkManager()
+        val before = System.currentTimeMillis()
+
+        val result = runRateLimited(retryAfterSeconds = Long.MAX_VALUE)
+
+        assertEquals(Result.success(), result)
+        val pending = pendingDelayed(workManager)
+        assertEquals("Exactly one delayed renewal must be pending", 1, pending.size)
+        val capMs = RelayApiClient.MAX_RETRY_AFTER_SECONDS * 1_000L
+        val scheduledAt = pending.single().nextScheduleTimeMillis
+        assertTrue(
+            "Delayed renewal must fire at the one-year cap (was ${scheduledAt - before}ms)",
+            scheduledAt in (before + capMs)..(System.currentTimeMillis() + capMs)
         )
     }
 

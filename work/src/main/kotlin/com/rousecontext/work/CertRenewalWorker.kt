@@ -10,6 +10,7 @@ import com.rousecontext.tunnel.CertificateStore
 import com.rousecontext.tunnel.FirebaseRenewalCredentials
 import com.rousecontext.tunnel.KeypairRenewalCredentials
 import com.rousecontext.tunnel.ProviderBlocklist
+import com.rousecontext.tunnel.RelayApiClient
 import com.rousecontext.tunnel.RenewalResult
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
@@ -246,7 +247,10 @@ class CertRenewalWorker(context: Context, params: WorkerParameters) :
             Result.retry()
         }
         is RenewalResult.RateLimited -> {
-            val retryAfter = result.retryAfterSeconds ?: DEFAULT_RATE_LIMIT_BACKOFF_SECONDS
+            // Capped so an absurd value can't overflow setInitialDelay (#785 review);
+            // RelayApiClient caps too, but RenewalResult has other producers.
+            val retryAfter = (result.retryAfterSeconds ?: DEFAULT_RATE_LIMIT_BACKOFF_SECONDS)
+                .coerceIn(0L, RelayApiClient.MAX_RETRY_AFTER_SECONDS)
             Log.w(TAG, "Cert renewal rate-limited, retry after ${retryAfter}s")
             recordLastAttempt(Outcome.RATE_LIMITED)
             rescheduleWithDelay(retryAfter)
