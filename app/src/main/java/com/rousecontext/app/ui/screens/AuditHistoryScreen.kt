@@ -132,6 +132,8 @@ data class AuditHistoryEntry(
     /**
      * Set for a call to a third-party provider (#851): the app's name, shown
      * with the "Third-party" chip. Audit rows never show the install source.
+     * [com.rousecontext.app.thirdparty.REMOVED_THIRD_PARTY_APP] when the name
+     * is gone: the row then says "Removed app" (#875).
      */
     val thirdPartyApp: String? = null
 )

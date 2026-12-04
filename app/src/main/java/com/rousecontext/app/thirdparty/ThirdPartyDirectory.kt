@@ -6,6 +6,7 @@ import com.rousecontext.integrations.external.ExternalProviderManager
 import com.rousecontext.integrations.external.ExternalProviderRecord
 import com.rousecontext.integrations.external.PauseReason
 import com.rousecontext.integrations.external.SigningIdentity
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -30,8 +31,11 @@ interface ThirdPartyDirectory {
         ExternalIntegrationIds.isExternal(integrationId)
 
     /**
-     * The stored display name of an enabled or paused provider, or null. No
-     * package-manager lookup: safe per audit row and on the main thread.
+     * The display name of a provider, or null if it cannot be recovered: the
+     * stored name of an enabled or paused one, else (#875) the last name this
+     * process saw for it, from a disable or from discovery of a still-installed
+     * provider. No package-manager lookup: safe per audit row and on the main
+     * thread.
      */
     fun appName(integrationId: String): String?
 
@@ -85,12 +89,18 @@ interface ThirdPartyDirectory {
 }
 
 /**
+ * The [auditLabel] of a third-party provider whose name cannot be recovered
+ * (#875): the row shows a generic "Removed app" instead of the integration id.
+ */
+const val REMOVED_THIRD_PARTY_APP = ""
+
+/**
  * The name an audit row shows next to the "Third-party" chip for [provider],
- * or null for a built-in. A provider whose app was removed keeps the chip and
- * falls back to its integration id.
+ * or null for a built-in. A provider whose name cannot be recovered keeps the
+ * chip and shows [REMOVED_THIRD_PARTY_APP], never its integration id (#875).
  */
 fun ThirdPartyDirectory.auditLabel(provider: String): String? =
-    if (isThirdParty(provider)) appName(provider) ?: provider else null
+    if (isThirdParty(provider)) appName(provider) ?: REMOVED_THIRD_PARTY_APP else null
 
 /**
  * The platform facts about an installed app that the UI shows. Blocking
@@ -118,9 +128,21 @@ class ExternalProviderDirectory(
 
     override val changes: Flow<Unit> = manager.allRecords.map { }
 
+    /**
+     * Names of providers no longer enabled, by integration id (#875): kept at
+     * disable and refreshed by discovery, so their past audit rows still name
+     * them. Lost with the process; discovery restores installed ones.
+     */
+    private val pastNames = ConcurrentHashMap<String, String>()
+
     override fun appName(integrationId: String): String? = manager.allRecords.value
         .firstOrNull { it.integrationId == integrationId }
         ?.displayName
+        ?: pastNames[integrationId]
+
+    private fun remember(provider: DiscoveredProvider) {
+        pastNames[ExternalIntegrationIds.forPackage(provider.packageName)] = provider.displayName
+    }
 
     override suspend fun app(integrationId: String): ThirdPartyApp? {
         val record = manager.allRecords.value
@@ -131,6 +153,7 @@ class ExternalProviderDirectory(
     override suspend fun pickerEntries(): List<ThirdPartyPickerEntry> = withContext(io) {
         val enabled = manager.allRecords.value.map { it.packageName }.toSet()
         manager.discover()
+            .onEach(::remember)
             .filter { it.packageName !in enabled }
             .sortedBy { it.displayName.lowercase() }
             .map { provider ->
@@ -147,6 +170,7 @@ class ExternalProviderDirectory(
 
     private suspend fun details(packageName: String): ThirdPartyEnableDetails? {
         val provider = manager.find(packageName) ?: return null
+        remember(provider)
         val identity = manager.signingIdentity(packageName) ?: return null
         val limits = provider.toolLimits
         return ThirdPartyEnableDetails(
@@ -179,7 +203,10 @@ class ExternalProviderDirectory(
     }
 
     override suspend fun disable(integrationId: String) {
-        packageOf(integrationId)?.let { manager.disable(it) }
+        val record = manager.allRecords.value.firstOrNull { it.integrationId == integrationId }
+            ?: return
+        pastNames[integrationId] = record.displayName
+        manager.disable(record.packageName)
     }
 
     override suspend fun setShareClientName(integrationId: String, share: Boolean) {

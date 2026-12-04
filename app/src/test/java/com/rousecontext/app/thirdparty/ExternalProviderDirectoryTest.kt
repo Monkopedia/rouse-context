@@ -206,14 +206,29 @@ class ExternalProviderDirectoryTest {
             h.directory.disable(id)
             waitFor { h.manager.allRecords.value.isEmpty() }
             assertNull(h.directory.app(id))
-            assertNull(h.directory.appName(id))
+            // #875: its past audit rows still name it.
+            assertEquals("Recipe Box", h.directory.appName(id))
             coroutineContext.cancelChildren()
         }
 
     @Test
-    fun `audit labels fall back to the id for a removed provider and skip built-ins`() {
+    fun `a disabled provider that is still installed is named once discovery sees it`() =
+        runBlocking {
+            // #875: nothing enabled (e.g. disabled in an earlier process), app still installed.
+            val h = harness()
+            h.device.install(recipes, "Recipe Box", certA)
+            h.manager.awaitReady()
+            val id = ExternalIntegrationIds.forPackage(recipes)
+            h.directory.pickerEntries()
+            assertEquals("Recipe Box", h.directory.appName(id))
+            assertEquals("Recipe Box", h.directory.auditLabel(id))
+            coroutineContext.cancelChildren()
+        }
+
+    @Test
+    fun `audit labels never show the id of a removed provider and skip built-ins`() {
         val directory = FakeThirdPartyDirectory()
         assertNull(directory.auditLabel("health"))
-        assertEquals("ext-0123456789ab", directory.auditLabel("ext-0123456789ab"))
+        assertEquals(REMOVED_THIRD_PARTY_APP, directory.auditLabel("ext-0123456789ab"))
     }
 }
