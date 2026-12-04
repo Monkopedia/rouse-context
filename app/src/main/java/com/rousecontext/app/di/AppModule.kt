@@ -79,6 +79,7 @@ import com.rousecontext.integrations.external.ProviderBlocklistCheck
 import com.rousecontext.integrations.health.HealthConnectRepository
 import com.rousecontext.integrations.health.RealHealthConnectRepository
 import com.rousecontext.integrations.notifications.NotificationDatabase
+import com.rousecontext.integrations.notifications.NotificationKeyHasher
 import com.rousecontext.mcp.core.AuditListener
 import com.rousecontext.mcp.core.McpSession
 import com.rousecontext.mcp.core.ProviderRegistry
@@ -214,6 +215,8 @@ val appModule = module {
 
     // --- Field encryption ---
     single { FieldEncryptor(androidContext()) }
+    // Notification identity HMAC (#830); its own AndroidKeyStore alias.
+    single { NotificationKeyHasher() }
 
     // --- Notification permission refresher ---
     single { NotificationPermissionRefresher() }
