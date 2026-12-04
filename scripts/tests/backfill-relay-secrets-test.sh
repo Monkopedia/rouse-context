@@ -39,10 +39,23 @@ export REAL_CHMOD
 
 # --- stubs --------------------------------------------------------------------
 
-# Stands in for `gcloud compute ssh <inst> --zone=<z> --command='sudo cat <p>'`.
-# Serves fixture text; never reaches GCE.
+# Stands in for `gcloud compute ssh <inst> --zone=<z> --tunnel-through-iap
+# --command='sudo cat <p>'`. Serves fixture text; never reaches GCE.
+#
+# Refuses any call without `--tunnel-through-iap` (#859): the relay VM accepts
+# SSH only from IAP's range, so without the flag the real call times out. The
+# stub failing makes every case below go RED if the flag is dropped.
 cat > "$sandbox/bin/gcloud" <<'STUB'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GCLOUD_CALLS"
+iap=0
+for arg in "$@"; do
+  if [ "$arg" = "--tunnel-through-iap" ]; then iap=1; fi
+done
+if [ "$iap" -ne 1 ]; then
+  echo "gcloud stub: missing --tunnel-through-iap: $*" >&2
+  exit 98
+fi
 for arg in "$@"; do
   case "$arg" in
     "--command=sudo cat /etc/rouse-relay/env")
@@ -118,23 +131,27 @@ RELAY_GTS_EAB_HMAC RELAY_RUST_LOG RELAY_FIREBASE_SERVICE_ACCOUNT_JSON"
 last_out=""
 last_status=0
 last_attempts=""
+last_gcloud_calls=""
 
 # run_backfill <fail-list> <prompt-answer> <chmod-zero-basename> <env-fixture>
 run_backfill() {
   local fail_list="$1" answer="$2" chmod_zero="$3" env_fixture="$4"
   : > "$sandbox/attempts"
+  : > "$sandbox/gcloud-calls"
   cp "$sandbox/fixtures/$env_fixture" "$sandbox/fixtures/env"
   set +e
   last_out=$(printf '%s\n' "$answer" | env \
     PATH="$sandbox/bin:$PATH" \
     STUB_FIXTURES="$sandbox/fixtures" \
     GH_ATTEMPTS="$sandbox/attempts" \
+    GCLOUD_CALLS="$sandbox/gcloud-calls" \
     GH_FAIL_SECRETS="$fail_list" \
     CHMOD_ZERO_BASENAME="$chmod_zero" \
     bash "$script" Example/fixture-repo 2>&1)
   last_status=$?
   set -e
   last_attempts=$(cat "$sandbox/attempts")
+  last_gcloud_calls=$(cat "$sandbox/gcloud-calls")
 }
 
 # --- assertions ---------------------------------------------------------------
@@ -325,6 +342,28 @@ case_declined_confirmation() {
   end_case "$n" "exit $last_status, nothing pushed"
 }
 
+# #859: the relay VM accepts SSH only through IAP. The stub already refuses a
+# call without the flag; this case names that failure instead of leaving it
+# to surface as "env came back empty" (the script discards gcloud's stderr).
+case_ssh_tunnels_through_iap() {
+  local n='every gcloud ssh call tunnels through IAP'
+  begin_case
+  run_backfill "" yes "" env.full
+  local calls missing
+  calls=$(printf '%s\n' "$last_gcloud_calls" | grep -c 'compute ssh' || true)
+  missing=$(printf '%s\n' "$last_gcloud_calls" | grep 'compute ssh' \
+    | grep -vF -- '--tunnel-through-iap' || true)
+  if [ -n "$missing" ]; then
+    fail "$n -- gcloud ssh call without --tunnel-through-iap" "$missing"
+    case_failed=1
+  elif [ "$calls" -ne 2 ]; then
+    fail "$n -- expected 2 gcloud compute ssh calls, saw $calls" "$last_gcloud_calls"
+    case_failed=1
+  fi
+  end_case "$n" "$calls calls, all via IAP"
+}
+
+case_ssh_tunnels_through_iap
 case_all_success
 case_one_push_fails
 case_later_secrets_still_attempted
