@@ -8,6 +8,9 @@ on:
 jobs:
   renew:
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # OIDC token for Workload Identity Federation (#859)
+      contents: read    # checkout
     steps:
       - uses: actions/checkout@v4
 
@@ -80,11 +83,20 @@ jobs:
           gh secret set RELAY_TLS_KEY --repo ${{ github.repository }} < /tmp/relay-key.pem
           echo "Cert stored in GitHub Secrets"
 
+      # Keyless WIF + IAP-tunnelled SSH, same as relay-deploy.yml (#859).
+      - id: gcp-auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.RELAY_DEPLOY_WIF_PROVIDER }}
+          service_account: ${{ vars.RELAY_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
       - name: Deploy cert to VPS
         env:
-          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
+          RELAY_INSTANCE: relay
+          RELAY_ZONE: us-central1-a
           RELAY_TLS_CERT: ${{ secrets.RELAY_TLS_CERT }}
           RELAY_TLS_KEY: ${{ secrets.RELAY_TLS_KEY }}
         run: |
@@ -99,15 +111,16 @@ jobs:
             KEY_FILE=/tmp/relay-key.pem
           fi
 
-          mkdir -p ~/.ssh
-          echo "$SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          gscp() {
+            gcloud compute scp --zone="$RELAY_ZONE" --tunnel-through-iap \
+              --ssh-key-expire-after=1h --quiet "$@"
+          }
 
-          scp -i ~/.ssh/deploy_key "$CERT_FILE" "$VPS_USER@$VPS_HOST":/tmp/relay.pem
-          scp -i ~/.ssh/deploy_key "$KEY_FILE" "$VPS_USER@$VPS_HOST":/tmp/relay-key.pem
+          gscp "$CERT_FILE" "$RELAY_INSTANCE":/tmp/relay.pem
+          gscp "$KEY_FILE" "$RELAY_INSTANCE":/tmp/relay-key.pem
 
-          ssh -i ~/.ssh/deploy_key "$VPS_USER@$VPS_HOST" bash -s <<'EOF'
+          gcloud compute ssh "$RELAY_INSTANCE" --zone="$RELAY_ZONE" --tunnel-through-iap \
+            --ssh-key-expire-after=1h --quiet --command='bash -s' <<'EOF'
           sudo mv /tmp/relay.pem /etc/rouse-relay/tls/relay.pem
           sudo mv /tmp/relay-key.pem /etc/rouse-relay/tls/relay-key.pem
           sudo chown root:relay /etc/rouse-relay/tls/*

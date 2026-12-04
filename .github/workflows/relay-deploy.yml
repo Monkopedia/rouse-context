@@ -6,6 +6,9 @@ on:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # OIDC token for Workload Identity Federation (#859)
+      contents: read    # checkout
     steps:
       - uses: actions/checkout@v4
 
@@ -87,39 +90,57 @@ jobs:
           python3 -c "import json,sys; json.load(open('$RENDER_DIR/firebase-sa.json'))"
           echo "firebase-sa.json: valid JSON"
 
+      # SSH reaches the VM only through IAP TCP forwarding, authenticated as the
+      # relay-deployer service account via keyless Workload Identity
+      # Federation (#859). There is no SSH key secret: gcloud makes a throwaway
+      # key on the runner, registers it with OS Login with a short expiry, and
+      # tunnels through IAP, so port 22 need not be open to the internet. The
+      # relay-deploy WIF pool only accepts this workflow and
+      # relay-cert-renew.yml, from this repo, on refs/heads/main.
+      - id: gcp-auth
+        if: github.ref == 'refs/heads/main'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.RELAY_DEPLOY_WIF_PROVIDER }}
+          service_account: ${{ vars.RELAY_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        if: github.ref == 'refs/heads/main'
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
       - name: Deploy to VPS
         if: github.ref == 'refs/heads/main'
         env:
-          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
+          RELAY_INSTANCE: relay
+          RELAY_ZONE: us-central1-a
         run: |
           set -u -o pipefail
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          gscp() {
+            gcloud compute scp --zone="$RELAY_ZONE" --tunnel-through-iap \
+              --ssh-key-expire-after=1h --quiet "$@"
+          }
 
           # Binary
-          scp -i ~/.ssh/deploy_key \
+          gscp \
             relay/target/x86_64-unknown-linux-musl/release/rouse-relay \
-            "$VPS_USER@$VPS_HOST":/tmp/rouse-relay.new
+            "$RELAY_INSTANCE":/tmp/rouse-relay.new
 
           # Runtime secrets (rendered in previous step)
-          scp -i ~/.ssh/deploy_key \
+          gscp \
             "$RENDER_DIR/env" \
-            "$VPS_USER@$VPS_HOST":/tmp/rouse-relay.env.new
-          scp -i ~/.ssh/deploy_key \
+            "$RELAY_INSTANCE":/tmp/rouse-relay.env.new
+          gscp \
             "$RENDER_DIR/firebase-sa.json" \
-            "$VPS_USER@$VPS_HOST":/tmp/rouse-relay.firebase-sa.json.new
+            "$RELAY_INSTANCE":/tmp/rouse-relay.firebase-sa.json.new
 
           # Provider blocklist seed (#852). Installed only if the host has no
           # blocklist yet; the live file is hand-edited and never overwritten.
-          scp -i ~/.ssh/deploy_key \
+          gscp \
             deploy/provider-blocklist.toml \
-            "$VPS_USER@$VPS_HOST":/tmp/rouse-relay.provider-blocklist.toml.new
+            "$RELAY_INSTANCE":/tmp/rouse-relay.provider-blocklist.toml.new
 
-          ssh -i ~/.ssh/deploy_key "$VPS_USER@$VPS_HOST" bash -s <<'EOF'
+          gcloud compute ssh "$RELAY_INSTANCE" --zone="$RELAY_ZONE" --tunnel-through-iap \
+            --ssh-key-expire-after=1h --quiet --command='bash -s' <<'EOF'
           set -u -o pipefail
 
           # Binary
