@@ -368,7 +368,12 @@ class TestRelayManager(
      */
     fun start(port: Int): Process {
         writeRelayConfig(port)
-        val adminPort = if (enableTestMode) findFreePort() else null
+        // The caller probed and released [port] before we got here, so a
+        // plain ephemeral probe can return it again (#838). Exclude it.
+        val adminPort = if (enableTestMode) findFreePortExcluding(port) else null
+        check(adminPort != port) {
+            "admin port $adminPort collides with relay port $port (#838)"
+        }
         val relay = startRelay(port, adminPort)
         process = relay
         if (adminPort != null) {
@@ -1153,6 +1158,27 @@ fun findFreePort(): Int {
     val port = socket.localPort
     socket.close()
     return port
+}
+
+/** Probe budget for [findFreePortExcluding]; a repeat is rare, so this is ample. */
+private const val MAX_PORT_PROBES = 20
+
+/**
+ * Find a free TCP port that is not one of [excluded].
+ *
+ * [findFreePort] releases its socket before returning, so a port the caller
+ * already probed (but has not bound yet) is free again and the kernel may hand
+ * it out a second time. Two such ports then collide when the relay binds them
+ * (#838). This re-probes until the port differs from every [excluded] port.
+ *
+ * [probe] is injectable for tests.
+ */
+fun findFreePortExcluding(vararg excluded: Int, probe: () -> Int = ::findFreePort): Int {
+    repeat(MAX_PORT_PROBES) {
+        val port = probe()
+        if (port !in excluded) return port
+    }
+    error("no free port outside ${excluded.toList()} after $MAX_PORT_PROBES probes")
 }
 
 /** Locate the relay binary by walking up from cwd. */
