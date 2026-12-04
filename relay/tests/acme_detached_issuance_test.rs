@@ -17,7 +17,7 @@ use mock_acme::{client, spawn, Authz, Mock};
 use rouse_relay::acme::{AcmeClient, DetachedAcmeClient};
 use rouse_relay::dns_challenge::{DnsChallengeProvider, DnsError, TxtHandle};
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 
@@ -124,6 +124,7 @@ async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
 /// gets that cert without a new order.
 #[tokio::test]
 async fn client_drop_mid_wait_completes_and_later_retry_gets_cert() {
+    init_logs();
     let mock = pending_mock().await;
     let dns = GatedDns::new();
     let tracked = detached(&mock, dns.clone());
@@ -156,6 +157,7 @@ async fn client_drop_mid_wait_completes_and_later_retry_gets_cert() {
 /// the retry joins it rather than starting a second one.
 #[tokio::test]
 async fn retry_during_wait_joins_in_flight_issuance() {
+    init_logs();
     let mock = pending_mock().await;
     let dns = GatedDns::new();
     let tracked = detached(&mock, dns.clone());
@@ -180,6 +182,7 @@ async fn retry_during_wait_joins_in_flight_issuance() {
 /// Concurrent retries for the same subdomain and key share one issuance.
 #[tokio::test]
 async fn concurrent_retries_share_single_issuance() {
+    init_logs();
     let mock = pending_mock().await;
     let dns = GatedDns::new();
     let tracked = detached(&mock, dns.clone());
@@ -203,6 +206,7 @@ async fn concurrent_retries_share_single_issuance() {
 /// in-flight issuance: it waits, then issues its own cert.
 #[tokio::test]
 async fn other_key_waits_for_in_flight_issuance() {
+    init_logs();
     let mock = spawn(
         vec![1, 2],
         vec![
@@ -239,6 +243,7 @@ async fn other_key_waits_for_in_flight_issuance() {
 /// is published still deletes it.
 #[tokio::test]
 async fn cancelled_issuance_deletes_txt_record() {
+    init_logs();
     let mock = pending_mock().await;
     let dns = GatedDns::new();
     let acme = Arc::new(client(&mock, dns.clone()));
@@ -262,6 +267,7 @@ async fn cancelled_issuance_deletes_txt_record() {
 /// attempt starts a fresh issuance.
 #[tokio::test]
 async fn failed_issuance_deletes_txt_record_and_is_not_cached() {
+    init_logs();
     let mock = pending_mock().await;
     mock.inner.lock().unwrap().chall_fails = true;
     let dns = GatedDns::new();
@@ -290,6 +296,7 @@ async fn failed_issuance_deletes_txt_record_and_is_not_cached() {
 /// gets an error, the TXT record is deleted and the entry is dropped.
 #[tokio::test]
 async fn timed_out_issuance_is_abandoned_and_cleans_up() {
+    init_logs();
     let mock = pending_mock().await;
     let dns = GatedDns::new();
     let tracked = Arc::new(
@@ -298,29 +305,22 @@ async fn timed_out_issuance_is_abandoned_and_cleans_up() {
     );
     let key = rcgen::KeyPair::generate().unwrap();
 
-    let (logs, result) = capture_logs(async {
-        let r = tracked
-            .issue_certificate("sub", Some(&device_csr(&key)))
-            .await;
-        eventually("TXT record deleted after timeout", || {
-            dns.count("delete") == 1
-        })
+    let result = tracked
+        .issue_certificate("timeout-sub", Some(&device_csr(&key)))
         .await;
-        r
+    assert!(result.is_err(), "timed-out issuance must fail");
+    eventually("TXT record deleted after timeout", || {
+        dns.count("delete") == 1
     })
     .await;
-    assert!(result.is_err(), "timed-out issuance must fail");
     assert_eq!(tracked.tracked_count(), 0);
-    assert!(
-        logs.lines()
-            .any(|l| l.contains("WARN") && l.contains("timed out") && l.contains("sub")),
-        "expected a WARN naming the subdomain, logs:\n{logs}"
-    );
+    wait_for_warn("timeout-sub", "timed out").await;
 }
 
 /// Finished entries are dropped once the retention window passes.
 #[tokio::test]
 async fn finished_entries_are_cleaned_up() {
+    init_logs();
     let mock = pending_mock().await;
     let dns = GatedDns::new();
     dns.release();
@@ -340,26 +340,21 @@ async fn finished_entries_are_cleaned_up() {
 /// Dropping the raw issuance future logs a WARN naming the subdomain.
 #[tokio::test]
 async fn cancelled_issuance_logs_warn_with_subdomain() {
+    init_logs();
     let mock = pending_mock().await;
     let dns = GatedDns::new();
     let acme = Arc::new(client(&mock, dns.clone()));
 
-    let (logs, ()) = capture_logs(async {
-        let task = {
-            let acme = acme.clone();
-            tokio::spawn(async move { acme.issue_certificate("sub", None).await.is_ok() })
-        };
-        dns.wait_entered().await;
-        task.abort();
-        let _ = task.await;
-        eventually("TXT record deleted", || dns.count("delete") == 1).await;
-    })
-    .await;
-    assert!(
-        logs.lines()
-            .any(|l| l.contains("WARN") && l.contains("cancelled") && l.contains("sub")),
-        "expected a cancellation WARN naming the subdomain, logs:\n{logs}"
-    );
+    let task = {
+        let acme = acme.clone();
+        tokio::spawn(async move { acme.issue_certificate("cancel-sub", None).await.is_ok() })
+    };
+    // Cancel only once issuance is parked in the propagation wait.
+    dns.wait_entered().await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    wait_for_warn("cancel-sub", "cancelled").await;
+    eventually("TXT record deleted", || dns.count("delete") == 1).await;
 }
 
 #[derive(Clone, Default)]
@@ -375,18 +370,48 @@ impl Write for Buf {
     }
 }
 
-/// Run `fut` with a thread-local subscriber capturing log output. Tests run
-/// on a current-thread runtime, so spawned tasks log to it too.
-async fn capture_logs<T>(fut: impl std::future::Future<Output = T>) -> (String, T) {
-    let buf = Buf::default();
-    let writer = buf.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    let out = fut.await;
-    let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-    (logs, out)
+/// Log output of the whole test binary.
+///
+/// One process-wide subscriber, installed before any test logs. A per-test
+/// `set_default` subscriber is not reliable here: tracing caches each
+/// callsite's interest globally, and a callsite first hit by another test's
+/// thread (no subscriber there) can be cached as "never", silently dropping
+/// it for the capturing test too. That was the flake in the relay deploy
+/// run (#829 follow-up): the captured logs stopped at the one callsite the
+/// capturing test happened to register first.
+static LOGS: OnceLock<Buf> = OnceLock::new();
+
+fn init_logs() -> &'static Buf {
+    LOGS.get_or_init(|| {
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("one global subscriber");
+        buf
+    })
+}
+
+/// Wait (bounded) for a WARN line naming `subdomain` and containing
+/// `needle`. Tests use distinct subdomains, so lines from concurrently
+/// running tests do not match.
+async fn wait_for_warn(subdomain: &str, needle: &str) {
+    let logs = init_logs();
+    let subdomain_field = format!("subdomain={subdomain}");
+    let matches = || {
+        String::from_utf8_lossy(&logs.0.lock().unwrap())
+            .lines()
+            .any(|l| l.contains("WARN") && l.contains(needle) && l.contains(&subdomain_field))
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !matches() {
+        if tokio::time::Instant::now() >= deadline {
+            let all = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+            panic!("no WARN with {needle:?} and {subdomain_field}; logs:\n{all}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
