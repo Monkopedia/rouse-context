@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.sp
 import com.rousecontext.app.R
 import com.rousecontext.app.thirdparty.InstallSource
 import com.rousecontext.app.thirdparty.ThirdPartyApp
+import com.rousecontext.app.thirdparty.ThirdPartyLabel
 import com.rousecontext.app.thirdparty.longLabel
 import com.rousecontext.app.thirdparty.shortLabel
 import com.rousecontext.app.ui.format.ThirdPartyFormat
@@ -49,6 +50,13 @@ import com.rousecontext.app.ui.theme.LocalExtendedColors
  */
 
 private val CHIP_CORNER = 10.dp
+
+/** The text of a [ThirdPartyLabel]: the app's name, or "Removed app" (#875, #880). */
+@Composable
+fun ThirdPartyLabel.text(): String = when (this) {
+    is ThirdPartyLabel.Named -> name
+    ThirdPartyLabel.Removed -> stringResource(R.string.third_party_removed_app)
+}
 
 /** The "Third-party" label used on every surface: outlined, with a puzzle piece. */
 @Composable

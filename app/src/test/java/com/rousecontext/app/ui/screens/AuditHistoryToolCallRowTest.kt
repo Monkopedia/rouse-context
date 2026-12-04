@@ -5,7 +5,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
-import com.rousecontext.app.thirdparty.REMOVED_THIRD_PARTY_APP
+import com.rousecontext.app.thirdparty.ThirdPartyLabel
 import com.rousecontext.app.ui.theme.RouseContextTheme
 import org.junit.Rule
 import org.junit.Test
@@ -116,7 +116,7 @@ class AuditHistoryToolCallRowTest {
                                         provider = "ext-0123456789ab",
                                         durationMs = 89,
                                         arguments = "{}",
-                                        thirdPartyApp = REMOVED_THIRD_PARTY_APP
+                                        thirdPartyApp = ThirdPartyLabel.Removed
                                     )
                                 )
                             )

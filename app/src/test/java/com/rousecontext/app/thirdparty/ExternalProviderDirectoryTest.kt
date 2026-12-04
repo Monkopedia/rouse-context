@@ -1,6 +1,7 @@
 package com.rousecontext.app.thirdparty
 
 import androidx.compose.ui.graphics.ImageBitmap
+import com.rousecontext.app.ui.navigation.destinations.auditDetailState
 import com.rousecontext.integrations.external.DiscoveredProvider
 import com.rousecontext.integrations.external.ExternalIntegrationIds
 import com.rousecontext.integrations.external.ExternalProviderManager
@@ -11,6 +12,7 @@ import com.rousecontext.integrations.external.ProviderEnvironment
 import com.rousecontext.integrations.external.ProviderLinkFactory
 import com.rousecontext.integrations.external.SigningIdentity
 import com.rousecontext.integrations.external.ToolLimits
+import com.rousecontext.notifications.audit.AuditEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelChildren
@@ -221,14 +223,35 @@ class ExternalProviderDirectoryTest {
             val id = ExternalIntegrationIds.forPackage(recipes)
             h.directory.pickerEntries()
             assertEquals("Recipe Box", h.directory.appName(id))
-            assertEquals("Recipe Box", h.directory.auditLabel(id))
+            assertEquals(ThirdPartyLabel.Named("Recipe Box"), h.directory.auditLabel(id))
             coroutineContext.cancelChildren()
         }
+
+    @Test
+    fun `the audit detail names a disabled provider that is still installed`() = runBlocking {
+        // #880: disabled in an earlier process, so only discovery knows its name.
+        val h = harness()
+        h.device.install(recipes, "Recipe Box", certA)
+        h.manager.awaitReady()
+        val id = ExternalIntegrationIds.forPackage(recipes)
+        val entry = AuditEntry(
+            sessionId = "s",
+            toolName = "search_recipes",
+            provider = id,
+            timestampMillis = 0L,
+            durationMillis = 1L,
+            success = true
+        )
+        val state = auditDetailState(entry, { it }, h.directory)
+        assertNull(state.thirdParty)
+        assertEquals(ThirdPartyLabel.Named("Recipe Box"), state.thirdPartyLabel)
+        coroutineContext.cancelChildren()
+    }
 
     @Test
     fun `audit labels never show the id of a removed provider and skip built-ins`() {
         val directory = FakeThirdPartyDirectory()
         assertNull(directory.auditLabel("health"))
-        assertEquals(REMOVED_THIRD_PARTY_APP, directory.auditLabel("ext-0123456789ab"))
+        assertEquals(ThirdPartyLabel.Removed, directory.auditLabel("ext-0123456789ab"))
     }
 }
