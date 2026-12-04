@@ -95,8 +95,10 @@ class MainDashboardViewModel(
      * Whether the bundled TLS stack loaded (#865). Fixed for the process: a
      * native library that failed to load does not come back. `false` shows
      * [SecureTlsUnavailableBanner]; Rouse is then refusing every connection.
+     * A flow so production can resolve it off the main thread: the first read
+     * loads Conscrypt's native library.
      */
-    private val secureTlsAvailable: Boolean = true,
+    secureTlsAvailable: Flow<Boolean> = flowOf(true),
     /**
      * Ticker driving the rolling-24h "Recent Activity" cutoff. Each emission
      * is a fresh wall-clock timestamp that `flatMapLatest` uses to restart
@@ -148,8 +150,8 @@ class MainDashboardViewModel(
         spuriousWakesFlowStarted,
         deliveryActivationStarted,
         batteryExemptStarted,
-        thirdParty.changes.onStart { emit(Unit) }
-    ) { inputs, spurious, deliveryState, batteryExempt, _ ->
+        combine(thirdParty.changes.onStart { emit(Unit) }, secureTlsAvailable) { _, tls -> tls }
+    ) { inputs, spurious, deliveryState, batteryExempt, secureTlsAvailable ->
         val tunnelState = inputs.tunnelState
         val recentEntries = inputs.recentEntries
         val certBanner = inputs.certBanner

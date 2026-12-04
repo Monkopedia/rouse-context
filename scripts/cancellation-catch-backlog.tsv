@@ -77,7 +77,6 @@ core/tunnel/src/jvmMain/kotlin/com/rousecontext/tunnel/CtLogMonitor.kt	check	1	P
 core/tunnel/src/jvmMain/kotlin/com/rousecontext/tunnel/MuxStreamImpl.kt	close	2	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.
 core/tunnel/src/jvmMain/kotlin/com/rousecontext/tunnel/RelayApiClient.kt	executeRequest	1	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.
 core/tunnel/src/jvmMain/kotlin/com/rousecontext/tunnel/TlsAcceptor.kt	close	1	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.
-core/tunnel/src/jvmMain/kotlin/com/rousecontext/tunnel/TlsAcceptor.kt	parsePemPrivateKey	1	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.
 integrations/src/main/java/com/rousecontext/integrations/health/query/SleepQueries.kt	summary	1	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.
 integrations/src/main/java/com/rousecontext/integrations/notifications/NotificationCaptureService.kt	onNotificationRemoved	1	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.
 integrations/src/main/java/com/rousecontext/integrations/notifications/NotificationCaptureService.kt	seedActiveNotifications	1	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.

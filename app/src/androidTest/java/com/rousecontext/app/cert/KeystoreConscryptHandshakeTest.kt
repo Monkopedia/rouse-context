@@ -65,6 +65,12 @@ class KeystoreConscryptHandshakeTest {
 
     @Test
     fun legBServerSignsWithStrongBoxKeystoreKeyOverMlkem() {
+        // setIsStrongBoxBacked is API 28+; below that the spec would silently
+        // produce a TEE key and this would not be a StrongBox test at all.
+        assumeTrue(
+            "StrongBox needs API 28+",
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        )
         val identity = try {
             keystoreKey(DEVICE_ALIAS, strongBox = true)
         } catch (_: StrongBoxUnavailableException) {
@@ -130,6 +136,7 @@ class KeystoreConscryptHandshakeTest {
             .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
             .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_NONE)
             .apply {
+                // Callers skip the StrongBox case below API 28 (assumeTrue).
                 if (strongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     setIsStrongBoxBacked(true)
                 }

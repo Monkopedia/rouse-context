@@ -26,6 +26,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.ConscryptMode
 
 /**
  * Unit tests for [MtlsWebSocketFactory] plus the internal
@@ -53,6 +54,12 @@ import org.robolectric.RobolectricTestRunner
  * synchronously.
  */
 @RunWith(RobolectricTestRunner::class)
+// Robolectric's default ConscryptMode.ON installs a (PQ-capable) Conscrypt as
+// the JVM-wide default provider, which would make a regression back to
+// `SSLContext.getInstance("TLS")` indistinguishable from the bundled stack.
+// OFF leaves the platform default as the JDK's SunJSSE, which cannot offer
+// X25519MLKEM768, so the #865 ClientHello assertion can actually fail.
+@ConscryptMode(ConscryptMode.Mode.OFF)
 class MtlsWebSocketFactoryTest {
 
     private lateinit var context: Context

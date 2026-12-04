@@ -324,7 +324,7 @@ dependencies {
     implementation(libs.okhttp)
     // Bundled Conscrypt: the TLS stack for every Rouse-owned SSLContext (#865),
     // so both legs negotiate X25519MLKEM768. Scoped provider only -- never
-    // installed app-wide (see RouseTls).
+    // installed app-wide (see BundledConscrypt and TlsStack).
     implementation(libs.conscrypt.android)
 
     implementation(libs.splashscreen)

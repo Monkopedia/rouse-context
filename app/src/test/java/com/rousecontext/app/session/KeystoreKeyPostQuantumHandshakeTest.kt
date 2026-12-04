@@ -86,7 +86,13 @@ class KeystoreKeyPostQuantumHandshakeTest {
                 deviceKeyManager = keyManagerHolding(opaqueKey),
                 tlsStack = tlsStack
             )
-            val server = requireNotNull(provider.serverSslContext()).createSSLEngine().apply {
+            val serverContext = requireNotNull(provider.serverSslContext())
+            // Identity, not just behaviour: once any Robolectric class has run
+            // in this JVM, Robolectric's Conscrypt is the default provider and a
+            // platform `SSLContext.getInstance("TLS")` would also negotiate
+            // MLKEM. Only the provider name tells the bundled stack apart.
+            assertEquals(BundledConscrypt.PROVIDER_NAME, serverContext.provider.name)
+            val server = serverContext.createSSLEngine().apply {
                 useClientMode = false
                 BundledConscrypt.advertiseAlpn(this, arrayOf(TlsAcceptor.HTTP_1_1))
             }

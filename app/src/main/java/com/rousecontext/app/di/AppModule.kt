@@ -145,6 +145,8 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.module.dsl.singleOf
@@ -827,7 +829,10 @@ val appModule = module {
             ),
             deliveryWakeSupported = get<BackgroundDelivery>().isSupported,
             thirdParty = get(),
-            secureTlsAvailable = get<TlsStack>().isAvailable
+            secureTlsAvailable = get<TlsStack>().let { stack ->
+                // The first read loads Conscrypt's native library; keep it off main.
+                flow { emit(stack.isAvailable) }.flowOn(Dispatchers.IO)
+            }
         )
     }
     viewModel { AddIntegrationViewModel(get(), get(), get(), thirdParty = get()) }

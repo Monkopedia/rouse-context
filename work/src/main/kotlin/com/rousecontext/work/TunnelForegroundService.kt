@@ -268,6 +268,9 @@ class TunnelForegroundService : LifecycleService() {
             // showing a stale "Connecting…". Reuses updateNotification() so the
             // copy stays identical.
             reconcileNotification()
+            // Cached read on main: WakeDispatcher, the only start path, already
+            // forced the one-time native load on the push receiver's
+            // background thread before starting this service.
             if (!tlsStack.isAvailable) {
                 // Fail closed (#865): never fall back to platform TLS. The
                 // WebSocket factory would refuse anyway; stopping here keeps

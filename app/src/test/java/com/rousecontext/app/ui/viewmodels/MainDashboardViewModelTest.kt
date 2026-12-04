@@ -722,7 +722,7 @@ class MainDashboardViewModelTest {
             batteryOptimizationExempt = batteryExemptFlow,
             deliveryActivation = deliveryActivationFlow,
             deliveryWakeSupported = deliveryWakeSupported,
-            secureTlsAvailable = secureTlsAvailable
+            secureTlsAvailable = flowOf(secureTlsAvailable)
         )
     }
 
