@@ -509,16 +509,33 @@ async fn register_is_rate_limited_per_client_ip() {
         assert_eq!(status, 200, "request {i} within the burst: {json}");
     }
 
-    let (status, json) = send(
+    let resp = tower::ServiceExt::oneshot(
         router_for(ip_a),
         post("/register", keypair_register_body(&key, "a-over")),
     )
-    .await;
+    .await
+    .unwrap();
     assert_eq!(
-        status, 429,
-        "request beyond the burst must be rejected: {json}"
+        resp.status().as_u16(),
+        429,
+        "request beyond the burst must be rejected"
     );
+    // #785: the header names the wait until the next per-IP token, which is
+    // at most one refill interval away.
+    let header_secs = retry_after_header_secs(resp.headers());
+    let refill = rouse_relay::rate_limit::RateLimitConfig::register_per_ip()
+        .refill_interval
+        .as_secs();
+    assert!(
+        (1..=refill).contains(&header_secs),
+        "Retry-After {header_secs} outside (0, {refill}]"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["error"], "rate_limited");
+    assert_eq!(json["retry_after_secs"].as_u64(), Some(header_secs));
 
     let (status, json) = send(
         router_for(ip_b),

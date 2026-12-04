@@ -1,5 +1,6 @@
 package com.rousecontext.tunnel
 
+import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.install
@@ -11,6 +12,7 @@ import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.request.receive
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import java.net.ServerSocket
@@ -111,7 +113,12 @@ class MockRelayServer {
                 post("/renew") {
                     val request = call.receive<RenewRequest>()
                     val response = renewHandler(request)
-                    respondMock(response.status, response.retryAfter, response.body)
+                    respondMock(
+                        response.status,
+                        response.retryAfter,
+                        response.body,
+                        retryAfterHeader = response.retryAfterHeader
+                    )
                 }
                 post("/rotate-secret") {
                     val request = call.receive<UpdateSecretsRequest>()
@@ -122,18 +129,31 @@ class MockRelayServer {
         }.start(wait = false)
     }
 
+    /**
+     * Respond the way the real relay does. A 429 carries its delay both as a
+     * `Retry-After` header and as the JSON envelope's `retry_after_secs`
+     * (#785); [retryAfterHeader] = false models a relay older than #785, which
+     * sent only the body field.
+     */
     private suspend fun io.ktor.server.routing.RoutingContext.respondMock(
         status: Int,
         retryAfter: Long?,
-        body: Any?
+        body: Any?,
+        retryAfterHeader: Boolean = true
     ) {
-        if (retryAfter != null) {
+        if (retryAfter != null && retryAfterHeader) {
             call.response.header("Retry-After", retryAfter.toString())
         }
-        if (body != null) {
-            call.respond(HttpStatusCode.fromValue(status), body)
-        } else {
-            call.respond(HttpStatusCode.fromValue(status), "")
+        when {
+            body != null -> call.respond(HttpStatusCode.fromValue(status), body)
+            status == HttpStatusCode.TooManyRequests.value && retryAfter != null ->
+                call.respondText(
+                    """{"error":"rate_limited","message":"rate limited",""" +
+                        """"retry_after_secs":$retryAfter}""",
+                    ContentType.Application.Json,
+                    HttpStatusCode.TooManyRequests
+                )
+            else -> call.respond(HttpStatusCode.fromValue(status), "")
         }
     }
 
@@ -206,7 +226,9 @@ data class MockCertResponse(
 data class MockRenewResponse(
     val status: Int = 200,
     val body: RenewResponse? = null,
-    val retryAfter: Long? = null
+    val retryAfter: Long? = null,
+    /** False sends [retryAfter] only in the JSON body, as pre-#785 relays did. */
+    val retryAfterHeader: Boolean = true
 )
 
 data class MockUpdateSecretsResponse(val status: Int = 200, val body: UpdateSecretsResponse? = null)

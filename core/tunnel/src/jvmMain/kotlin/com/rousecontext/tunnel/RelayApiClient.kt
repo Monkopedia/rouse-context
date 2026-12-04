@@ -9,11 +9,13 @@ import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 
 /**
@@ -282,10 +284,7 @@ class RelayApiClient(
         val response = block()
         when (response.status.value) {
             200, 201 -> RelayApiResult.Success(response.body<T>())
-            429 -> {
-                val retryAfter = response.headers["Retry-After"]?.toLongOrNull()
-                RelayApiResult.RateLimited(retryAfterSeconds = retryAfter)
-            }
+            429 -> RelayApiResult.RateLimited(retryAfterSeconds = retryAfterSeconds(response))
             else -> {
                 val body = try {
                     response.bodyAsText()
@@ -316,7 +315,46 @@ class RelayApiClient(
         RelayApiResult.NetworkError(cause = e)
     }
 
+    /**
+     * The relay's requested backoff on a 429, in seconds (#785).
+     *
+     * Reads the standard `Retry-After` header (delay-seconds form, which is
+     * all the relay sends) and falls back to the JSON envelope's
+     * `retry_after_secs`, which relays older than #785 sent alone. Returns
+     * null when neither names a usable delay; callers then apply their own
+     * default (e.g. `CertRenewalWorker`'s fallback backoff).
+     */
+    private suspend fun retryAfterSeconds(response: HttpResponse): Long? {
+        response.headers[HttpHeaders.RetryAfter]
+            ?.trim()
+            ?.toLongOrNull()
+            ?.takeIf { it >= 0 }
+            ?.let { return it }
+        val body = try {
+            response.bodyAsText()
+        } catch (_: Exception) {
+            // Same reasoning as the non-2xx branch of executeRequest: the body
+            // is already buffered, so this has no cancellable suspension point.
+            return null
+        }
+        return try {
+            lenientJson.decodeFromString<RateLimitedBody>(body).retryAfterSecs?.takeIf { it >= 0 }
+        } catch (_: SerializationException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    /** The subset of the relay's `ApiError` envelope a 429 needs. */
+    @Serializable
+    private data class RateLimitedBody(
+        @SerialName("retry_after_secs") val retryAfterSecs: Long? = null
+    )
+
     companion object {
+        private val lenientJson = Json { ignoreUnknownKeys = true }
+
         fun createDefaultClient(): HttpClient = HttpClient {
             install(ContentNegotiation) {
                 json(

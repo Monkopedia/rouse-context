@@ -397,6 +397,21 @@ class CertRenewalTest {
     }
 
     @Test
+    fun `rate limited with delay only in body still schedules retry`(): Unit = runBlocking {
+        store.storeCertificate(MockRelayServer.MOCK_CERT_PEM)
+        store.storeSubdomain("test123")
+        val flow = createFlow()
+
+        mockServer.renewHandler = { _ ->
+            MockRenewResponse(status = 429, retryAfter = 7_200, retryAfterHeader = false)
+        }
+
+        val result = flow.renewWithMtls(signature = "sig")
+        assertTrue(result is RenewalResult.RateLimited)
+        assertEquals(7_200L, result.retryAfterSeconds)
+    }
+
+    @Test
     fun `network failure retries with backoff`(): Unit = runBlocking {
         store.storeCertificate(MockRelayServer.MOCK_CERT_PEM)
         store.storeSubdomain("test123")

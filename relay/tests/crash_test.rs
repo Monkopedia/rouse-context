@@ -147,4 +147,7 @@ async fn crash_per_ip_rate_limit_rejects_after_burst() {
         .await
         .unwrap();
     assert_eq!(second.status(), 429);
+    // #785: one token per 60 s, just spent, so the wait is (0, 60].
+    let secs = retry_after_header_secs(second.headers());
+    assert!((1..=60).contains(&secs), "Retry-After {secs} out of range");
 }

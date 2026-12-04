@@ -587,3 +587,53 @@ async fn renew_records_last_seen() {
     assert_eq!(writes[0].0, "brave-falcon");
     assert!(writes[0].1 >= before);
 }
+
+/// #785: when the CA rate-limits issuance, the relay's 429 carries the CA's
+/// delay as a standard `Retry-After` header (the client reads only the
+/// header), matching the body's `retry_after_secs`.
+#[tokio::test]
+async fn renew_acme_rate_limited_sends_retry_after_header() {
+    let (signing_key, record) = setup_device();
+    let firestore = Arc::new(MockFirestore::new().with_device("brave-falcon", record));
+    // MockAcme::rate_limited() reports a 604800 s (7 day) CA backoff.
+    let acme = MockAcme::rate_limited();
+    let auth = MockFirebaseAuth::new();
+
+    let app = make_app(firestore, acme, auth);
+
+    let csr_b64 = generate_real_csr();
+    let csr_der = BASE64.decode(&csr_b64).unwrap();
+    let csr_sig: Signature = signing_key.sign(&csr_der);
+    let csr_sig_b64 = BASE64.encode(csr_sig.to_der().as_bytes());
+
+    let ts = now_secs();
+    let auth_sig = sign_renew_proof(&signing_key, ts, "renew-nonce-429");
+
+    let resp = axum::http::Request::builder()
+        .method("POST")
+        .uri("/renew")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "subdomain": "brave-falcon",
+                "csr": csr_b64,
+                "signature": csr_sig_b64,
+                "auth_timestamp": ts,
+                "auth_nonce": "renew-nonce-429",
+                "auth_signature": auth_sig
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let resp = tower::ServiceExt::oneshot(app, resp).await.unwrap();
+    assert_eq!(resp.status(), 429);
+    assert_eq!(retry_after_header_secs(resp.headers()), 604_800);
+
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"], "acme_rate_limited");
+    assert_eq!(json["retry_after_secs"], 604_800);
+}

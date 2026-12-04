@@ -386,6 +386,7 @@ async fn force_new_within_cooldown_returns_429() {
 
     let resp = tower::ServiceExt::oneshot(app, resp).await.unwrap();
     assert_eq!(resp.status(), 429);
+    let header_secs = retry_after_header_secs(resp.headers());
 
     let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
         .await
@@ -393,6 +394,15 @@ async fn force_new_within_cooldown_returns_429() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["error"].as_str().unwrap(), "cooldown");
     assert!(json["retry_after_secs"].is_number());
+
+    // #785: the header carries the remaining cooldown (just rotated, default
+    // 30 days), and agrees with the body field.
+    assert_eq!(Some(header_secs), json["retry_after_secs"].as_u64());
+    let thirty_days = 30 * 86_400;
+    assert!(
+        header_secs > thirty_days - 60 && header_secs <= thirty_days,
+        "Retry-After should be ~30 days, got {header_secs}"
+    );
 }
 
 #[tokio::test]
