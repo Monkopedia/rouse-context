@@ -206,9 +206,14 @@ Drive Android UI via `uiautomator dump` XML, NOT screencap PNGs (resolution blow
 ## Relay over gcloud
 
 ```bash
-gcloud compute ssh relay --zone=us-central1-a --command='sudo journalctl -u rouse-relay -f'
-gcloud compute ssh relay --zone=us-central1-a --command='systemctl status rouse-relay | head -5'
+gcloud compute ssh relay --zone=us-central1-a --tunnel-through-iap --command='sudo journalctl -u rouse-relay -f'
+gcloud compute ssh relay --zone=us-central1-a --tunnel-through-iap --command='systemctl status rouse-relay | head -5'
 ```
+
+The relay VM accepts SSH only through IAP (port 22 is open only to IAP's
+`35.235.240.0/20` range), so every `gcloud compute ssh`/`scp` to it needs
+`--tunnel-through-iap`; without it the call times out. OS Login is on, so you
+log in as the user mapped from your Google account, not `jmonk`.
 
 ## Common files to know
 

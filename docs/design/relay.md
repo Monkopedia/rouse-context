@@ -223,7 +223,7 @@ Secrets via env vars: `CLOUDFLARE_API_TOKEN`, `FIREBASE_SERVICE_ACCOUNT_JSON`, `
 VPS is stateless — all state is in Firestore. Deploy pipeline (GitHub Actions):
 1. Build relay binary (cross-compile for target arch)
 2. Write relay cert from GitHub Secrets
-3. Deploy binary + cert + relay.toml to VPS via SSH/SCP
+3. Deploy binary + cert + relay.toml to VPS via SSH/SCP, tunnelled through IAP with OS Login (port 22 is open only to IAP's range)
 4. Restart relay service (systemd)
 
 Relay cert for `relay.rousecontext.com` renewed by a separate GitHub Actions scheduled workflow (weekly certbot with Cloudflare DNS plugin), stored in GitHub Secrets.

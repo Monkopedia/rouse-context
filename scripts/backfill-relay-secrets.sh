@@ -45,7 +45,7 @@ GCE_INSTANCE="${GCE_INSTANCE:-relay}"
 GCE_ZONE="${GCE_ZONE:-us-central1-a}"
 
 echo "About to:"
-echo "  1. SSH to GCE instance '${GCE_INSTANCE}' (zone '${GCE_ZONE}')"
+echo "  1. SSH (via IAP) to GCE instance '${GCE_INSTANCE}' (zone '${GCE_ZONE}')"
 echo "  2. Read /etc/rouse-relay/env and /etc/rouse-relay/firebase-sa.json"
 echo "  3. Overwrite these GitHub repo secrets on '${REPO}':"
 echo "       CLOUDFLARE_API_TOKEN"
@@ -83,7 +83,7 @@ trap cleanup EXIT INT TERM
 
 # --- 1. Pull env file ---------------------------------------------------------
 echo "Reading /etc/rouse-relay/env ..."
-gcloud compute ssh "$GCE_INSTANCE" --zone="$GCE_ZONE" \
+gcloud compute ssh "$GCE_INSTANCE" --zone="$GCE_ZONE" --tunnel-through-iap \
   --command='sudo cat /etc/rouse-relay/env' \
   > "$WORK/env" 2>/dev/null
 chmod 600 "$WORK/env"
@@ -133,7 +133,7 @@ extract_into RUST_LOG             "$WORK/rust_log" \
 
 # --- 2. Pull firebase service account JSON ------------------------------------
 echo "Reading /etc/rouse-relay/firebase-sa.json ..."
-gcloud compute ssh "$GCE_INSTANCE" --zone="$GCE_ZONE" \
+gcloud compute ssh "$GCE_INSTANCE" --zone="$GCE_ZONE" --tunnel-through-iap \
   --command='sudo cat /etc/rouse-relay/firebase-sa.json' \
   > "$WORK/firebase-sa.json" 2>/dev/null
 chmod 600 "$WORK/firebase-sa.json"

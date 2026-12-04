@@ -305,7 +305,8 @@ directly by other workflows (e.g. cert renewal), not only at relay runtime.
    or written to stdout.
 2. Base64-decodes `RELAY_FIREBASE_SERVICE_ACCOUNT_JSON` into a JSON file in the
    same tempdir, validates it parses.
-3. `scp`s both files to `/tmp/*.new` on the VPS.
+3. `scp`s both files to `/tmp/*.new` on the VPS, tunnelling through IAP
+   (`--tunnel-through-iap`; port 22 is not open to the internet).
 4. Over SSH: `mv` into `/etc/rouse-relay/`, `chown root:relay`, `chmod 0640`,
    then `systemctl restart rouse-relay`.
 5. `shred -u`s the tempdir on the runner regardless of success/failure.
@@ -335,6 +336,9 @@ rotated), `scripts/backfill-relay-secrets.sh` re-syncs them by SSHing to the
 VPS, reading `/etc/rouse-relay/env` and `firebase-sa.json`, and piping each
 value into `gh secret set`. It never echoes secret values and shreds its temp
 files on exit. Requires `gcloud` (for the SSH) and `gh` (for the API).
+The production VM accepts SSH only through IAP with OS Login, so the script
+passes `--tunnel-through-iap` and you log in as your Google account's OS Login
+user; that account needs IAP-tunnel and OS Login access on the project.
 
 Its exit status is the signal that provisioning worked: it attempts every
 secret, then exits `7` naming each one that did not land, so a run that pushed
