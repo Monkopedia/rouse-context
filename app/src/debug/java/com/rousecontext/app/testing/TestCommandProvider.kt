@@ -10,6 +10,8 @@ import android.os.Process
 import android.util.Log
 import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.app.auth.DeviceCredentialProvider
+import com.rousecontext.app.thirdparty.ThirdPartyDirectory
+import com.rousecontext.app.thirdparty.ThirdPartyEnableOutcome
 import com.rousecontext.mcp.core.McpSession
 import com.rousecontext.tunnel.CertProvisioningFlow
 import kotlinx.coroutines.runBlocking
@@ -26,6 +28,10 @@ import org.koin.java.KoinJavaComponent.getKoin
  * adb shell content call \
  *   --uri content://com.rousecontext.debug.test \
  *   --method enable_integration --extra id:s:outreach
+ *
+ * adb shell content call \
+ *   --uri content://com.rousecontext.debug.test \
+ *   --method enable_provider --extra package:s:com.rousecontext.sampleprovider
  *
  * adb shell content call \
  *   --uri content://com.rousecontext.debug.test \
@@ -69,6 +75,27 @@ class TestCommandProvider : ContentProvider() {
                 }
                 Log.i(TAG, "Disabled integration: $id")
                 Bundle().apply { putString("result", "disabled $id") }
+            }
+            "enable_provider" -> {
+                // Third-party provider by package (#876), as the enable screen
+                // does: pins its certificate; the secrets sync then gives it a
+                // relay secret.
+                val pkg = extras?.getString("package")
+                    ?: return Bundle().apply { putString("error", "missing 'package' extra") }
+                val directory = getKoin().get<ThirdPartyDirectory>()
+                // Already enabled: leave its pin and client-name choice alone.
+                val outcome = runBlocking {
+                    directory.enabledProviders()
+                        .firstOrNull { it.app.packageName == pkg }
+                        ?.let { ThirdPartyEnableOutcome.Enabled(it.integrationId) }
+                        ?: directory.enable(pkg, shareClientName = false)
+                }
+                Log.i(TAG, "Enable provider $pkg: $outcome")
+                if (outcome is ThirdPartyEnableOutcome.Enabled) {
+                    Bundle().apply { putString("result", "enabled ${outcome.integrationId}") }
+                } else {
+                    Bundle().apply { putString("error", "$outcome") }
+                }
             }
             "provision_cert" -> {
                 val flow = getKoin().get<CertProvisioningFlow>()
