@@ -332,9 +332,10 @@ class RelayApiClient(
             ?.let { return it }
         val body = try {
             response.bodyAsText()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
-            // Same reasoning as the non-2xx branch of executeRequest: the body
-            // is already buffered, so this has no cancellable suspension point.
+            // Unreadable body: no delay to recover, so the caller's default applies.
             return null
         }
         return try {
