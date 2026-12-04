@@ -1,0 +1,10 @@
+Apps can now add their own tools to Rouse. You choose which apps to enable.
+
+Connections between your AI app and your phone now use post-quantum
+encryption.
+
+Also fixed:
+- Notification history no longer adds a duplicate row each time a
+  notification updates.
+- Fixed crashes on some vivo, OPPO and Android 7-9 devices.
+- Certificate renewal respects the relay's wait time.
