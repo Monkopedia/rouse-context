@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rousecontext.api.NotificationSettingsProvider
 import com.rousecontext.app.thirdparty.ThirdPartyDirectory
+import com.rousecontext.app.thirdparty.ThirdPartyLabel
 import com.rousecontext.app.thirdparty.auditLabel
 import com.rousecontext.app.ui.format.DisplayDateFormat
 import com.rousecontext.app.ui.screens.AuditHistoryEntry
@@ -187,7 +188,7 @@ class AuditHistoryViewModel(
         internal fun toHistoryEntry(
             entry: AuditEntry,
             fieldEncryptor: FieldEncryptor? = null,
-            thirdPartyLabel: (String) -> String? = { null }
+            thirdPartyLabel: (String) -> ThirdPartyLabel? = { null }
         ): AuditHistoryEntry {
             // #383: NEVER fall back to the raw argumentsJson/resultJson columns.
             // Those columns contain ciphertext at rest. If we have no encryptor
@@ -243,7 +244,7 @@ class AuditHistoryViewModel(
             toolCallEntries: List<AuditEntry>,
             requestEntries: List<McpRequestEntry>,
             fieldEncryptor: FieldEncryptor? = null,
-            thirdPartyLabel: (String) -> String? = { null }
+            thirdPartyLabel: (String) -> ThirdPartyLabel? = { null }
         ): List<AuditHistoryGroup> {
             val toolCallItems: List<AuditHistoryItem> = toolCallEntries.map { entry ->
                 AuditHistoryItem.ToolCall(toHistoryEntry(entry, fieldEncryptor, thirdPartyLabel))

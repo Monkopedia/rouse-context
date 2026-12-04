@@ -8,6 +8,7 @@ import com.rousecontext.app.thirdparty.InstallSource
 import com.rousecontext.app.thirdparty.ThirdPartyApp
 import com.rousecontext.app.thirdparty.ThirdPartyCondition
 import com.rousecontext.app.thirdparty.ThirdPartyEnableDetails
+import com.rousecontext.app.thirdparty.ThirdPartyLabel
 import com.rousecontext.app.thirdparty.ThirdPartyPickerEntry
 import com.rousecontext.app.thirdparty.ThirdPartyProvider
 import com.rousecontext.app.ui.screens.AddIntegrationPickerScreen
@@ -352,7 +353,7 @@ class ThirdPartyScreenshotTest {
                     durationMs = 1400,
                     arguments = "{query: \"lentils\"}",
                     clientLabel = "Claude",
-                    thirdPartyApp = "Recipe Box"
+                    thirdPartyApp = ThirdPartyLabel.Named("Recipe Box")
                 ),
                 AuditHistoryEntry(
                     time = "10:31 AM",
@@ -393,7 +394,7 @@ class ThirdPartyScreenshotTest {
                         durationMs = 1400,
                         arguments = "{query: \"lentils\"}",
                         clientLabel = "Claude",
-                        thirdPartyApp = "Recipe Box"
+                        thirdPartyApp = ThirdPartyLabel.Named("Recipe Box")
                     ),
                     AuditHistoryEntry(
                         time = "10:31 AM",
@@ -408,7 +409,7 @@ class ThirdPartyScreenshotTest {
                         durationMs = 220,
                         arguments = "{id: 4411}",
                         clientLabel = "Claude",
-                        thirdPartyApp = "Recipe Box"
+                        thirdPartyApp = ThirdPartyLabel.Named("Recipe Box")
                     )
                 )
             ),
@@ -465,7 +466,7 @@ class ThirdPartyScreenshotTest {
                 durationMs = 1400,
                 arguments = "{query: \"lentils\"}",
                 clientLabel = "Claude Desktop",
-                thirdPartyApp = "Recipe Box"
+                thirdPartyApp = ThirdPartyLabel.Named("Recipe Box")
             )
         )
     )

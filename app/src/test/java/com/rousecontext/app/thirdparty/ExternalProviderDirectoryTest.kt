@@ -221,7 +221,7 @@ class ExternalProviderDirectoryTest {
             val id = ExternalIntegrationIds.forPackage(recipes)
             h.directory.pickerEntries()
             assertEquals("Recipe Box", h.directory.appName(id))
-            assertEquals("Recipe Box", h.directory.auditLabel(id))
+            assertEquals(ThirdPartyLabel.Named("Recipe Box"), h.directory.auditLabel(id))
             coroutineContext.cancelChildren()
         }
 
@@ -229,6 +229,6 @@ class ExternalProviderDirectoryTest {
     fun `audit labels never show the id of a removed provider and skip built-ins`() {
         val directory = FakeThirdPartyDirectory()
         assertNull(directory.auditLabel("health"))
-        assertEquals(REMOVED_THIRD_PARTY_APP, directory.auditLabel("ext-0123456789ab"))
+        assertEquals(ThirdPartyLabel.Removed, directory.auditLabel("ext-0123456789ab"))
     }
 }

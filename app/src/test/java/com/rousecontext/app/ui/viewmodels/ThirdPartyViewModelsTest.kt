@@ -10,6 +10,7 @@ import com.rousecontext.app.thirdparty.FakeThirdPartyDirectory.Companion.recipeB
 import com.rousecontext.app.thirdparty.ThirdPartyCondition
 import com.rousecontext.app.thirdparty.ThirdPartyEnableDetails
 import com.rousecontext.app.thirdparty.ThirdPartyEnableOutcome
+import com.rousecontext.app.thirdparty.ThirdPartyLabel
 import com.rousecontext.app.thirdparty.ThirdPartyPickerEntry
 import com.rousecontext.app.thirdparty.ThirdPartyProvider
 import com.rousecontext.app.thirdparty.auditLabel
@@ -194,7 +195,7 @@ class ThirdPartyViewModelsTest {
             entry("health"),
             thirdPartyLabel = directory::auditLabel
         )
-        assertEquals("Recipe Box", thirdParty.thirdPartyApp)
+        assertEquals(ThirdPartyLabel.Named("Recipe Box"), thirdParty.thirdPartyApp)
         assertNull(builtIn.thirdPartyApp)
     }
 }

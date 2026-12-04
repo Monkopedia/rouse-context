@@ -89,18 +89,25 @@ interface ThirdPartyDirectory {
 }
 
 /**
- * The [auditLabel] of a third-party provider whose name cannot be recovered
- * (#875): the row shows a generic "Removed app" instead of the integration id.
+ * How audit surfaces name a third-party provider (#875, #880): by its name
+ * when it can be recovered, otherwise as a removed app, never by its id.
  */
-const val REMOVED_THIRD_PARTY_APP = ""
+sealed interface ThirdPartyLabel {
+    data class Named(val name: String) : ThirdPartyLabel
+
+    /** The name is gone: shown as "Removed app". */
+    data object Removed : ThirdPartyLabel
+}
 
 /**
- * The name an audit row shows next to the "Third-party" chip for [provider],
- * or null for a built-in. A provider whose name cannot be recovered keeps the
- * chip and shows [REMOVED_THIRD_PARTY_APP], never its integration id (#875).
+ * The label an audit row or detail shows next to the "Third-party" chip for
+ * [provider], or null for a built-in. A provider whose name cannot be
+ * recovered is [ThirdPartyLabel.Removed], never its integration id (#875).
  */
-fun ThirdPartyDirectory.auditLabel(provider: String): String? =
-    if (isThirdParty(provider)) appName(provider) ?: REMOVED_THIRD_PARTY_APP else null
+fun ThirdPartyDirectory.auditLabel(provider: String): ThirdPartyLabel? = when {
+    !isThirdParty(provider) -> null
+    else -> appName(provider)?.let(ThirdPartyLabel::Named) ?: ThirdPartyLabel.Removed
+}
 
 /**
  * The platform facts about an installed app that the UI shows. Blocking

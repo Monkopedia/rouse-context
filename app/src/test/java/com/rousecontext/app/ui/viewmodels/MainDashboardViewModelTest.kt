@@ -7,7 +7,7 @@ import com.rousecontext.app.McpUrlProvider
 import com.rousecontext.app.delivery.DeliveryActivation
 import com.rousecontext.app.testing.MainDispatcherRule
 import com.rousecontext.app.thirdparty.FakeThirdPartyDirectory
-import com.rousecontext.app.thirdparty.REMOVED_THIRD_PARTY_APP
+import com.rousecontext.app.thirdparty.ThirdPartyLabel
 import com.rousecontext.app.ui.screens.CertBanner
 import com.rousecontext.app.ui.screens.ConnectionStatus
 import com.rousecontext.app.ui.screens.IntegrationStatus
@@ -284,7 +284,7 @@ class MainDashboardViewModelTest {
             vm.state.test {
                 awaitItem()
                 val row = awaitItem().recentActivity.single()
-                assertEquals(REMOVED_THIRD_PARTY_APP, row.thirdPartyApp)
+                assertEquals(ThirdPartyLabel.Removed, row.thirdPartyApp)
             }
         }
 

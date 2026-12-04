@@ -34,11 +34,14 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.rousecontext.app.R
 import com.rousecontext.app.thirdparty.ThirdPartyApp
+import com.rousecontext.app.thirdparty.ThirdPartyLabel
 import com.rousecontext.app.ui.components.AppIconTile
 import com.rousecontext.app.ui.components.ErrorState
 import com.rousecontext.app.ui.components.LoadingIndicator
+import com.rousecontext.app.ui.components.ThirdPartyChip
 import com.rousecontext.app.ui.components.ThirdPartySourceLine
 import com.rousecontext.app.ui.components.appBarColors
+import com.rousecontext.app.ui.components.text
 import com.rousecontext.app.ui.format.DisplayDateFormat
 import com.rousecontext.app.ui.theme.RouseContextTheme
 
@@ -60,8 +63,13 @@ data class AuditDetailState(
     val durationMs: Long = 0L,
     val argumentsJson: String? = null,
     val resultJson: String? = null,
-    /** Set when the call went to a third-party provider (#851). */
+    /** Set when the call went to a third-party provider (#851) that is still enabled. */
     val thirdParty: ThirdPartyApp? = null,
+    /**
+     * Set for any third-party provider (#880): how to name it when [thirdParty]
+     * is null because it was disabled or uninstalled.
+     */
+    val thirdPartyLabel: ThirdPartyLabel? = null,
     /** That provider's description of the tool, shown as its claim. */
     val toolDescription: String? = null
 )
@@ -141,7 +149,16 @@ private fun LoadedAuditDetail(state: AuditDetailState, modifier: Modifier = Modi
 
         DetailSection(label = stringResource(R.string.screen_audit_detail_provider)) {
             val app = state.thirdParty
-            if (app == null) {
+            val label = state.thirdPartyLabel
+            if (app == null && label != null) {
+                // #880: disabled or uninstalled. Named as in the activity
+                // rows, never by its ext-<hash> id.
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    ThirdPartyChip()
+                    Spacer(modifier = Modifier.width(dimensionResource(R.dimen.spacing_sm)))
+                    Text(text = label.text(), style = MaterialTheme.typography.bodyLarge)
+                }
+            } else if (app == null) {
                 Text(
                     text = state.provider,
                     style = MaterialTheme.typography.bodyLarge
