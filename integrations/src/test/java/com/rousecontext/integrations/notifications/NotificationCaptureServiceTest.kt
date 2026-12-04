@@ -10,7 +10,10 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import java.security.MessageDigest
+import java.security.ProviderException
 import javax.crypto.IllegalBlockSizeException
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -32,6 +35,7 @@ import org.koin.core.context.stopKoin
 import org.koin.dsl.module
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ServiceController
 
 /**
@@ -55,6 +59,7 @@ class NotificationCaptureServiceTest {
     private lateinit var realDao: NotificationDao
     private lateinit var dao: SignalingDao
     private lateinit var encryptor: FieldEncryptor
+    private val hasher = NotificationKeyHasher { SecretKeySpec(TEST_HMAC_KEY, "HmacSHA256") }
     private lateinit var controller: ServiceController<NotificationCaptureService>
     private lateinit var service: NotificationCaptureService
 
@@ -77,6 +82,7 @@ class NotificationCaptureServiceTest {
                 module {
                     single<NotificationDao> { dao }
                     single<FieldEncryptor> { encryptor }
+                    single<NotificationKeyHasher> { hasher }
                 }
             )
         }
@@ -262,17 +268,150 @@ class NotificationCaptureServiceTest {
         assertNotNull(records[1].removedAt)
     }
 
-    /** The identity column is stored in the clear, so it must not be the raw key. */
+    /**
+     * The identity column is stored in the clear. It must be the keyed HMAC,
+     * not the raw key and not a bare hash, which a low-entropy tag (a phone
+     * number) would let anyone reverse by brute force.
+     */
     @Test
-    fun `stored identity is a digest of the key, not the key itself`() = runBlocking {
-        val rawKey = "0|com.chat|7|alice@example.com|10123"
+    fun `stored identity is the keyed HMAC of the key`() = runBlocking {
+        val rawKey = "0|com.chat|7|+15551234567|10123"
         service.onNotificationPosted(mockSbn(key = rawKey, pkg = "com.chat"))
         service.joinCaptureWork()
 
         val stored = dao.search().single().notificationKey
         assertNotNull(stored)
-        assertFalse(stored!!.contains("alice"))
-        assertEquals(NotificationCaptureService.identityOf(rawKey), stored)
+        assertFalse(stored!!.contains("5551234567"))
+        assertEquals(hasher.identityOf(rawKey), stored)
+        val bareSha256 = MessageDigest.getInstance("SHA-256")
+            .digest(rawKey.toByteArray()).joinToString("") { "%02x".format(it) }
+        assertFalse(stored == bareSha256)
+    }
+
+    /**
+     * Review of #871: after the 1 -> 2 upgrade every row has a null key. A
+     * notification still showing is re-delivered with the same package and
+     * postTime; it must adopt its legacy row, not add a second one, so the
+     * later removal marks the only row.
+     */
+    @Test
+    fun `post of a still-showing notification adopts its legacy row`() = runBlocking {
+        insertLegacyRow(pkg = "com.legacy", postedAt = 4_000L)
+
+        service.onNotificationPosted(
+            mockSbn(key = "legacy", pkg = "com.legacy", text = "now", postTime = 4_000L)
+        )
+        service.onNotificationRemoved(
+            mockSbn(key = "legacy", pkg = "com.legacy", postTime = 4_000L)
+        )
+        service.joinCaptureWork()
+
+        val row = dao.search().single()
+        assertEquals(hasher.identityOf("legacy"), row.notificationKey)
+        assertEquals("now", row.text)
+        assertNotNull(row.removedAt)
+    }
+
+    /** Same as above, through the reconnect seed that actually runs on upgrade. */
+    @Test
+    fun `seeding on reconnect adopts legacy rows instead of duplicating them`() = runBlocking {
+        insertLegacyRow(pkg = "com.legacy", postedAt = 4_000L)
+        shadowOf(service).addActiveNotification(
+            mockSbn(key = "legacy", pkg = "com.legacy", postTime = 4_000L)
+        )
+
+        service.onListenerConnected()
+        service.joinCaptureWork()
+        assertEquals(1, dao.countInRange(0L, Long.MAX_VALUE))
+
+        service.onNotificationRemoved(
+            mockSbn(key = "legacy", pkg = "com.legacy", postTime = 4_000L)
+        )
+        service.joinCaptureWork()
+
+        val row = dao.search().single()
+        assertEquals(hasher.identityOf("legacy"), row.notificationKey)
+        assertNotNull(row.removedAt)
+        service.onListenerDisconnected()
+    }
+
+    @Test
+    fun `seeding twice keeps one row per still-showing notification`() = runBlocking {
+        shadowOf(service).addActiveNotification(mockSbn(key = "a", postTime = 1_000L))
+        shadowOf(service).addActiveNotification(mockSbn(key = "b", postTime = 2_000L))
+
+        service.onListenerConnected()
+        service.joinCaptureWork()
+        service.onListenerConnected()
+        service.joinCaptureWork()
+
+        assertEquals(2, dao.countInRange(0L, Long.MAX_VALUE))
+        service.onListenerDisconnected()
+    }
+
+    /** A removed legacy row is history, never adopted by a later post. */
+    @Test
+    fun `removed legacy row is not adopted`() = runBlocking {
+        insertLegacyRow(pkg = "com.legacy", postedAt = 4_000L, removedAt = 4_500L)
+
+        service.onNotificationPosted(mockSbn(key = "legacy", pkg = "com.legacy", postTime = 4_000L))
+        service.joinCaptureWork()
+
+        assertEquals(2, dao.countInRange(0L, Long.MAX_VALUE))
+    }
+
+    /**
+     * #847 containment covers the identity key too: a keystore failure drops
+     * that notification, does not crash, and the key load is retried on the
+     * next notification rather than cached as broken or regenerated.
+     */
+    @Test
+    fun `identity keystore failure skips the notification and retries the key later`() =
+        runBlocking<Unit> {
+            var calls = 0
+            val flaky = NotificationKeyHasher {
+                calls++
+                // Fails the first identityOf outright: its attempt and its retry.
+                if (calls <= 2) throw ProviderException("keystore busy")
+                SecretKeySpec(TEST_HMAC_KEY, "HmacSHA256")
+            }
+            stopKoin()
+            startKoin {
+                modules(
+                    module {
+                        single<NotificationDao> { dao }
+                        single<FieldEncryptor> { encryptor }
+                        single<NotificationKeyHasher> { flaky }
+                    }
+                )
+            }
+            val c = Robolectric.buildService(NotificationCaptureService::class.java)
+            val s = c.create().get()
+
+            s.onNotificationPosted(mockSbn(key = "x", postTime = 1L))
+            s.onNotificationRemoved(mockSbn(key = "x", postTime = 1L))
+            s.joinCaptureWork()
+            assertEquals(0, dao.countInRange(0L, Long.MAX_VALUE))
+
+            s.onNotificationPosted(mockSbn(key = "y", postTime = 2L))
+            s.joinCaptureWork()
+            assertEquals(1, dao.countInRange(0L, Long.MAX_VALUE))
+            c.destroy()
+        }
+
+    private suspend fun insertLegacyRow(pkg: String, postedAt: Long, removedAt: Long? = null) {
+        realDao.insert(
+            NotificationRecord(
+                packageName = pkg,
+                title = "t",
+                text = "x",
+                postedAt = postedAt,
+                removedAt = removedAt,
+                category = null,
+                ongoing = false,
+                notificationKey = null
+            )
+        )
     }
 
     /** Rows captured before the migration have no key; removal still finds them. */
@@ -332,6 +471,7 @@ class NotificationCaptureServiceTest {
                     module {
                         single<NotificationDao> { lateDao }
                         single<FieldEncryptor> { encryptor }
+                        single<NotificationKeyHasher> { hasher }
                     }
                 )
             }
@@ -410,6 +550,7 @@ class NotificationCaptureServiceTest {
         // Koin, so the failure path exercises the catch block.
         val failingDao = mockk<NotificationDao>()
         coEvery { failingDao.findOpenByKey(any()) } returns null
+        coEvery { failingDao.findOpenLegacy(any(), any()) } returns null
         coEvery { failingDao.insert(any()) } throws RuntimeException("boom")
 
         stopKoin()
@@ -418,6 +559,7 @@ class NotificationCaptureServiceTest {
                 module {
                     single<NotificationDao> { failingDao }
                     single<FieldEncryptor> { encryptor }
+                    single<NotificationKeyHasher> { hasher }
                 }
             )
         }
@@ -445,6 +587,7 @@ class NotificationCaptureServiceTest {
                 module {
                     single<NotificationDao> { failingDao }
                     single<FieldEncryptor> { encryptor }
+                    single<NotificationKeyHasher> { hasher }
                 }
             )
         }
@@ -479,6 +622,7 @@ class NotificationCaptureServiceTest {
                     module {
                         single<NotificationDao> { dao }
                         single<FieldEncryptor> { enc }
+                        single<NotificationKeyHasher> { hasher }
                     }
                 )
             }
@@ -514,6 +658,7 @@ class NotificationCaptureServiceTest {
                 module {
                     single<NotificationDao> { dao }
                     single<FieldEncryptor> { throw IllegalStateException("keystore unavailable") }
+                    single<NotificationKeyHasher> { hasher }
                 }
             )
         }
@@ -539,6 +684,7 @@ class NotificationCaptureServiceTest {
                 module {
                     single<NotificationDao> { dao }
                     single<FieldEncryptor> { enc }
+                    single<NotificationKeyHasher> { hasher }
                 }
             )
         }
@@ -562,6 +708,8 @@ class NotificationCaptureServiceTest {
         encController.destroy()
     }
 }
+
+private val TEST_HMAC_KEY = ByteArray(32) { it.toByte() }
 
 /**
  * DAO decorator that completes [CompletableDeferred]s when writes finish, so

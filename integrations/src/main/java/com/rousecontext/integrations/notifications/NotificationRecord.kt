@@ -12,10 +12,11 @@ import androidx.room.PrimaryKey
  * (#830). A notification that is removed and later posted again under the same
  * key gets a new row.
  *
- * [notificationKey] is a SHA-256 digest of `StatusBarNotification.key`, never
- * the key itself: the key embeds the app-chosen tag, which can carry personal
- * data, and this column is stored in the clear so it can be matched without
- * decrypting anything. It is null for rows captured before schema version 2.
+ * [notificationKey] is the [NotificationKeyHasher] HMAC of
+ * `StatusBarNotification.key`, never the key itself: the key embeds the
+ * app-chosen tag, which can carry personal data, and this column is stored in
+ * the clear so it can be matched without decrypting anything. It is null for
+ * rows captured before schema version 2 until the capture service adopts them.
  */
 @Entity(
     tableName = "notification_records",

@@ -5,7 +5,6 @@ import android.service.notification.StatusBarNotification
 import android.util.Log
 import androidx.annotation.VisibleForTesting
 import com.rousecontext.notifications.FieldEncryptor
-import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -43,6 +42,8 @@ class NotificationCaptureService : NotificationListenerService() {
 
     private val encryptor: FieldEncryptor by inject()
 
+    private val keyHasher: NotificationKeyHasher by inject()
+
     /**
      * Serializes every history write (#830). Each one is a read-then-write on a
      * notification's row ([upsert], removal), so two overlapping updates of
@@ -69,11 +70,23 @@ class NotificationCaptureService : NotificationListenerService() {
                 val active = activeNotifications ?: return@launch
                 val candidates = active.filter { !isOwnPackage(it.packageName) }
                 for (sbn in candidates) {
+                    // Per item, so one keystore failure skips one notification
+                    // rather than the rest of the seed (#847).
+                    val record = try {
+                        recordOf(sbn)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        logEncryptFailureOnce(e)
+                        continue
+                    }
                     // Upsert, so reconnecting re-seeds still-showing
-                    // notifications into their existing rows (#830).
-                    val record = recordOf(sbn)
+                    // notifications into their existing rows (#830), adopting
+                    // the null-keyed rows left by the 1 -> 2 migration.
                     writeLock.withLock { upsert(record) }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Best-effort seeding - don't crash the listener service
             }
@@ -89,10 +102,10 @@ class NotificationCaptureService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (isOwnPackage(sbn.packageName)) return
 
-        // Encryption stays on the listener thread, serial as before, so a burst
-        // of notifications adds no parallel keystore load. It sits inside the
-        // guard (#840): a keystore failure drops this one notification instead
-        // of the whole app.
+        // Encryption and the identity HMAC stay on the listener thread, serial
+        // as before, so a burst of notifications adds no parallel keystore
+        // load. They sit inside the guard (#840/#847): a keystore failure drops
+        // this one notification instead of the whole app.
         val record = try {
             recordOf(sbn)
         } catch (e: CancellationException) {
@@ -114,7 +127,7 @@ class NotificationCaptureService : NotificationListenerService() {
             postedAt = sbn.postTime,
             category = sbn.notification.category,
             ongoing = sbn.isOngoing,
-            notificationKey = identityOf(sbn.key)
+            notificationKey = keyHasher.identityOf(sbn.key)
         )
     }
 
@@ -122,9 +135,17 @@ class NotificationCaptureService : NotificationListenerService() {
      * Android re-posts the same key for every update of a notification, so an
      * update rewrites the notification's still-showing row instead of adding
      * one (#830). Call with [writeLock] held.
+     *
+     * With no keyed row, a still-open row captured before schema version 2
+     * (null key, same package and postedAt) is the same notification: it is
+     * adopted, gaining the key, rather than duplicated. On upgrade the
+     * reconnect seed re-delivers every notification still showing, so this is
+     * what keeps those from doubling and lets their removal be recorded.
      */
     private suspend fun upsert(record: NotificationRecord) {
-        val open = record.notificationKey?.let { dao.findOpenByKey(it) }
+        val key = requireNotNull(record.notificationKey)
+        val open = dao.findOpenByKey(key)
+            ?: dao.findOpenLegacy(record.packageName, record.postedAt)
         if (open == null) {
             dao.insert(record)
         } else {
@@ -134,7 +155,8 @@ class NotificationCaptureService : NotificationListenerService() {
                 text = record.text,
                 postedAt = record.postedAt,
                 category = record.category,
-                ongoing = record.ongoing
+                ongoing = record.ongoing,
+                notificationKey = key
             )
         }
     }
@@ -161,7 +183,7 @@ class NotificationCaptureService : NotificationListenerService() {
 
     /**
      * Warns once per process: a dead key fails every notification, and one
-     * line is enough to diagnose it. Never logs title/text, only the type.
+     * line is enough to diagnose it. Never logs title/text/key, only the type.
      */
     private fun logEncryptFailureOnce(e: Exception) {
         if (encryptFailureLogged.compareAndSet(false, true)) {
@@ -174,14 +196,20 @@ class NotificationCaptureService : NotificationListenerService() {
 
         val packageName = sbn.packageName
         val postedAt = sbn.postTime
-        val key = sbn.key
+        val identity = try {
+            keyHasher.identityOf(sbn.key)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logEncryptFailureOnce(e)
+            return
+        }
         launchWrite {
             // Matched by identity, not (package, postTime): after updates the
-            // removed sbn carries only the latest post's time (#830).
-            val target = dao.findOpenByKey(identityOf(key))
-                ?: dao.findByPackageAndTime(packageName, postedAt)
-                    // Fallback for rows captured before the key column existed.
-                    ?.takeIf { it.notificationKey == null && it.removedAt == null }
+            // removed sbn carries only the latest post's time (#830). The
+            // fallback covers a pre-migration row nothing has adopted yet.
+            val target = dao.findOpenByKey(identity)
+                ?: dao.findOpenLegacy(packageName, postedAt)
             if (target != null) {
                 dao.markRemoved(target.id, System.currentTimeMillis())
             }
@@ -246,15 +274,5 @@ class NotificationCaptureService : NotificationListenerService() {
             private set
 
         fun isOwnPackage(packageName: String): Boolean = packageName.startsWith(OWN_PACKAGE_PREFIX)
-
-        /**
-         * The stored identity of a notification: SHA-256 of
-         * `StatusBarNotification.key`, hex-encoded. Deterministic, so it can be
-         * matched in SQL without decrypting anything, and one-way, so the
-         * app-chosen tag inside the key is not kept in the clear.
-         */
-        internal fun identityOf(sbnKey: String): String = MessageDigest.getInstance("SHA-256")
-            .digest(sbnKey.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
     }
 }

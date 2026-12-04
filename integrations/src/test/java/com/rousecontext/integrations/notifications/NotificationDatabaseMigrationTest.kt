@@ -4,6 +4,10 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import androidx.test.core.app.ApplicationProvider
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -21,6 +25,10 @@ import org.robolectric.RobolectricTestRunner
  *
  * Pre-existing rows are kept as they are, duplicates included: their identity
  * was never recorded, and recovering it would mean decrypting title/text.
+ *
+ * Title/text hold real AES-GCM ciphertext in `FieldEncryptor`'s `iv:ciphertext`
+ * base64url shape (with a software key standing in for the keystore one), and
+ * are decrypted after the upgrade to show the bytes survived untouched.
  */
 @RunWith(RobolectricTestRunner::class)
 class NotificationDatabaseMigrationTest {
@@ -53,12 +61,16 @@ class NotificationDatabaseMigrationTest {
         )
         // Two duplicate rows of one updated notification (the #830 shape), the
         // later one removed, plus an unrelated row with actions recorded.
-        db.insert("notification_records", null, v1Row("com.maps", "enc-a", 1_000L, null, null))
-        db.insert("notification_records", null, v1Row("com.maps", "enc-b", 2_000L, 2_500L, null))
+        db.insert("notification_records", null, v1Row("com.maps", "In 500 m", 1_000L, null, null))
         db.insert(
             "notification_records",
             null,
-            v1Row("com.chat", "enc-c", 3_000L, null, """["reply"]""")
+            v1Row("com.maps", "In 200 m", 2_000L, 2_500L, null)
+        )
+        db.insert(
+            "notification_records",
+            null,
+            v1Row("com.chat", "See you at 6", 3_000L, null, """["reply"]""")
         )
         db.version = 1
         db.close()
@@ -72,8 +84,8 @@ class NotificationDatabaseMigrationTest {
         actionsTaken: String?
     ) = ContentValues().apply {
         put("packageName", pkg)
-        put("title", "enc-title")
-        put("text", text)
+        put("title", encrypt("Title"))
+        put("text", encrypt(text))
         put("postedAt", postedAt)
         if (removedAt != null) put("removedAt", removedAt)
         put("category", "msg")
@@ -92,18 +104,18 @@ class NotificationDatabaseMigrationTest {
 
             val chat = rows[0]
             assertEquals("com.chat", chat.packageName)
-            assertEquals("enc-c", chat.text)
+            assertEquals("See you at 6", decrypt(chat.text))
             assertEquals(3_000L, chat.postedAt)
             assertEquals("""["reply"]""", chat.actionsTaken)
             assertNull(chat.removedAt)
 
             val mapsLater = rows[1]
-            assertEquals("enc-b", mapsLater.text)
+            assertEquals("In 200 m", decrypt(mapsLater.text))
             assertEquals(2_500L, mapsLater.removedAt)
 
             val mapsEarlier = rows[2]
-            assertEquals("enc-a", mapsEarlier.text)
-            assertEquals("enc-title", mapsEarlier.title)
+            assertEquals("In 500 m", decrypt(mapsEarlier.text))
+            assertEquals("Title", decrypt(mapsEarlier.title))
             assertEquals("msg", mapsEarlier.category)
             assertEquals(true, mapsEarlier.ongoing)
             assertNull(mapsEarlier.removedAt)
@@ -139,7 +151,27 @@ class NotificationDatabaseMigrationTest {
         }
     }
 
+    /** Same algorithm and encoding as FieldEncryptor, with a software key. */
+    private fun encrypt(plain: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, fieldKey)
+        val enc = Base64.getUrlEncoder().withoutPadding()
+        val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        return "${enc.encodeToString(cipher.iv)}:${enc.encodeToString(ct)}"
+    }
+
+    private fun decrypt(stored: String?): String {
+        val (iv, ct) = requireNotNull(stored).split(":", limit = 2)
+        val dec = Base64.getUrlDecoder()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, fieldKey, GCMParameterSpec(GCM_TAG_BITS, dec.decode(iv)))
+        return String(cipher.doFinal(dec.decode(ct)), Charsets.UTF_8)
+    }
+
+    private val fieldKey = SecretKeySpec(ByteArray(32) { (it * 7).toByte() }, "AES")
+
     private companion object {
+        const val GCM_TAG_BITS = 128
         const val V1_CREATE_TABLE =
             "CREATE TABLE IF NOT EXISTS `notification_records` (" +
                 "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +

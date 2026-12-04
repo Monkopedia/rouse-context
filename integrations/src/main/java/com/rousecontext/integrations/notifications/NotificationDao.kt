@@ -49,11 +49,7 @@ interface NotificationDao {
     @Query("DELETE FROM notification_records WHERE postedAt < :cutoffMillis")
     suspend fun deleteOlderThan(cutoffMillis: Long): Int
 
-    /**
-     * Find a record by its posted timestamp and package name. Only used to
-     * correlate a removal with a row captured before schema version 2, which
-     * has no [NotificationRecord.notificationKey].
-     */
+    /** Find a record by its posted timestamp and package name. */
     @Query(
         "SELECT * FROM notification_records " +
             "WHERE packageName = :packageName AND postedAt = :postedAt " +
@@ -74,15 +70,30 @@ interface NotificationDao {
     suspend fun findOpenByKey(notificationKey: String): NotificationRecord?
 
     /**
-     * Applies an update of a still-showing notification to its row. Leaves
+     * The still-open row captured before schema version 2 (no
+     * [NotificationRecord.notificationKey]) for this package and post time.
+     * The capture service adopts it on the next post of the same notification,
+     * and falls back to it on removal.
+     */
+    @Query(
+        "SELECT * FROM notification_records " +
+            "WHERE notificationKey IS NULL AND removedAt IS NULL " +
+            "AND packageName = :packageName AND postedAt = :postedAt " +
+            "ORDER BY id DESC LIMIT 1"
+    )
+    suspend fun findOpenLegacy(packageName: String, postedAt: Long): NotificationRecord?
+
+    /**
+     * Applies an update of a still-showing notification to its row, setting its
+     * identity (which adopts a pre-version-2 row). Leaves
      * [NotificationRecord.actionsTaken] and [NotificationRecord.removedAt]
      * alone, so an update never discards an action recorded on that row.
      */
     @Suppress("LongParameterList")
     @Query(
         "UPDATE notification_records SET title = :title, text = :text, " +
-            "postedAt = :postedAt, category = :category, ongoing = :ongoing " +
-            "WHERE id = :id"
+            "postedAt = :postedAt, category = :category, ongoing = :ongoing, " +
+            "notificationKey = :notificationKey WHERE id = :id"
     )
     suspend fun updateContent(
         id: Long,
@@ -90,7 +101,8 @@ interface NotificationDao {
         text: String?,
         postedAt: Long,
         category: String?,
-        ongoing: Boolean
+        ongoing: Boolean,
+        notificationKey: String
     )
 
     @Query(

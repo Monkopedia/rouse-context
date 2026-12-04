@@ -13,7 +13,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
  * Separate from [com.rousecontext.notifications.audit.AuditDatabase] to keep
  * audit log schema independent of notification capture concerns.
  */
-@Database(entities = [NotificationRecord::class], version = 2, exportSchema = false)
+@Database(entities = [NotificationRecord::class], version = 2, exportSchema = true)
 abstract class NotificationDatabase : RoomDatabase() {
 
     abstract fun notificationDao(): NotificationDao
@@ -28,8 +28,10 @@ abstract class NotificationDatabase : RoomDatabase() {
          * a null key. Collapsing them is not safe: version 1 never recorded the
          * notification's identity, and the only way to guess which rows were
          * updates of one notification would be to decrypt and compare
-         * title/text. New captures dedupe from here on; removal of a
-         * pre-migration row still correlates on (package, postedAt).
+         * title/text. New captures dedupe from here on. A pre-migration row
+         * still showing is adopted (given its key) when the same notification
+         * is next posted or re-seeded with the same package and postedAt, and
+         * removal falls back to that match for a row not yet adopted.
          */
         internal val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
