@@ -7,6 +7,7 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.isSuccess
 import java.io.IOException
 import java.util.Base64
+import kotlinx.coroutines.delay
 
 /**
  * Downloads the certificate (or precertificate) behind a CT log entry so
@@ -28,20 +29,39 @@ fun interface CtCertificateResolver {
  */
 class CrtShCertificateResolver(
     private val httpClient: HttpClient = RelayApiClient.createDefaultClient(),
-    private val baseUrl: String = HttpCtLogFetcher.DEFAULT_CRT_SH_URL
+    private val baseUrl: String = HttpCtLogFetcher.DEFAULT_CRT_SH_URL,
+    private val retryDelaysMs: List<Long> = DEFAULT_RETRY_DELAYS_MS
 ) : CtCertificateResolver {
 
     override suspend fun fetchCertificateDer(crtShId: Long): ByteArray {
-        val response = httpClient.get(baseUrl) {
-            parameter("d", crtShId.toString())
+        // crt.sh's download endpoint flaps with 502/503 far more than its search does.
+        // 5xx and network failures are retried on [retryDelaysMs]; 4xx is final.
+        var lastError: IOException? = null
+        for (attempt in 0..retryDelaysMs.size) {
+            if (attempt > 0) delay(retryDelaysMs[attempt - 1])
+            val response = try {
+                httpClient.get(baseUrl) { parameter("d", crtShId.toString()) }
+            } catch (e: IOException) {
+                lastError = e
+                continue
+            }
+            val status = response.status.value
+            when {
+                response.status.isSuccess() -> return pemToDer(response.bodyAsText())
+                status in SERVER_ERRORS ->
+                    lastError =
+                        IOException("crt.sh certificate download returned HTTP $status")
+                else -> throw IOException("crt.sh certificate download returned HTTP $status")
+            }
         }
-        if (!response.status.isSuccess()) {
-            throw IOException("crt.sh certificate download returned HTTP ${response.status.value}")
-        }
-        return pemToDer(response.bodyAsText())
+        throw lastError ?: IOException("crt.sh certificate download failed")
     }
 
     internal companion object {
+        /** Backoff before each retry of a 5xx or network failure: 1s, then 3s. */
+        val DEFAULT_RETRY_DELAYS_MS: List<Long> = listOf(1_000L, 3_000L)
+        private val SERVER_ERRORS = 500..599
+
         private val PEM_BLOCK = Regex(
             "-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----",
             RegexOption.DOT_MATCHES_ALL

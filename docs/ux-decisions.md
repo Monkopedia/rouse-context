@@ -14,6 +14,43 @@ Newest entries on top.
 
 ---
 
+## 2026-12-05 — CT check matches the device's own keys; unreadable keys read "Unable to verify"
+
+**Decision:** the Trust card's CT log row reads "Verification failed" (Alert) for
+any logged certificate for the device hostname whose key the device never held,
+even from an allowlisted CA, and "Unable to verify" (Warning) when the key or log
+time of a logged certificate can't be read. Previously only an unexpected issuer
+could alert, and the check could not produce this Warning. Same screen, same row,
+same notification; no copy changed.
+
+**Approved by:** the key-matching rule is Jason's decision, in session,
+2026-12-05 (recorded on #754). The coordinator brief for #754 required that a
+source without key data "fail neither silently-verified nor falsely-alerted".
+
+**Delegated decisions (made in implementation, overridable):**
+- *Pre-install exemption.* A foreign-key certificate whose log-assigned SCT time
+  predates this install's first recorded key is not flagged: subdomains are
+  reused across installs, and alarming on a previous holder's certificates would
+  fire on every reused name. Chosen by the coordinator on #892 review. No SCT time
+  available means no exemption.
+- *Unreadable key → Warning.* Missing key data is reported through the existing
+  Warning path (with its three-run debounce), not as a new surface.
+
+**Context:** #754. A second, unauthorised certificate from the same CA read as
+Verified.
+
+**Alternatives considered:** keep the check issuer-scoped and narrow the wording
+(rejected by the owner); treat unreadable keys as Verified (silent pass) or Alert
+(false alarms on crt.sh outages).
+
+**Trade-off accepted:** a previous holder's still-valid certificate on a reused
+name is not flagged. SCT signatures are not verified, so a CA that both backdates
+and forges embedded SCTs could still evade the exemption rule.
+
+**Relevant:** #754, #892, #235.
+
+---
+
 ## 2026-12-03 — Fail closed with a dashboard banner if the bundled TLS stack won't load
 
 **Decision:** Rouse runs every TLS connection it owns on a bundled Conscrypt

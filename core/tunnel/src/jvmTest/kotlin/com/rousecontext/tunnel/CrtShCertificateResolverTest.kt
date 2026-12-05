@@ -56,8 +56,76 @@ class CrtShCertificateResolverTest {
         }
 
         assertFailsWith<IOException> {
-            CrtShCertificateResolver(httpClient = client).fetchCertificateDer(42)
+            CrtShCertificateResolver(httpClient = client, retryDelaysMs = listOf(0, 0))
+                .fetchCertificateDer(42)
         }
+        client.close()
+    }
+
+    @Test
+    fun `5xx is retried with backoff, then succeeds`(): Unit = runBlocking {
+        val der = byteArrayOf(0x30, 0x00)
+        val pem = "-----BEGIN CERTIFICATE-----\n" + Base64.getEncoder().encodeToString(der) +
+            "\n-----END CERTIFICATE-----\n"
+        var calls = 0
+        val client = HttpClient(MockEngine) {
+            engine {
+                addHandler {
+                    calls++
+                    if (calls < 3) {
+                        respond(ByteReadChannel("<html>502</html>"), HttpStatusCode.BadGateway)
+                    } else {
+                        respond(ByteReadChannel(pem), HttpStatusCode.OK)
+                    }
+                }
+            }
+        }
+
+        val result = CrtShCertificateResolver(httpClient = client, retryDelaysMs = listOf(0, 0))
+            .fetchCertificateDer(42)
+
+        assertContentEquals(der, result)
+        assertEquals(3, calls)
+        client.close()
+    }
+
+    @Test
+    fun `retries are bounded`(): Unit = runBlocking {
+        var calls = 0
+        val client = HttpClient(MockEngine) {
+            engine {
+                addHandler {
+                    calls++
+                    respond(ByteReadChannel("<html>503</html>"), HttpStatusCode.ServiceUnavailable)
+                }
+            }
+        }
+
+        assertFailsWith<IOException> {
+            CrtShCertificateResolver(httpClient = client, retryDelaysMs = listOf(0, 0))
+                .fetchCertificateDer(42)
+        }
+        assertEquals(3, calls)
+        client.close()
+    }
+
+    @Test
+    fun `4xx is not retried`(): Unit = runBlocking {
+        var calls = 0
+        val client = HttpClient(MockEngine) {
+            engine {
+                addHandler {
+                    calls++
+                    respond(ByteReadChannel("nope"), HttpStatusCode.NotFound)
+                }
+            }
+        }
+
+        assertFailsWith<IOException> {
+            CrtShCertificateResolver(httpClient = client, retryDelaysMs = listOf(0, 0))
+                .fetchCertificateDer(42)
+        }
+        assertEquals(1, calls)
         client.close()
     }
 

@@ -17,6 +17,7 @@ import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
@@ -65,10 +66,20 @@ class FileCertificateStore(private val context: Context) :
             storeFingerprint(sha256Fingerprint(leaf.encoded))
             // Issue #754: issuance and renewal both land here, so this is where a
             // newly certified key joins the history the CT check matches against.
-            record(
-                CertKeyHistory.spkiSha256(leaf),
-                minOf(System.currentTimeMillis(), leaf.notBefore.time)
-            )
+            // A history failure MUST NOT fail the store: provisioning would roll the
+            // cert back (wasting an ACME issuance) and renewal would stop before the
+            // client and relay-CA certs are written. CtLogMonitor re-records the
+            // current key on every check, so a missed write heals itself.
+            try {
+                record(
+                    CertKeyHistory.spkiSha256(leaf),
+                    minOf(System.currentTimeMillis(), leaf.notBefore.time)
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to record certificate key in history", e)
+            }
         }
     }
 
@@ -131,7 +142,22 @@ class FileCertificateStore(private val context: Context) :
     }
 
     override suspend fun storeSubdomain(subdomain: String) {
+        val previous = getSubdomain()
         atomicWrite(subdomainFile, subdomain)
+        if (previous != subdomain) {
+            // Issue #754: the key history's earliest entry is the install epoch for
+            // THIS hostname; a new (possibly reused) name starts a new epoch so its
+            // previous holders' certs aren't judged against our older keys. Safe even
+            // when re-registering onto the same name after a reset: our own earlier
+            // certs then predate the new epoch and are exempt.
+            try {
+                keyHistoryLock.withLock { keyHistoryFile.delete() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to reset certificate key history", e)
+            }
+        }
     }
 
     override suspend fun getSubdomain(): String? {

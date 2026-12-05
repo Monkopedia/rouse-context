@@ -115,6 +115,41 @@ class CertspotterCtLogFetcherTest {
         }
 
     @Test
+    fun `key facts are keyed by serial with the earliest embedded SCT time`(): Unit = runBlocking {
+        // A real final certificate (example.com, Sectigo) from a live
+        // `expand=cert` response; two SCTs, earliest Sep 17 12:08:55.519 2026 GMT.
+        val der = javaClass.getResourceAsStream("/ct/live-final-cert.der")!!.readBytes()
+        val certspotterJson = """
+                [{"id":"17232708246",
+                  "pubkey_sha256":"48613e13ccf2a48c01e2d4c4fd9abdc0cc9550a1f65d7beddfe9de083487a0ae",
+                  "issuer":{"name":"C=GB, O=Sectigo Limited, CN=Sectigo Public Server Authentication CA DV R36"},
+                  "not_before":"2026-09-17T00:00:00Z","not_after":"2026-12-13T21:47:42Z",
+                  "cert":{"type":"cert","sha256":"x","data":"${java.util.Base64.getEncoder().encodeToString(
+            der
+        )}"}}]
+        """.trimIndent()
+        val httpClient = mockClient(certspotterJson, HttpStatusCode.OK)
+        val fetcher = CertspotterCtLogFetcher(httpClient = httpClient)
+
+        val facts = fetcher.keyFacts("abc123.rousecontext.com")
+        val entry = json.decodeFromString(
+            ListSerializer(CtLogEntry.serializer()),
+            fetcher.fetch("abc123.rousecontext.com")
+        ).single()
+
+        val expected = CtKeyFact(
+            "48613e13ccf2a48c01e2d4c4fd9abdc0cc9550a1f65d7beddfe9de083487a0ae",
+            1_789_646_935_519L
+        )
+        assertEquals(mapOf("418551f6928dc225a6e0deeaa8465b76" to expected), facts)
+        assertEquals("418551f6928dc225a6e0deeaa8465b76", entry.serialNumber)
+        assertEquals(expected.loggedAtEpochMs, entry.loggedAtEpochMs)
+        assertEquals(expected.spkiSha256, entry.spkiSha256)
+
+        httpClient.close()
+    }
+
+    @Test
     fun `fetch throws IOException on non-2xx`(): Unit = runBlocking {
         val httpClient = mockClient("upstream error", HttpStatusCode.BadGateway)
         val fetcher = CertspotterCtLogFetcher(httpClient = httpClient)

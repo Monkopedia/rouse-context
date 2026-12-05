@@ -3,6 +3,7 @@ package com.rousecontext.app.cert
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.rousecontext.tunnel.CertKeyHistory
+import com.rousecontext.tunnel.SelfCertVerifier
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -77,6 +78,75 @@ class FileCertificateStoreKeyHistoryTest {
             "every line is '<64 hex> <epoch ms>': $text",
             text.lines().filter { it.isNotBlank() }.all { Regex("[0-9a-f]{64} \\d+").matches(it) }
         )
+    }
+
+    /** Makes every history read/write throw: a directory where the file should be. */
+    private fun breakKeyHistory() {
+        val path = java.io.File(context.filesDir, "rouse_cert_key_history.txt")
+        path.delete()
+        assertTrue(path.mkdirs())
+    }
+
+    @Test
+    fun `provisioning stores the full cert set when the history write fails`() = runBlocking {
+        // CertProvisioningFlow's store sequence; a throw from storeCertificate would
+        // roll everything back with clearCertificates() and waste the ACME issuance.
+        breakKeyHistory()
+        val server = CertTestUtil.generateSelfSignedCert("prov.rousecontext.com")
+        val serverPem = CertTestUtil.derToPem(server.encoded)
+
+        store.storeCertificate(serverPem)
+        store.storeClientCertificate("client-pem")
+        store.storeRelayCaCert("relay-ca-pem")
+
+        assertEquals(serverPem, store.getCertificate())
+        assertEquals("client-pem", store.getClientCertificate())
+        assertEquals("relay-ca-pem", store.getRelayCaCert())
+        assertEquals(
+            setOf(SelfCertVerifier.sha256Fingerprint(server.encoded)),
+            store.getKnownFingerprints()
+        )
+    }
+
+    @Test
+    fun `renewal stores the full cert set when the history write fails`() = runBlocking {
+        val old = CertTestUtil.generateSelfSignedCert("old.rousecontext.com")
+        store.storeCertificate(CertTestUtil.derToPem(old.encoded))
+        store.storeClientCertificate("old-client")
+        store.storeRelayCaCert("old-ca")
+        breakKeyHistory()
+
+        // CertRenewalFlow.handleRenewResponse's store sequence: server, client, CA.
+        val renewed = CertTestUtil.generateSelfSignedCert("renewed.rousecontext.com")
+        val renewedPem = CertTestUtil.derToPem(renewed.encoded)
+        store.storeCertificate(renewedPem)
+        store.storeClientCertificate("new-client")
+        store.storeRelayCaCert("new-ca")
+
+        assertEquals(renewedPem, store.getCertificate())
+        assertEquals("new-client", store.getClientCertificate())
+        assertEquals("new-ca", store.getRelayCaCert())
+        assertEquals(
+            setOf(
+                SelfCertVerifier.sha256Fingerprint(old.encoded),
+                SelfCertVerifier.sha256Fingerprint(renewed.encoded)
+            ),
+            store.getKnownFingerprints()
+        )
+    }
+
+    @Test
+    fun `a subdomain change resets the key history, the same subdomain keeps it`() = runBlocking {
+        store.storeSubdomain("brave-otter")
+        store.record("aa".repeat(32), 1_000L)
+
+        store.storeSubdomain("brave-otter")
+        assertEquals(1, store.entries().size)
+
+        // force_new rotation onto a (possibly reused) name: the new name's
+        // previous holders must fall before the new install epoch.
+        store.storeSubdomain("calm-heron")
+        assertEquals(emptyList<Any>(), store.entries())
     }
 
     @Test

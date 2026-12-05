@@ -1,17 +1,17 @@
 package com.rousecontext.tunnel
 
-import java.io.File
 import java.io.IOException
-import java.security.KeyStore
 import java.security.cert.X509Certificate
 import java.time.Instant
-import java.util.Base64
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -20,314 +20,398 @@ import kotlinx.coroutines.runBlocking
  * SPKI is flagged -- including one issued by the same, allowlisted CA. The issuer
  * allowlist stays as an additional check, and #235's no-false-alert renewal behaviour
  * must hold.
+ *
+ * Fixtures use the real API shapes: live crt.sh `output=json` entries carry
+ * `issuer_ca_id, issuer_name, common_name, name_value, id, not_before, not_after,
+ * serial_number, result_count` and nothing else (no `entry_timestamp`, no key).
+ * Entries are dated only by the log-assigned SCT timestamps embedded in the final
+ * certificate, never by the CA-chosen `notBefore`.
  */
 class CtLogMonitorKeyHistoryTest {
 
     private val gts = "C=US, O=Google Trust Services, CN=WR1"
-    private val expectedIssuers = setOf(gts)
+    private val now = Instant.parse("2026-12-05T00:00:00Z").toEpochMilli()
+    private val installEpoch = Instant.parse("2026-06-01T00:00:00Z").toEpochMilli()
 
-    private val installEpoch = Instant.parse("2026-01-01T00:00:00Z").toEpochMilli()
-    private val keyA = "aa".repeat(32)
-    private val keyB = "bb".repeat(32)
-    private val foreignKey = "ff".repeat(32)
+    private fun daysFromNow(days: Long) = now + days * DAY_MS
 
-    private fun entry(
-        id: Long = 0,
-        issuer: String = gts,
-        spki: String? = null,
-        entryTimestamp: String = "2026-03-01T00:00:00.123",
-        notBefore: String = "2026-03-01T00:00:00",
-        serial: String = ""
-    ): String {
-        val spkiField = if (spki == null) "" else ""","spki_sha256":"$spki""""
-        return """{"issuer_ca_id":1,"issuer_name":"$issuer",
-            "common_name":"*.abc123.rousecontext.com","name_value":"*.abc123.rousecontext.com",
-            "id":$id,"entry_timestamp":"$entryTimestamp","not_before":"$notBefore",
-            "not_after":"2026-06-01T00:00:00","serial_number":"$serial"$spkiField}"""
-    }
+    /** A crt.sh `output=json` entry, exactly the live field set. */
+    private fun crtSh(
+        id: Long,
+        serial: String,
+        notBeforeMs: Long = daysFromNow(-30),
+        notAfterMs: Long = daysFromNow(60),
+        issuer: String = gts
+    ): String = """{"issuer_ca_id":183283,"issuer_name":"$issuer",
+        "common_name":"*.abc123.rousecontext.com","name_value":"*.abc123.rousecontext.com",
+        "id":$id,"not_before":"${crtShDate(notBeforeMs)}","not_after":"${crtShDate(notAfterMs)}",
+        "serial_number":"$serial","result_count":2}"""
 
-    private fun monitor(
-        entries: List<String>,
-        history: CertKeyHistory,
-        store: CertificateStore = SecurityCertificateStore(subdomain = "abc123"),
-        resolver: CtCertificateResolver = CtCertificateResolver {
-            throw AssertionError("resolver must not be called for entries carrying an SPKI")
-        }
-    ) = CtLogMonitor(
-        certificateStore = store,
-        ctLogFetcher = FakeCtLogFetcher(response = entries.joinToString(",", "[", "]")),
-        expectedIssuers = expectedIssuers,
-        baseDomain = "rousecontext.com",
-        keyHistory = history,
-        certResolver = resolver
+    private fun crtShFor(id: Long, cert: X509Certificate, issuer: String = gts) = crtSh(
+        id = id,
+        serial = CtTestCerts.serial(cert),
+        notBeforeMs = cert.notBefore.time,
+        notAfterMs = cert.notAfter.time,
+        issuer = issuer
     )
 
-    private fun history(vararg keys: Pair<String, Long>) =
-        InMemoryCertKeyHistory(keys.map { CertKeyRecord(it.first, it.second) })
+    private inner class Harness(
+        val entries: List<String>,
+        val history: CertKeyHistory,
+        val store: CertificateStore = SecurityCertificateStore(subdomain = "abc123"),
+        val facts: Map<String, CtKeyFact>? = emptyMap(),
+        val downloads: Map<Long, X509Certificate> = emptyMap(),
+        val failingDownloads: Set<Long> = emptySet(),
+        val cache: CtKeyFactCache = InMemoryCtKeyFactCache(),
+        val timeBudgetMs: Long = 10_000
+    ) {
+        val downloaded = mutableListOf<Long>()
+        val monitor = CtLogMonitor(
+            certificateStore = store,
+            ctLogFetcher = FakeCtLogFetcher(response = entries.joinToString(",", "[", "]")),
+            expectedIssuers = setOf(gts),
+            baseDomain = "rousecontext.com",
+            keyHistory = history,
+            certResolver = { id ->
+                downloaded += id
+                if (id in failingDownloads) throw IOException("crt.sh returned HTTP 502")
+                (downloads[id] ?: throw AssertionError("unexpected download of $id")).encoded
+            },
+            keyFactSource = { facts ?: throw IOException("certspotter down") },
+            keyFactCache = cache,
+            timeBudgetMs = timeBudgetMs,
+            clock = { now }
+        )
+
+        suspend fun check() = monitor.check()
+    }
+
+    private fun history(vararg certs: X509Certificate) =
+        InMemoryCertKeyHistory(certs.map { CertKeyRecord(CtTestCerts.spki(it), installEpoch) })
+
+    private fun factFor(cert: X509Certificate) = CtCertificates.keyFact(cert)
+
+    // --- certificates (keytool is slow: build each once) ---
+
+    private val own = CtTestCerts.generate(
+        notBeforeMs = daysFromNow(-30),
+        sctTimestampsMs = listOf(daysFromNow(-30))
+    )
+    private val foreignLogged = CtTestCerts.generate(
+        notBeforeMs = daysFromNow(-10),
+        sctTimestampsMs = listOf(daysFromNow(-10) + 5_000, daysFromNow(-10))
+    )
 
     @Test
     fun `same-issuer cert with a foreign SPKI is flagged`(): Unit = runBlocking {
-        val result = monitor(
-            entries = listOf(
-                entry(id = 1, spki = keyA, serial = "01"),
-                entry(id = 2, spki = foreignKey, serial = "02")
-            ),
-            history = history(keyA to installEpoch)
-        ).check()
+        val h = Harness(
+            entries = listOf(crtShFor(1, own), crtShFor(2, foreignLogged)),
+            history = history(own),
+            facts = mapOf(
+                CtTestCerts.serial(own) to factFor(own),
+                CtTestCerts.serial(foreignLogged) to factFor(foreignLogged)
+            )
+        )
+
+        val result = h.check()
 
         assertIs<SecurityCheckResult.Alert>(result)
-        assertTrue(
-            result.reason.contains("key"),
-            "alert must name the key mismatch, not an issuer: ${result.reason}"
-        )
+        assertTrue(result.reason.contains("key"), "must name the key mismatch: ${result.reason}")
+        assertEquals(emptyList(), h.downloaded, "Certspotter facts make downloads unnecessary")
     }
 
     @Test
     fun `current-key cert is verified and the current key is recorded`(): Unit = runBlocking {
-        val current = generateCert(startDate = "2026/02/01 00:00:00")
-        val currentSpki = CertKeyHistory.spkiSha256(current)
         val keyHistory = InMemoryCertKeyHistory()
-        val store = PemCertificateStore(subdomain = "abc123", pem = derToPem(current.encoded))
-
-        val result = monitor(
-            entries = listOf(entry(id = 1, spki = currentSpki, serial = "01")),
+        val h = Harness(
+            entries = listOf(crtShFor(1, own)),
             history = keyHistory,
-            store = store
-        ).check()
-
-        assertEquals(SecurityCheckResult.Verified, result)
-        assertEquals(
-            listOf(currentSpki),
-            keyHistory.entries().map { it.spkiSha256 },
-            "first run after upgrade must seed the history with the current key"
+            store = PemCertificateStore("abc123", CtTestCerts.derToPem(own.encoded)),
+            facts = mapOf(CtTestCerts.serial(own) to factFor(own))
         )
+
+        assertEquals(SecurityCheckResult.Verified, h.check())
+        assertEquals(listOf(CtTestCerts.spki(own)), keyHistory.entries().map { it.spkiSha256 })
     }
 
     @Test
     fun `historical-key cert is verified`(): Unit = runBlocking {
-        val result = monitor(
-            entries = listOf(
-                entry(id = 1, spki = keyA, serial = "01", entryTimestamp = "2026-01-02T00:00:00"),
-                entry(id = 2, spki = keyB, serial = "02", entryTimestamp = "2026-05-01T00:00:00")
-            ),
-            history = history(keyA to installEpoch, keyB to installEpoch + DAY_MS * 100)
-        ).check()
-
-        assertEquals(SecurityCheckResult.Verified, result)
-    }
-
-    @Test
-    fun `renewal overlap with old and new certs both logged does not alert (issue 235)`(): Unit =
-        runBlocking {
-            // Renewal: the old cert is still valid when the new one is logged. Both keys
-            // are in the history (and the device normally renews with the same key).
-            val result = monitor(
-                entries = listOf(
-                    entry(
-                        id = 1,
-                        spki = keyA,
-                        serial = "01",
-                        entryTimestamp = "2026-01-02T00:00:00"
-                    ),
-                    entry(
-                        id = 2,
-                        spki = keyA,
-                        serial = "01",
-                        entryTimestamp = "2026-01-02T00:00:01"
-                    ),
-                    entry(
-                        id = 3,
-                        spki = keyA,
-                        serial = "02",
-                        entryTimestamp = "2026-03-01T00:00:00"
-                    ),
-                    entry(
-                        id = 4,
-                        spki = keyB,
-                        serial = "03",
-                        entryTimestamp = "2026-03-02T00:00:00"
-                    )
-                ),
-                history = history(keyA to installEpoch, keyB to installEpoch + DAY_MS * 60)
-            ).check()
-
-            assertEquals(SecurityCheckResult.Verified, result)
-        }
-
-    @Test
-    fun `renewal stored by the store is recorded before the next check`(): Unit = runBlocking {
-        // A renewal swaps the stored cert. The monitor records whatever cert is current,
-        // so a renewed key is in the history on the very next check even if nothing else
-        // recorded it.
-        val old = generateCert(startDate = "2026/01/01 00:00:00")
-        val renewed = generateCert(startDate = "2026/03/01 00:00:00")
-        val keyHistory = InMemoryCertKeyHistory()
-        val store = PemCertificateStore(subdomain = "abc123", pem = derToPem(old.encoded))
-        val entries = listOf(
-            entry(id = 1, spki = CertKeyHistory.spkiSha256(old), serial = "01"),
-            entry(id = 2, spki = CertKeyHistory.spkiSha256(renewed), serial = "02")
+        val old = CtTestCerts.generate(notBeforeMs = daysFromNow(-80))
+        val h = Harness(
+            entries = listOf(crtShFor(1, old), crtShFor(2, own)),
+            history = history(old, own),
+            facts = mapOf(
+                CtTestCerts.serial(old) to factFor(old),
+                CtTestCerts.serial(own) to factFor(own)
+            )
         )
-        monitor(entries, keyHistory, store).check()
-        store.pem = derToPem(renewed.encoded)
 
-        val result = monitor(entries, keyHistory, store).check()
-
-        assertEquals(SecurityCheckResult.Verified, result)
+        assertEquals(SecurityCheckResult.Verified, h.check())
     }
 
     @Test
-    fun `foreign-key entry logged before this install's first key is not flagged`(): Unit =
-        runBlocking {
-            // A reused subdomain: a previous install held it and its certs are in CT.
-            val result = monitor(
-                entries = listOf(
-                    entry(
-                        id = 1,
-                        spki = foreignKey,
-                        serial = "01",
-                        entryTimestamp = "2025-06-01T00:00:00",
-                        notBefore = "2025-06-01T00:00:00"
-                    ),
-                    entry(id = 2, spki = keyA, serial = "02")
-                ),
-                history = history(keyA to installEpoch)
-            ).check()
+    fun `renewal overlap does not alert (issue 235)`(): Unit = runBlocking {
+        // Old cert still valid while the renewed one is logged; precert + cert pairs.
+        val old = CtTestCerts.generate(notBeforeMs = daysFromNow(-70))
+        val renewed = CtTestCerts.generate(notBeforeMs = daysFromNow(-5))
+        val h = Harness(
+            entries = listOf(
+                crtShFor(1, old),
+                crtShFor(2, old),
+                crtShFor(3, renewed),
+                crtShFor(4, renewed)
+            ),
+            history = history(old, renewed),
+            facts = mapOf(
+                CtTestCerts.serial(old) to factFor(old),
+                CtTestCerts.serial(renewed) to factFor(renewed)
+            )
+        )
 
-            assertEquals(SecurityCheckResult.Verified, result)
+        assertEquals(SecurityCheckResult.Verified, h.check())
+    }
+
+    @Test
+    fun `foreign cert logged before this install's first key is not flagged`(): Unit = runBlocking {
+        // Reused subdomain: a previous holder's still-valid cert, SCT-dated pre-install.
+        val previousHolder = CtTestCerts.generate(
+            notBeforeMs = installEpoch - 20 * DAY_MS,
+            validityDays = 365,
+            sctTimestampsMs = listOf(installEpoch - 20 * DAY_MS)
+        )
+        val h = Harness(
+            entries = listOf(crtShFor(1, previousHolder), crtShFor(2, own)),
+            history = history(own),
+            facts = mapOf(
+                CtTestCerts.serial(previousHolder) to factFor(previousHolder),
+                CtTestCerts.serial(own) to factFor(own)
+            )
+        )
+
+        assertEquals(SecurityCheckResult.Verified, h.check())
+    }
+
+    @Test
+    fun `backdated notBefore does not exempt a cert the log saw after install`(): Unit =
+        runBlocking {
+            // notBefore is the CA's choice; the SCT timestamp is the log's.
+            val backdated = CtTestCerts.generate(
+                notBeforeMs = installEpoch - 100 * DAY_MS,
+                validityDays = 365,
+                sctTimestampsMs = listOf(daysFromNow(-3))
+            )
+            val viaDownload = Harness(
+                entries = listOf(crtShFor(77, backdated)),
+                history = history(own),
+                facts = null,
+                downloads = mapOf(77L to backdated)
+            )
+            val viaCertspotter = Harness(
+                entries = listOf(crtShFor(77, backdated)),
+                history = history(own),
+                facts = mapOf(CtTestCerts.serial(backdated) to factFor(backdated))
+            )
+
+            assertIs<SecurityCheckResult.Alert>(viaDownload.check())
+            assertIs<SecurityCheckResult.Alert>(viaCertspotter.check())
         }
 
     @Test
-    fun `pre-install entry from an unexpected issuer still alerts`(): Unit = runBlocking {
-        // The issuer allowlist stays an additional check over every entry.
-        val result = monitor(
+    fun `foreign cert with no log time anywhere is flagged, not exempted`(): Unit = runBlocking {
+        // Only a precertificate exists (no SCTs), backdated before the install.
+        val precertOnly = CtTestCerts.generate(
+            notBeforeMs = installEpoch - 100 * DAY_MS,
+            validityDays = 365,
+            precert = true
+        )
+        val h = Harness(
+            entries = listOf(crtShFor(5, precertOnly)),
+            history = history(own),
+            facts = null,
+            downloads = mapOf(5L to precertOnly)
+        )
+
+        assertIs<SecurityCheckResult.Alert>(h.check())
+    }
+
+    @Test
+    fun `foreign cert whose log time could not be fetched is a warning`(): Unit = runBlocking {
+        val precert = CtTestCerts.generate(
+            notBeforeMs = daysFromNow(-200),
+            validityDays = 365,
+            precert = true
+        )
+        val h = Harness(
+            // precert (id 5) downloads fine, final cert (id 6) fails: undecidable.
+            entries = listOf(crtShFor(5, precert), crtShFor(6, precert)),
+            history = history(own),
+            facts = null,
+            downloads = mapOf(5L to precert),
+            failingDownloads = setOf(6L)
+        )
+
+        assertIs<SecurityCheckResult.Warning>(h.check())
+    }
+
+    @Test
+    fun `crt sh entries are classified from Certspotter facts without downloads`(): Unit =
+        runBlocking {
+            val h = Harness(
+                entries = listOf(crtShFor(1, own), crtShFor(2, own)),
+                history = history(own),
+                facts = mapOf(CtTestCerts.serial(own) to factFor(own))
+            )
+
+            assertEquals(SecurityCheckResult.Verified, h.check())
+            assertEquals(emptyList(), h.downloaded)
+        }
+
+    @Test
+    fun `Certspotter down - download once per pair, then never again`(): Unit = runBlocking {
+        val cache = InMemoryCtKeyFactCache()
+        val first = Harness(
+            entries = listOf(crtShFor(41, own), crtShFor(42, own)),
+            history = history(own),
+            facts = null,
+            downloads = mapOf(41L to own, 42L to own),
+            cache = cache
+        )
+        assertEquals(SecurityCheckResult.Verified, first.check())
+        assertEquals(1, first.downloaded.size, "precert/cert pair costs one download")
+
+        val second = Harness(
+            entries = listOf(crtShFor(41, own), crtShFor(42, own)),
+            history = history(own),
+            facts = null,
+            cache = cache
+        )
+        assertEquals(SecurityCheckResult.Verified, second.check())
+        assertEquals(emptyList(), second.downloaded, "persisted cache: fetched at most once ever")
+    }
+
+    @Test
+    fun `expired certs are never downloaded`(): Unit = runBlocking {
+        val h = Harness(
             entries = listOf(
-                entry(
-                    id = 1,
-                    issuer = "C=CN, O=Shady CA, CN=Evil",
-                    spki = foreignKey,
-                    entryTimestamp = "2025-06-01T00:00:00",
-                    notBefore = "2025-06-01T00:00:00"
+                crtSh(
+                    9,
+                    serial = "0a",
+                    notBeforeMs = daysFromNow(-200),
+                    notAfterMs = daysFromNow(-110)
                 )
             ),
-            history = history(keyA to installEpoch)
-        ).check()
+            history = history(own),
+            facts = null
+        )
 
-        assertIs<SecurityCheckResult.Alert>(result)
+        assertEquals(SecurityCheckResult.Verified, h.check())
+        assertEquals(emptyList(), h.downloaded)
     }
 
     @Test
-    fun `log timestamp wins over a backdated notBefore`(): Unit = runBlocking {
-        // notBefore is chosen by the CA; the CT log timestamp is not. A foreign cert
-        // backdated to before the install but logged after it is still flagged.
-        val result = monitor(
-            entries = listOf(
-                entry(
-                    id = 1,
-                    spki = foreignKey,
-                    entryTimestamp = "2026-04-01T00:00:00",
-                    notBefore = "2025-01-01T00:00:00"
-                )
-            ),
-            history = history(keyA to installEpoch)
-        ).check()
+    fun `years of renewal history never reach the download cap`(): Unit = runBlocking {
+        // 20 expired renewals (precert + cert each) plus the live pair, Certspotter down.
+        val expired = (1..20).flatMap { n ->
+            val nb = daysFromNow(-60L * n - 100)
+            listOf(
+                crtSh(1000L + 2 * n, "%02x".format(n), nb, nb + 90 * DAY_MS),
+                crtSh(1001L + 2 * n, "%02x".format(n), nb, nb + 90 * DAY_MS)
+            )
+        }
+        val h = Harness(
+            entries = expired + listOf(crtShFor(1, own), crtShFor(2, own)),
+            history = history(own),
+            facts = null,
+            downloads = mapOf(1L to own, 2L to own)
+        )
 
-        assertIs<SecurityCheckResult.Alert>(result)
-    }
-
-    @Test
-    fun `crt sh entry without SPKI is resolved by id - own key verified`(): Unit = runBlocking {
-        val own = generateCert()
-        val fetched = mutableListOf<Long>()
-        val result = monitor(
-            entries = listOf(
-                // precertificate and final certificate share a serial: one download.
-                entry(id = 41, serial = "0a"),
-                entry(id = 42, serial = "0a")
-            ),
-            history = history(CertKeyHistory.spkiSha256(own) to installEpoch),
-            resolver = { id ->
-                fetched += id
-                own.encoded
-            }
-        ).check()
-
-        assertEquals(SecurityCheckResult.Verified, result)
-        assertEquals(1, fetched.size, "precert/cert pair must cost one download: $fetched")
-    }
-
-    @Test
-    fun `crt sh entry without SPKI is resolved by id - foreign key flagged`(): Unit = runBlocking {
-        val foreign = generateCert()
-        val result = monitor(
-            entries = listOf(entry(id = 42, serial = "0b")),
-            history = history(keyA to installEpoch),
-            resolver = { foreign.encoded }
-        ).check()
-
-        assertIs<SecurityCheckResult.Alert>(result)
+        assertEquals(SecurityCheckResult.Verified, h.check())
+        assertEquals(1, h.downloaded.size)
     }
 
     @Test
     fun `SPKI unavailable is a warning - neither verified nor alert`(): Unit = runBlocking {
-        val result = monitor(
-            entries = listOf(entry(id = 42, serial = "0c")),
-            history = history(keyA to installEpoch),
-            resolver = { throw IOException("crt.sh returned HTTP 502") }
-        ).check()
+        val h = Harness(
+            entries = listOf(crtSh(42, serial = "0c")),
+            history = history(own),
+            facts = null,
+            failingDownloads = setOf(42L)
+        )
 
-        assertIs<SecurityCheckResult.Warning>(result)
-    }
-
-    @Test
-    fun `entry with neither SPKI nor crt sh id is a warning`(): Unit = runBlocking {
-        val result = monitor(
-            entries = listOf(entry(id = 0)),
-            history = history(keyA to installEpoch)
-        ).check()
-
-        assertIs<SecurityCheckResult.Warning>(result)
+        assertIs<SecurityCheckResult.Warning>(h.check())
     }
 
     @Test
     fun `alert outranks an unresolvable entry`(): Unit = runBlocking {
-        val result = monitor(
-            entries = listOf(
-                entry(id = 42, serial = "0d"),
-                entry(id = 0, spki = foreignKey, serial = "0e")
-            ),
-            history = history(keyA to installEpoch),
-            resolver = { throw IOException("down") }
-        ).check()
+        val h = Harness(
+            entries = listOf(crtSh(42, serial = "0d"), crtShFor(43, foreignLogged)),
+            history = history(own),
+            facts = mapOf(CtTestCerts.serial(foreignLogged) to factFor(foreignLogged)),
+            failingDownloads = setOf(42L)
+        )
 
-        assertIs<SecurityCheckResult.Alert>(result)
+        assertIs<SecurityCheckResult.Alert>(h.check())
     }
 
     @Test
-    fun `pre-install entries are not downloaded`(): Unit = runBlocking {
-        val result = monitor(
+    fun `pre-install bad issuer still alerts`(): Unit = runBlocking {
+        val h = Harness(
             entries = listOf(
-                entry(
-                    id = 7,
-                    serial = "01",
-                    entryTimestamp = "2025-06-01T00:00:00",
-                    notBefore = "2025-06-01T00:00:00"
+                crtSh(
+                    1,
+                    "0e",
+                    daysFromNow(-400),
+                    daysFromNow(-310),
+                    issuer = "C=CN, O=Shady CA, CN=Evil"
                 )
             ),
-            history = history(keyA to installEpoch)
-        ).check()
+            history = history(own),
+            facts = null
+        )
 
-        assertEquals(SecurityCheckResult.Verified, result)
+        assertIs<SecurityCheckResult.Alert>(h.check())
+    }
+
+    @Test
+    fun `whole check is bounded by a time budget`(): Unit = runBlocking {
+        val monitor = CtLogMonitor(
+            certificateStore = SecurityCertificateStore(subdomain = "abc123"),
+            ctLogFetcher = FakeCtLogFetcher(response = "[${crtSh(42, "0f")}]"),
+            expectedIssuers = setOf(gts),
+            baseDomain = "rousecontext.com",
+            keyHistory = history(own),
+            certResolver = { awaitCancellation() },
+            keyFactSource = { throw IOException("down") },
+            keyFactCache = InMemoryCtKeyFactCache(),
+            timeBudgetMs = 200,
+            clock = { now }
+        )
+
+        assertIs<SecurityCheckResult.Warning>(monitor.check())
     }
 
     @Test
     fun `cancellation from the resolver propagates`(): Unit = runBlocking {
-        val m = monitor(
-            entries = listOf(entry(id = 42, serial = "0f")),
-            history = history(keyA to installEpoch),
-            resolver = { throw CancellationException("scope torn down") }
+        val monitor = CtLogMonitor(
+            certificateStore = SecurityCertificateStore(subdomain = "abc123"),
+            ctLogFetcher = FakeCtLogFetcher(response = "[${crtSh(42, "10")}]"),
+            expectedIssuers = setOf(gts),
+            baseDomain = "rousecontext.com",
+            keyHistory = history(own),
+            certResolver = { throw CancellationException("scope torn down") },
+            keyFactSource = { emptyMap() },
+            keyFactCache = InMemoryCtKeyFactCache(),
+            clock = { now }
         )
 
-        assertFailsWith<CancellationException> { m.check() }
+        assertFailsWith<CancellationException> { monitor.check() }
+    }
+
+    @Test
+    fun `earliest embedded SCT is the log time and precerts have none`() {
+        assertEquals(daysFromNow(-10), CtCertificates.earliestSctEpochMs(foreignLogged))
+        val precert = CtTestCerts.generate(precert = true)
+        assertEquals(null, CtCertificates.earliestSctEpochMs(precert))
     }
 
     @Test
@@ -353,31 +437,8 @@ class CtLogMonitorKeyHistoryTest {
     private companion object {
         const val DAY_MS = 86_400_000L
 
-        fun derToPem(der: ByteArray): String = "-----BEGIN CERTIFICATE-----\n" +
-            Base64.getMimeEncoder(64, "\n".toByteArray()).encodeToString(der) +
-            "\n-----END CERTIFICATE-----\n"
-
-        fun generateCert(startDate: String? = null): X509Certificate {
-            val file = File.createTempFile("ct-key-", ".p12")
-            file.delete()
-            val args = mutableListOf(
-                "keytool", "-genkeypair", "-alias", "k",
-                // RSA, not EC: keytool's EC path is less portable across CI JDKs.
-                "-keyalg", "RSA", "-keysize", "2048",
-                "-sigalg", "SHA256withRSA",
-                "-dname", "CN=*.abc123.rousecontext.com",
-                "-validity", "90",
-                "-storetype", "PKCS12", "-keystore", file.absolutePath,
-                "-storepass", "test123", "-keypass", "test123"
-            )
-            if (startDate != null) args += listOf("-startdate", startDate)
-            val process = ProcessBuilder(args).redirectErrorStream(true).start()
-            val output = process.inputStream.bufferedReader().readText()
-            require(process.waitFor() == 0) { "keytool failed: $output" }
-            val keyStore = KeyStore.getInstance("PKCS12")
-            file.inputStream().use { keyStore.load(it, "test123".toCharArray()) }
-            file.delete()
-            return keyStore.getCertificate("k") as X509Certificate
-        }
+        fun crtShDate(epochMs: Long): String = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")
+            .withZone(ZoneOffset.UTC)
+            .format(Instant.ofEpochMilli(epochMs))
     }
 }
