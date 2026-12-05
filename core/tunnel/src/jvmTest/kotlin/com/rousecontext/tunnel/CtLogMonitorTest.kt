@@ -16,7 +16,7 @@ class CtLogMonitorTest {
                 {"issuer_ca_id":123,"issuer_name":"C=US, O=Let's Encrypt, CN=R3",
                  "common_name":"abc123.rousecontext.com",
                  "name_value":"abc123.rousecontext.com",
-                 "id":999,"entry_timestamp":"2025-01-01T00:00:00",
+                 "id":999,
                  "not_before":"2025-01-01T00:00:00",
                  "not_after":"2025-04-01T00:00:00",
                  "serial_number":"abcdef0123456789"}
@@ -30,7 +30,9 @@ class CtLogMonitorTest {
             certificateStore = store,
             ctLogFetcher = fetcher,
             expectedIssuers = setOf("C=US, O=Let's Encrypt, CN=R3"),
-            baseDomain = "rousecontext.com"
+            baseDomain = "rousecontext.com",
+            keyHistory = InMemoryCertKeyHistory(),
+            certResolver = { error("no SPKI downloads expected") }
         )
 
         val result = monitor.check()
@@ -45,14 +47,14 @@ class CtLogMonitorTest {
                 {"issuer_ca_id":123,"issuer_name":"C=US, O=Let's Encrypt, CN=R3",
                  "common_name":"abc123.rousecontext.com",
                  "name_value":"abc123.rousecontext.com",
-                 "id":999,"entry_timestamp":"2025-01-01T00:00:00",
+                 "id":999,
                  "not_before":"2025-01-01T00:00:00",
                  "not_after":"2025-04-01T00:00:00",
                  "serial_number":"abcdef0123456789"},
                 {"issuer_ca_id":456,"issuer_name":"C=CN, O=Shady CA, CN=Evil",
                  "common_name":"abc123.rousecontext.com",
                  "name_value":"abc123.rousecontext.com",
-                 "id":1000,"entry_timestamp":"2025-02-01T00:00:00",
+                 "id":1000,
                  "not_before":"2025-02-01T00:00:00",
                  "not_after":"2025-05-01T00:00:00",
                  "serial_number":"deadbeef01234567"}
@@ -63,7 +65,9 @@ class CtLogMonitorTest {
             certificateStore = store,
             ctLogFetcher = fetcher,
             expectedIssuers = setOf("C=US, O=Let's Encrypt, CN=R3"),
-            baseDomain = "rousecontext.com"
+            baseDomain = "rousecontext.com",
+            keyHistory = InMemoryCertKeyHistory(),
+            certResolver = { error("no SPKI downloads expected") }
         )
 
         val result = monitor.check()
@@ -79,7 +83,9 @@ class CtLogMonitorTest {
             certificateStore = store,
             ctLogFetcher = fetcher,
             expectedIssuers = setOf("C=US, O=Let's Encrypt, CN=R3"),
-            baseDomain = "rousecontext.com"
+            baseDomain = "rousecontext.com",
+            keyHistory = InMemoryCertKeyHistory(),
+            certResolver = { error("no SPKI downloads expected") }
         )
 
         val result = monitor.check()
@@ -95,7 +101,9 @@ class CtLogMonitorTest {
             certificateStore = store,
             ctLogFetcher = fetcher,
             expectedIssuers = setOf("C=US, O=Let's Encrypt, CN=R3"),
-            baseDomain = "rousecontext.com"
+            baseDomain = "rousecontext.com",
+            keyHistory = InMemoryCertKeyHistory(),
+            certResolver = { error("no SPKI downloads expected") }
         )
 
         val result = monitor.check()
@@ -111,7 +119,9 @@ class CtLogMonitorTest {
             certificateStore = store,
             ctLogFetcher = fetcher,
             expectedIssuers = setOf("C=US, O=Let's Encrypt, CN=R3"),
-            baseDomain = "rousecontext.com"
+            baseDomain = "rousecontext.com",
+            keyHistory = InMemoryCertKeyHistory(),
+            certResolver = { error("no SPKI downloads expected") }
         )
 
         val result = monitor.check()
@@ -129,7 +139,9 @@ class CtLogMonitorTest {
             certificateStore = store,
             ctLogFetcher = fetcher,
             expectedIssuers = setOf("C=US, O=Let's Encrypt, CN=R3"),
-            baseDomain = "rousecontext.com"
+            baseDomain = "rousecontext.com",
+            keyHistory = InMemoryCertKeyHistory(),
+            certResolver = { error("no SPKI downloads expected") }
         )
 
         val result = monitor.check()

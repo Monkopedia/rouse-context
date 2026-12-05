@@ -12,7 +12,7 @@ This page explains what data leaves your phone, what the relay server sees, and 
 
 Only what the AI client asks for, and only while the AI client is connected. There is no analytics and no telemetry, and nothing about you is uploaded in the background.
 
-**Certificate monitoring.** The app asks public transparency logs whether a certificate has been issued for your device's address. That address is already published there whenever one is issued, so this reads a public record rather than sending yours. It goes to crt.sh, or Certspotter when that's down. Settings › Security sets how often, including never.
+**Certificate monitoring.** The app asks public transparency logs whether a certificate has been issued for your device's address. That address is already published there whenever one is issued, so this reads a public record rather than sending yours. It goes to crt.sh. Certspotter is asked too when crt.sh is down, or when a new certificate appears whose key the app needs to look up; once a certificate has been looked up, it isn't asked about it again. Settings › Security sets how often, including never.
 
 Concretely:
 

@@ -3,6 +3,7 @@ package com.rousecontext.work
 import com.rousecontext.tunnel.CertificateStore
 import com.rousecontext.tunnel.CtLogFetcher
 import com.rousecontext.tunnel.CtLogMonitor
+import com.rousecontext.tunnel.InMemoryCertKeyHistory
 import com.rousecontext.tunnel.SecurityCheckResult
 import com.rousecontext.tunnel.SelfCertVerifier
 import kotlinx.coroutines.runBlocking
@@ -67,7 +68,9 @@ class SecurityCheckSourcesTest {
                 override suspend fun fetch(domain: String): String = "[]"
             },
             expectedIssuers = setOf("C=US, O=Let's Encrypt, CN=R3"),
-            baseDomain = "rousecontext.com"
+            baseDomain = "rousecontext.com",
+            keyHistory = InMemoryCertKeyHistory(),
+            certResolver = { error("no SPKI downloads expected") }
         )
         val source = CtLogMonitorSource(monitor)
 

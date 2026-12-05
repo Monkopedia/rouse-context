@@ -16,6 +16,7 @@ import com.rousecontext.app.auth.DeviceCredentialProvider
 import com.rousecontext.app.cert.AndroidKeystoreDeviceKeyManager
 import com.rousecontext.app.cert.BundledConscrypt
 import com.rousecontext.app.cert.FileCertificateStore
+import com.rousecontext.app.cert.FileCtKeyFactCache
 import com.rousecontext.app.cert.FileMtlsCertSource
 import com.rousecontext.app.cert.LazyWebSocketFactory
 import com.rousecontext.app.delivery.BackgroundDelivery
@@ -98,11 +99,13 @@ import com.rousecontext.notifications.audit.AuditDatabase
 import com.rousecontext.notifications.audit.PerCallObserver
 import com.rousecontext.notifications.audit.RoomAuditListener
 import com.rousecontext.notifications.create
+import com.rousecontext.tunnel.CertKeyHistory
 import com.rousecontext.tunnel.CertProvisioningFlow
 import com.rousecontext.tunnel.CertRenewalFlow
 import com.rousecontext.tunnel.CertificateStore
 import com.rousecontext.tunnel.CertspotterCtLogFetcher
 import com.rousecontext.tunnel.CompositeCtLogFetcher
+import com.rousecontext.tunnel.CrtShCertificateResolver
 import com.rousecontext.tunnel.CsrGenerator
 import com.rousecontext.tunnel.CtLogFetcher
 import com.rousecontext.tunnel.CtLogMonitor
@@ -155,6 +158,7 @@ import org.koin.core.module.dsl.singleOf
 import org.koin.core.module.dsl.viewModel
 import org.koin.core.qualifier.named
 import org.koin.dsl.bind
+import org.koin.dsl.binds
 import org.koin.dsl.module
 
 /**
@@ -235,7 +239,7 @@ val appModule = module {
     // --- Certificate store ---
     single {
         FileCertificateStore(androidContext())
-    } bind CertificateStore::class
+    } binds arrayOf(CertificateStore::class, CertKeyHistory::class)
 
     // --- Device identity key (Android Keystore, StrongBox/TEE) ---
     single<DeviceKeyManager> { AndroidKeystoreDeviceKeyManager(crashReporter = get()) }
@@ -569,10 +573,13 @@ val appModule = module {
     // HttpCtLogFetcher's retry window. Certspotter is queried as a fallback so a
     // crt.sh outage becomes a silent successful check instead of a false
     // "Could not reach CT log service" warning. See CompositeCtLogFetcher.
+    // Certspotter is also the primary source of certificate keys and SCT log times
+    // for the CT key check (#754), so crt.sh entries rarely need a per-cert download.
+    single { CertspotterCtLogFetcher() }
     single<CtLogFetcher> {
         CompositeCtLogFetcher(
             primary = HttpCtLogFetcher(),
-            fallback = CertspotterCtLogFetcher()
+            fallback = get<CertspotterCtLogFetcher>()
         )
     }
     single {
@@ -580,7 +587,11 @@ val appModule = module {
             certificateStore = get(),
             ctLogFetcher = get(),
             expectedIssuers = EXPECTED_CERT_ISSUERS,
-            baseDomain = BuildConfig.BASE_DOMAIN
+            baseDomain = BuildConfig.BASE_DOMAIN,
+            keyHistory = get(),
+            certResolver = CrtShCertificateResolver(),
+            keyFactSource = get<CertspotterCtLogFetcher>(),
+            keyFactCache = FileCtKeyFactCache(androidContext())
         )
     }
     single { SelfCertVerifier(certificateStore = get()) }

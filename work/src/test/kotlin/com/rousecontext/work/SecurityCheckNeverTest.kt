@@ -8,6 +8,7 @@ import com.rousecontext.notifications.SecurityCheckNotifier.SecurityCheck
 import com.rousecontext.tunnel.CertificateStore
 import com.rousecontext.tunnel.CtLogFetcher
 import com.rousecontext.tunnel.CtLogMonitor
+import com.rousecontext.tunnel.InMemoryCertKeyHistory
 import com.rousecontext.tunnel.SecurityCheckResult
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -183,7 +184,9 @@ class SecurityCheckNeverTest {
                 certificateStore = store,
                 ctLogFetcher = fetcher,
                 expectedIssuers = setOf("C=US, O=Google Trust Services LLC, CN=WE1"),
-                baseDomain = "rousecontext.com"
+                baseDomain = "rousecontext.com",
+                keyHistory = InMemoryCertKeyHistory(),
+                certResolver = { error("no SPKI downloads expected") }
             )
         )
         worker.notifier = notifier
