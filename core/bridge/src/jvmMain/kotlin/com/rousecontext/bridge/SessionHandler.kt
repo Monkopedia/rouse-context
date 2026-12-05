@@ -225,15 +225,18 @@ class SessionHandler(
      * read from the handshake. Any copy the client sent is stripped by the
      * injector first.
      *
-     * No SNI, or one that is not a plain DNS name (which also keeps CR/LF out
-     * of the header block), means no SNI header, and the routing layer fails
-     * closed on its absence.
+     * The SNI header is always sent (#895). With no SNI, or one that is not a
+     * plain DNS name (which also keeps CR/LF out of the header block), its
+     * value is empty, and the routing layer treats empty as missing and fails
+     * closed. Were it omitted instead, a client copy that ever slipped past
+     * the stripper would be the only value and would be believed; sent
+     * empty, such a copy is a second value and is refused.
      */
     private fun trustedHeaderLines(internalToken: String, sniHostName: String?): List<String> {
-        val sni = sniHostName?.takeIf { SNI_HOST_NAME.matches(it) }
-        return listOfNotNull(
+        val sni = sniHostName?.takeIf { SNI_HOST_NAME.matches(it) }.orEmpty()
+        return listOf(
             "$INTERNAL_TOKEN_HEADER: $internalToken",
-            sni?.let { "$INTERNAL_SNI_HEADER: $it" }
+            "$INTERNAL_SNI_HEADER: $sni"
         )
     }
 
