@@ -17,12 +17,10 @@ package com.rousecontext.bridge
  * fully forwarded (via Content-Length or chunked encoding), the injector
  * loops back to header-scanning for the next request.
  *
- * Any deviation from HTTP/1.1 header framing -- for example, a request with
- * neither `Content-Length` nor `Transfer-Encoding: chunked` on a method that
- * may carry a body -- falls through to passthrough, which means the next
- * request on the same connection will be misframed. This is acceptable
- * because the MCP clients we bridge do comply with HTTP/1.1 framing, and the
- * local Ktor server will close the connection on any malformed request.
+ * Header lines must end in strict CRLF. Ktor CIO also accepts a bare LF;
+ * the injector rejects one instead (and a bare CR), ending the connection,
+ * because a header block the two split differently could carry a header the
+ * stripper never saw (#895). See [HttpFramingException].
  *
  * Framing limits (see [HttpFramingLimitExceededException]): because nothing is
  * emitted downstream until the header terminator arrives, the local Ktor
@@ -76,6 +74,7 @@ internal class HttpHeaderInjector(
     private var bodyRemaining: Long = 0
     private var chunkRemaining: Long = -1
     private var chunkSizeBuf = StringBuilder()
+    private var failedOnLimit = false
 
     private val injectedBytes: ByteArray =
         headerLines.joinToString(separator = "") { "$it\r\n" }.toByteArray(Charsets.ISO_8859_1)
@@ -84,18 +83,18 @@ internal class HttpHeaderInjector(
      * Consume [input] of length [length] and emit the transformed stream via
      * [emit]. A single feed may emit zero or more byte chunks.
      */
-    @Throws(HttpFramingLimitExceededException::class)
+    @Throws(HttpFramingException::class)
     fun feed(input: ByteArray, offset: Int, length: Int, emit: (ByteArray, Int, Int) -> Unit) {
         if (state == State.FAILED) {
             // Terminal. A caller that ignored the first throw must not be able
             // to get bytes forwarded by feeding more.
-            throw HttpFramingLimitExceededException(FAILED_STATE_MESSAGE)
+            throw framingException(FAILED_STATE_MESSAGE)
         }
         var i = offset
         val end = offset + length
         while (i < end) {
             when (state) {
-                State.FAILED -> throw HttpFramingLimitExceededException(FAILED_STATE_MESSAGE)
+                State.FAILED -> throw framingException(FAILED_STATE_MESSAGE)
                 State.HEADERS -> i = consumeHeaderBytes(input, i, end, emit)
                 State.BODY_FIXED -> i = consumeFixedBody(input, i, end, emit)
                 State.BODY_CHUNKED -> i = consumeChunkedBody(input, i, end, emit)
@@ -107,30 +106,54 @@ internal class HttpHeaderInjector(
         }
     }
 
+    /**
+     * Buffers header bytes and acts on each line as its CRLF arrives. Leading
+     * empty lines before a request line are forwarded at once, as Ktor skips
+     * them. The blank line that ends a non-empty block emits the whole block,
+     * reserved headers stripped and trusted headers appended.
+     *
+     * Only strict CRLF is accepted (#895). Ktor also takes a bare LF as a line
+     * ending; rather than mirror that, any LF not preceded by CR, and any CR
+     * not followed by LF, ends the connection. On the CRLF-only subset this
+     * accepts, the injector and Ktor split lines and blocks identically.
+     */
     private fun consumeHeaderBytes(
         input: ByteArray,
         start: Int,
         end: Int,
         emit: (ByteArray, Int, Int) -> Unit
     ): Int {
-        // Scan forward until we either find the \r\n\r\n boundary or run out
-        // of bytes in this chunk. Buffer everything seen so far as ASCII.
         var i = start
         while (i < end) {
             val c = (input[i].toInt() and 0xFF).toChar()
             headerBuf.append(c)
             i++
-            if (c == '\n') headerLineStart = headerBuf.length
             enforceHeaderLimits()
-            val idx = indexOfHeaderEnd(headerBuf)
-            if (idx >= 0) {
-                // Full header block captured. Emit it with the injected line.
-                emitInjectedHeaders(headerBuf.substring(0, idx), emit)
-                val rawHeaders = headerBuf.toString()
-                transitionAfterHeaders(rawHeaders)
-                headerBuf.setLength(0)
-                headerLineStart = 0
-                return i
+            if (c != '\n') continue
+            val lineEnd = headerBuf.length - 1
+            if (lineEnd == headerLineStart || headerBuf[lineEnd - 1] != '\r') {
+                failFraming("bare LF line ending in an HTTP header block")
+            }
+            val line = headerBuf.substring(headerLineStart, lineEnd - 1)
+            if (line.indexOf('\r') >= 0) {
+                failFraming("bare CR in an HTTP header line")
+            }
+            when {
+                line.isNotEmpty() -> headerLineStart = headerBuf.length
+                headerLineStart == 0 -> {
+                    // An empty line before any request line: Ktor skips it.
+                    emit(CRLF, 0, CRLF.size)
+                    headerBuf.setLength(0)
+                }
+                else -> {
+                    // headerBuf is now "<request line>CRLF(<header>CRLF)*CRLF".
+                    val lines = headerBuf.substring(0, headerLineStart - CRLF.size)
+                        .split("\r\n")
+                    headerBuf.setLength(0)
+                    headerLineStart = 0
+                    emitBlock(lines, emit)
+                    return i
+                }
             }
         }
         return i
@@ -145,13 +168,15 @@ internal class HttpHeaderInjector(
         if (headerBuf.length - headerLineStart > MAX_HEADER_LINE_BYTES) {
             failFraming(
                 "HTTP header line exceeded $MAX_HEADER_LINE_BYTES bytes " +
-                    "(Ktor CIO's HTTP_LINE_LIMIT)"
+                    "(Ktor CIO's HTTP_LINE_LIMIT)",
+                limit = true
             )
         }
         if (headerBuf.length > MAX_HEADER_BLOCK_BYTES) {
             failFraming(
                 "HTTP header block exceeded $MAX_HEADER_BLOCK_BYTES bytes " +
-                    "with no \\r\\n\\r\\n terminator"
+                    "with no \\r\\n\\r\\n terminator",
+                limit = true
             )
         }
     }
@@ -159,59 +184,54 @@ internal class HttpHeaderInjector(
     /**
      * Enters the terminal [State.FAILED], drops both buffers so the memory is
      * released immediately, and throws. Never returns, and in particular never
-     * degrades to [State.PASSTHROUGH].
+     * degrades to [State.PASSTHROUGH]. [limit] picks
+     * [HttpFramingLimitExceededException] over the general
+     * [HttpFramingException]; every later [feed] throws the same kind.
      */
-    private fun failFraming(reason: String): Nothing {
+    private fun failFraming(reason: String, limit: Boolean = false): Nothing {
         state = State.FAILED
+        failedOnLimit = limit
         headerBuf.setLength(0)
         headerLineStart = 0
         chunkSizeBuf.setLength(0)
-        throw HttpFramingLimitExceededException(reason)
+        throw framingException(reason)
     }
 
-    private fun emitInjectedHeaders(fullHeaderBlock: String, emit: (ByteArray, Int, Int) -> Unit) {
-        // fullHeaderBlock ends just before the final blank line (i.e. at the
-        // second \r\n of the last header). We emit:
-        //   <original request line + headers, reserved ones stripped>\r\n
-        //   <each injected header>\r\n
-        //   \r\n
-        val startBytes = stripReserved(fullHeaderBlock).toByteArray(Charsets.ISO_8859_1)
-        emit(startBytes, 0, startBytes.size)
-        emit(CRLF, 0, CRLF.size)
-        emit(injectedBytes, 0, injectedBytes.size)
-        emit(CRLF, 0, CRLF.size)
+    private fun framingException(reason: String): HttpFramingException = if (failedOnLimit) {
+        HttpFramingLimitExceededException(reason)
+    } else {
+        HttpFramingException(reason)
     }
 
     /**
-     * [headerBlock] (request line plus headers, no final line break) with
-     * every header named in [stripped] removed.
+     * Emits one header block: the request line, every header line not named
+     * in [stripped], the trusted header lines, then the blank line. Framing is
+     * then read from the headers as emitted, which are the ones Ktor sees.
      *
-     * Lines are split on bare LF, not CRLF, because Ktor's parser accepts
-     * either ending: a header hidden behind a bare LF is still a header to
-     * the server, so it must be one here too. A dropped header's obs-fold
-     * continuation lines (leading space or tab) are dropped with it, so they
-     * cannot fold onto the line before.
+     * A header is dropped when its name, trimmed and case-folded, is reserved
+     * -- whatever surrounds it, so dropping never depends on fold handling.
+     * An obs-fold continuation (leading space or tab) of a dropped header is
+     * dropped with it, so it cannot fold onto the line before. (Ktor rejects
+     * folding outright; this only keeps a folded copy from reaching it.)
      */
-    private fun stripReserved(headerBlock: String): String {
-        if (stripped.isEmpty()) return headerBlock
-        val lines = headerBlock.split('\n')
+    private fun emitBlock(lines: List<String>, emit: (ByteArray, Int, Int) -> Unit) {
         val kept = ArrayList<String>(lines.size)
         var droppingFold = false
-        lines.forEachIndexed { index, line ->
-            val isContinuation = index > 0 && (line.startsWith(' ') || line.startsWith('\t'))
-            val drop = when {
-                index == 0 -> false // request line
-                isContinuation -> droppingFold
-                else -> line.substringBefore(':').trim().lowercase() in stripped
-            }
+        for (index in 1 until lines.size) {
+            val line = lines[index]
+            val isContinuation = line.startsWith(' ') || line.startsWith('\t')
+            val drop = headerName(line) in stripped || (isContinuation && droppingFold)
             if (!isContinuation) droppingFold = drop
             if (!drop) kept.add(line)
         }
-        // [headerBlock] carries no final line break, so its last line has no
-        // CR. If that line was dropped, the new last line still ends in the
-        // CR of its old CRLF; left in place, the caller's CRLF would follow
-        // it and Ktor would reject the stray CR with a 400.
-        return kept.joinToString("\n").removeSuffix("\r")
+        val block = buildString {
+            append(lines[0]).append("\r\n")
+            for (line in kept) append(line).append("\r\n")
+        }.toByteArray(Charsets.ISO_8859_1)
+        emit(block, 0, block.size)
+        emit(injectedBytes, 0, injectedBytes.size)
+        emit(CRLF, 0, CRLF.size)
+        transitionAfterHeaders(kept.joinToString("\r\n"))
     }
 
     private fun transitionAfterHeaders(rawHeaders: String) {
@@ -293,7 +313,8 @@ internal class HttpHeaderInjector(
                     if (chunkSizeBuf.length > MAX_CHUNK_SIZE_LINE_BYTES) {
                         failFraming(
                             "HTTP chunk-size line exceeded $MAX_CHUNK_SIZE_LINE_BYTES bytes " +
-                                "(Ktor CIO's MAX_CHUNK_SIZE_LENGTH)"
+                                "(Ktor CIO's MAX_CHUNK_SIZE_LENGTH)",
+                            limit = true
                         )
                     }
                 }
@@ -337,33 +358,13 @@ internal class HttpHeaderInjector(
         internal const val MAX_HEADER_BLOCK_BYTES = 64 * 1024
 
         private const val FAILED_STATE_MESSAGE =
-            "HTTP framing limit already exceeded on this connection"
+            "HTTP framing already rejected on this connection"
 
-        /**
-         * Return the index of the character just before the `\r\n\r\n`
-         * boundary in [buf], or -1 if not yet present.
-         */
-        private fun indexOfHeaderEnd(buf: StringBuilder): Int {
-            if (buf.length < HEADER_TERMINATOR_LEN) return -1
-            val last = buf.length - 1
-            // Inline substring comparison against "\r\n\r\n" avoids a detekt
-            // ComplexCondition flag on the chained `&&` version.
-            var ok = true
-            for (j in 0 until HEADER_TERMINATOR_LEN) {
-                if (buf[last - j] != HEADER_TERMINATOR_REV[j]) {
-                    ok = false
-                    break
-                }
-            }
-            // Return index excluding the final \r\n so we can splice in the
-            // new header BEFORE the blank line.
-            return if (ok) last - (HEADER_TERMINATOR_LEN - 1) else -1
+        /** A header line's name, trimmed and lower-cased; `""` if it has no colon. */
+        private fun headerName(line: String): String {
+            val colon = line.indexOf(':')
+            return if (colon < 0) "" else line.substring(0, colon).trim().lowercase()
         }
-
-        private const val HEADER_TERMINATOR_LEN = 4
-
-        // Reverse order so buf[last - j] matches HEADER_TERMINATOR_REV[j].
-        private val HEADER_TERMINATOR_REV = charArrayOf('\n', '\r', '\n', '\r')
 
         private fun parseContentLength(headers: String): Long? {
             for (line in headers.split("\r\n")) {

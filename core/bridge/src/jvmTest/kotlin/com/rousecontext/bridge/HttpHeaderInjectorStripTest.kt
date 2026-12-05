@@ -3,6 +3,7 @@ package com.rousecontext.bridge
 import java.io.ByteArrayOutputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import org.junit.Rule
@@ -100,15 +101,18 @@ class HttpHeaderInjectorStripTest {
     }
 
     @Test
-    fun `a reserved header after a bare LF line ending is still dropped`() {
-        // Ktor's parser also accepts a bare LF as a line ending, so a header
-        // hidden behind one must be seen and dropped too.
-        val out = run(
-            injector(),
-            "GET / HTTP/1.1\r\nHost: h\nX-Internal-Sni: evil\r\n\r\n"
-        )
+    fun `a reserved header after a bare LF line ending is never forwarded`() {
+        // Ktor's parser also accepts a bare LF as a line ending. The injector
+        // rejects one outright (#895), so a header hidden behind it never
+        // reaches the server at all.
+        val out = ByteArrayOutputStream()
+        val bytes = "GET / HTTP/1.1\r\nHost: h\nX-Internal-Sni: evil\r\n\r\n"
+            .toByteArray(Charsets.ISO_8859_1)
+        assertFailsWith<HttpFramingException> {
+            injector().feed(bytes, 0, bytes.size) { buf, off, len -> out.write(buf, off, len) }
+        }
 
-        assertFalse(out.contains("evil"), out)
+        assertFalse(out.toString(Charsets.ISO_8859_1).contains("evil"), out.toString())
     }
 
     @Test

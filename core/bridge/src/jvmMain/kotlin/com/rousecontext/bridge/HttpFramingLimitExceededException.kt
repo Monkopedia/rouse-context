@@ -23,4 +23,19 @@ import java.io.IOException
  * spending a non-fatal crash report per attempt, which would hand a remote
  * caller a crash-report spam channel.
  */
-internal class HttpFramingLimitExceededException(message: String) : IOException(message)
+internal class HttpFramingLimitExceededException(message: String) : HttpFramingException(message)
+
+/**
+ * Raised by [HttpHeaderInjector] when the peer's bytes are not HTTP/1.1
+ * framing the injector can be sure the local Ktor server reads the same way:
+ * a bare LF or CR line ending, a malformed chunk, trailers, an unusable
+ * `Content-Length` or `Transfer-Encoding`, or a framing limit exceeded
+ * ([HttpFramingLimitExceededException]). See #895.
+ *
+ * Every such case ends the connection rather than degrading to passthrough:
+ * if the injector and Ktor disagreed about where a header block starts, a
+ * header the stripper never saw could reach the server. An [IOException] for
+ * the same reason as [HttpFramingLimitExceededException]: it is something the
+ * peer did.
+ */
+internal open class HttpFramingException(message: String) : IOException(message)
