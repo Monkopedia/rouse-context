@@ -196,8 +196,10 @@ internal class DismissNotificationTool(
  *
  * `title` and `text` are stored as randomized ciphertext, so a text [query]
  * cannot be matched in SQL (#753). Instead the cheap SQL filters (package,
- * time range) select the newest [scanCap] candidates, which are decrypted and
- * matched in memory; [limit] applies to the matches. When the cap cut the scan
+ * time range) select the newest [scanCap] candidates, read in keyset pages of
+ * [pageSize] so only one page of ciphertext is resident at a time (#897).
+ * Each page is decrypted and matched in memory; [limit] applies to the
+ * matches, and reading stops once it is reached. When the cap cut the scan
  * short, a second content block reports it so a partial result is never
  * silent. The first block stays the JSON array of records.
  *
@@ -206,7 +208,8 @@ internal class DismissNotificationTool(
 internal class SearchNotificationHistoryTool(
     private val dao: NotificationDao,
     private val fieldEncryptor: FieldEncryptor?,
-    private val scanCap: Int = DEFAULT_SCAN_CAP
+    private val scanCap: Int = DEFAULT_SCAN_CAP,
+    private val pageSize: Int = DEFAULT_PAGE_SIZE
 ) : McpTool() {
     override val name = "search_notification_history"
     override val description = "Search notification history by text, package, or time range."
@@ -236,14 +239,11 @@ internal class SearchNotificationHistoryTool(
             return ToolResult.Success(result.toString())
         }
 
-        // One extra row tells a full scan apart from a truncated one.
-        val candidates = dao.search(
-            sinceMillis = sinceMillis,
-            untilMillis = untilMillis,
-            packageFilter = packageFilter,
-            limit = scanCap + 1
+        val outcome = scanPages(
+            CandidateFilter(sinceMillis, untilMillis, packageFilter),
+            q.lowercase(Locale.ROOT),
+            lim
         )
-        val outcome = matchDecrypted(candidates, q, lim)
 
         val result = buildJsonArray {
             for (match in outcome.matches) add(decryptedToJson(match))
@@ -264,26 +264,62 @@ internal class SearchNotificationHistoryTool(
 
     private class MatchOutcome(val matches: List<DecryptedRecord>, val truncated: Boolean)
 
+    private class CandidateFilter(
+        val sinceMillis: Long,
+        val untilMillis: Long,
+        val packageFilter: String?
+    )
+
     /**
-     * Decrypts [candidates] newest first, stopping once [limit] matches are
-     * found. Runs on [Dispatchers.IO]: each decrypt is a keystore operation.
+     * Reads candidates newest first in keyset pages on (`postedAt`, `id`),
+     * decrypting and matching each page before fetching the next, and stops
+     * once [limit] matches are found or [scanCap] rows have been checked.
+     * Runs on [Dispatchers.IO]: each decrypt is a keystore operation.
+     *
+     * Each request asks for one row more than the cap still allows (never more
+     * than [pageSize]), so once the cap is reached an extra row, if returned,
+     * shows that older candidates exist. That sets [MatchOutcome.truncated]
+     * exactly as the single-load version did: fewer than [limit] matches and
+     * more than [scanCap] candidates.
      */
-    private suspend fun matchDecrypted(
-        candidates: List<NotificationRecord>,
-        query: String,
+    private suspend fun scanPages(
+        filter: CandidateFilter,
+        needle: String,
         limit: Int
     ): MatchOutcome = withContext(Dispatchers.IO) {
-        val needle = query.lowercase(Locale.ROOT)
         val matches = mutableListOf<DecryptedRecord>()
-        val scanned = candidates.take(scanCap)
-        val iterator = scanned.iterator()
-        while (matches.size < limit && iterator.hasNext()) {
+        var scanned = 0
+        var moreBeyondCap = false
+        var beforePostedAt = Long.MAX_VALUE
+        var beforeId = Long.MAX_VALUE
+        var exhausted = false
+        while (matches.size < limit && !moreBeyondCap && !exhausted) {
             ensureActive()
-            val decrypted = decryptOrNull(iterator.next())
-            if (decrypted != null && decrypted.contains(needle)) matches += decrypted
+            val request = minOf(pageSize, scanCap - scanned + 1)
+            val page = dao.searchPage(
+                sinceMillis = filter.sinceMillis,
+                untilMillis = filter.untilMillis,
+                packageFilter = filter.packageFilter,
+                beforePostedAt = beforePostedAt,
+                beforeId = beforeId,
+                limit = request
+            )
+            exhausted = page.size < request
+            val rows = page.iterator()
+            while (matches.size < limit && scanned < scanCap && rows.hasNext()) {
+                ensureActive()
+                scanned++
+                val decrypted = decryptOrNull(rows.next())
+                if (decrypted != null && decrypted.contains(needle)) matches += decrypted
+            }
+            // A row left over once the cap is reached is the one past it.
+            moreBeyondCap = scanned == scanCap && rows.hasNext()
+            page.lastOrNull()?.let {
+                beforePostedAt = it.postedAt
+                beforeId = it.id
+            }
         }
-        val truncated = matches.size < limit && candidates.size > scanCap
-        MatchOutcome(matches, truncated)
+        MatchOutcome(matches, truncated = matches.size < limit && moreBeyondCap)
     }
 
     /**
@@ -307,6 +343,9 @@ internal class SearchNotificationHistoryTool(
     companion object {
         /** Most candidate rows a text query decrypts before giving up (#753). */
         const val DEFAULT_SCAN_CAP = 5000
+
+        /** Candidate rows read per keyset page during a text search (#897). */
+        const val DEFAULT_PAGE_SIZE = 500
 
         private fun truncationNotice(scanCap: Int): String = buildJsonObject {
             put("truncated", JsonPrimitive(true))

@@ -37,6 +37,31 @@ interface NotificationDao {
         limit: Int = 50
     ): List<NotificationRecord>
 
+    /**
+     * One keyset page of [search]'s rows, newest first on (`postedAt`, `id`),
+     * strictly after the cursor ([beforePostedAt], [beforeId]). Pass
+     * `Long.MAX_VALUE` for both to start. The `id` tie-break keeps rows that
+     * share a `postedAt` from being skipped or repeated across pages (#897).
+     */
+    @Suppress("LongParameterList")
+    @Query(
+        "SELECT * FROM notification_records " +
+            "WHERE postedAt >= :sinceMillis AND postedAt <= :untilMillis " +
+            "AND (:packageFilter IS NULL OR packageName = :packageFilter) " +
+            "AND (postedAt < :beforePostedAt " +
+            "OR (postedAt = :beforePostedAt AND id < :beforeId)) " +
+            "ORDER BY postedAt DESC, id DESC " +
+            "LIMIT :limit"
+    )
+    suspend fun searchPage(
+        sinceMillis: Long,
+        untilMillis: Long,
+        packageFilter: String?,
+        beforePostedAt: Long,
+        beforeId: Long,
+        limit: Int
+    ): List<NotificationRecord>
+
     @Query(
         "SELECT packageName, COUNT(*) as count FROM notification_records " +
             "WHERE postedAt >= :sinceMillis AND postedAt <= :untilMillis " +
