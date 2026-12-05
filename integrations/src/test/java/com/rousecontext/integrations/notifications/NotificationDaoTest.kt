@@ -34,16 +34,6 @@ class NotificationDaoTest {
     }
 
     @Test
-    fun `insert and search by text`() = runBlocking {
-        dao.insert(record(title = "New message from Alice", text = "Hey there!"))
-        dao.insert(record(title = "Build failed", text = "CI pipeline error"))
-
-        val results = dao.search(textQuery = "Alice")
-        assertEquals(1, results.size)
-        assertEquals("New message from Alice", results[0].title)
-    }
-
-    @Test
     fun `search by package filter`() = runBlocking {
         dao.insert(record(packageName = "com.slack.android", title = "Slack"))
         dao.insert(record(packageName = "com.google.gmail", title = "Gmail"))

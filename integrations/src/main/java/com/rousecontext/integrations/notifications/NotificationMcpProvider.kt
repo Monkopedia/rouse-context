@@ -11,6 +11,10 @@ import io.modelcontextprotocol.kotlin.sdk.server.Server
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -187,9 +191,22 @@ internal class DismissNotificationTool(
     }
 }
 
+/**
+ * `search_notification_history`.
+ *
+ * `title` and `text` are stored as randomized ciphertext, so a text [query]
+ * cannot be matched in SQL (#753). Instead the cheap SQL filters (package,
+ * time range) select the newest [scanCap] candidates, which are decrypted and
+ * matched in memory; [limit] applies to the matches. When the cap cut the scan
+ * short, a second content block reports it so a partial result is never
+ * silent. The first block stays the JSON array of records.
+ *
+ * Rows that fail to decrypt are skipped (#847): never matched on ciphertext.
+ */
 internal class SearchNotificationHistoryTool(
     private val dao: NotificationDao,
-    private val fieldEncryptor: FieldEncryptor?
+    private val fieldEncryptor: FieldEncryptor?,
+    private val scanCap: Int = DEFAULT_SCAN_CAP
 ) : McpTool() {
     override val name = "search_notification_history"
     override val description = "Search notification history by text, package, or time range."
@@ -204,21 +221,105 @@ internal class SearchNotificationHistoryTool(
         val sinceMillis = since?.let { parseIsoToMillis(it) } ?: 0L
         val untilMillis = until?.let { parseIsoToMillis(it) } ?: Long.MAX_VALUE
         val lim = limit ?: NotificationMcpProvider.DEFAULT_SEARCH_LIMIT
+        val q = query?.takeIf { it.isNotEmpty() }
 
-        val records = dao.search(
+        if (q == null) {
+            val records = dao.search(
+                sinceMillis = sinceMillis,
+                untilMillis = untilMillis,
+                packageFilter = packageFilter,
+                limit = lim
+            )
+            val result = buildJsonArray {
+                for (record in records) add(recordToJson(record, fieldEncryptor))
+            }
+            return ToolResult.Success(result.toString())
+        }
+
+        // One extra row tells a full scan apart from a truncated one.
+        val candidates = dao.search(
             sinceMillis = sinceMillis,
             untilMillis = untilMillis,
             packageFilter = packageFilter,
-            textQuery = query,
-            limit = lim
+            limit = scanCap + 1
         )
+        val outcome = matchDecrypted(candidates, q, lim)
 
         val result = buildJsonArray {
-            for (record in records) {
-                add(recordToJson(record, fieldEncryptor))
-            }
+            for (match in outcome.matches) add(decryptedToJson(match))
         }
-        return ToolResult.Success(result.toString())
+        val extra = if (outcome.truncated) {
+            listOf(truncationNotice(scanCap))
+        } else {
+            emptyList()
+        }
+        return ToolResult.Success(result.toString(), extraContent = extra)
+    }
+
+    private class DecryptedRecord(
+        val record: NotificationRecord,
+        val title: String?,
+        val text: String?
+    )
+
+    private class MatchOutcome(val matches: List<DecryptedRecord>, val truncated: Boolean)
+
+    /**
+     * Decrypts [candidates] newest first, stopping once [limit] matches are
+     * found. Runs on [Dispatchers.IO]: each decrypt is a keystore operation.
+     */
+    private suspend fun matchDecrypted(
+        candidates: List<NotificationRecord>,
+        query: String,
+        limit: Int
+    ): MatchOutcome = withContext(Dispatchers.IO) {
+        val needle = query.lowercase(Locale.ROOT)
+        val matches = mutableListOf<DecryptedRecord>()
+        val scanned = candidates.take(scanCap)
+        val iterator = scanned.iterator()
+        while (matches.size < limit && iterator.hasNext()) {
+            ensureActive()
+            val decrypted = decryptOrNull(iterator.next())
+            if (decrypted != null && decrypted.contains(needle)) matches += decrypted
+        }
+        val truncated = matches.size < limit && candidates.size > scanCap
+        MatchOutcome(matches, truncated)
+    }
+
+    /**
+     * Null when a stored field fails to decrypt, or when there is no
+     * encryptor: such a row cannot be matched safely.
+     */
+    private fun decryptOrNull(record: NotificationRecord): DecryptedRecord? {
+        val encryptor = fieldEncryptor ?: return null
+        val title = record.title?.let { encryptor.decrypt(it) ?: return null }
+        val text = record.text?.let { encryptor.decrypt(it) ?: return null }
+        return DecryptedRecord(record, title, text)
+    }
+
+    private fun DecryptedRecord.contains(needle: String): Boolean =
+        title?.lowercase(Locale.ROOT)?.contains(needle) == true ||
+            text?.lowercase(Locale.ROOT)?.contains(needle) == true
+
+    private fun decryptedToJson(match: DecryptedRecord) =
+        recordJson(match.record, match.title, match.text)
+
+    companion object {
+        /** Most candidate rows a text query decrypts before giving up (#753). */
+        const val DEFAULT_SCAN_CAP = 5000
+
+        private fun truncationNotice(scanCap: Int): String = buildJsonObject {
+            put("truncated", JsonPrimitive(true))
+            put("scanned", JsonPrimitive(scanCap))
+            put(
+                "note",
+                JsonPrimitive(
+                    "Text search checked only the $scanCap most recent notifications " +
+                        "matching the other filters. Older matches may exist; narrow " +
+                        "with since, until or package to search further back."
+                )
+            )
+        }.toString()
     }
 }
 
@@ -292,15 +393,20 @@ private fun sbnToJson(sbn: StatusBarNotification) = buildJsonObject {
     )
 }
 
-private fun recordToJson(record: NotificationRecord, fieldEncryptor: FieldEncryptor?) =
+// #383: NEVER fall back to record.title / record.text — those columns
+// hold ciphertext at rest. Returning ciphertext over MCP would leak
+// base64 blobs into the AI response and burn tokens for nothing.
+private fun recordToJson(record: NotificationRecord, fieldEncryptor: FieldEncryptor?) = recordJson(
+    record,
+    title = fieldEncryptor?.decrypt(record.title),
+    text = fieldEncryptor?.decrypt(record.text)
+)
+
+/** [title] and [text] are already-decrypted plaintext, or null. */
+private fun recordJson(record: NotificationRecord, title: String?, text: String?) =
     buildJsonObject {
         put("id", JsonPrimitive(record.id))
         put("package", JsonPrimitive(record.packageName))
-        // #383: NEVER fall back to record.title / record.text — those columns
-        // hold ciphertext at rest. Returning ciphertext over MCP would leak
-        // base64 blobs into the AI response and burn tokens for nothing.
-        val title = fieldEncryptor?.decrypt(record.title)
-        val text = fieldEncryptor?.decrypt(record.text)
         put("title", JsonPrimitive(title ?: ""))
         put("text", JsonPrimitive(text ?: ""))
         put("time", JsonPrimitive(record.postedAt))

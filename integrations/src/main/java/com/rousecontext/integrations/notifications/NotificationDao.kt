@@ -16,12 +16,17 @@ interface NotificationDao {
     @Query("UPDATE notification_records SET removedAt = :removedAt WHERE id = :id")
     suspend fun markRemoved(id: Long, removedAt: Long)
 
+    /**
+     * Newest-first rows in the time range, optionally for one package.
+     *
+     * There is no text predicate: `title` and `text` hold randomized
+     * ciphertext, so SQL cannot match them (#753). Text search decrypts the
+     * returned rows in memory instead.
+     */
     @Query(
         "SELECT * FROM notification_records " +
             "WHERE postedAt >= :sinceMillis AND postedAt <= :untilMillis " +
             "AND (:packageFilter IS NULL OR packageName = :packageFilter) " +
-            "AND (:textQuery IS NULL OR title LIKE '%' || :textQuery || '%' " +
-            "OR text LIKE '%' || :textQuery || '%') " +
             "ORDER BY postedAt DESC " +
             "LIMIT :limit"
     )
@@ -29,7 +34,6 @@ interface NotificationDao {
         sinceMillis: Long = 0,
         untilMillis: Long = Long.MAX_VALUE,
         packageFilter: String? = null,
-        textQuery: String? = null,
         limit: Int = 50
     ): List<NotificationRecord>
 
