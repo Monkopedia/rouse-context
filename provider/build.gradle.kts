@@ -1,3 +1,6 @@
+import com.vanniktech.maven.publish.AndroidSingleVariantLibrary
+import com.vanniktech.maven.publish.JavadocJar
+import com.vanniktech.maven.publish.SourcesJar
 import java.time.Duration
 
 // `:provider` — the library a third-party app links to expose an MCP server
@@ -16,13 +19,13 @@ plugins {
     alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kover)
-    `maven-publish`
+    alias(libs.plugins.vanniktech.publish)
 }
 
 // Maven coordinates. The major version tracks the provider protocol version
 // (`McpProviderContract.PROTOCOL_VERSION`), per the owner's decision on #843.
-// Publishing itself (Sonatype credentials, signing, workflow) is #853; this
-// only makes the module publishable — `publishToMavenLocal` works today.
+// `.github/workflows/provider-publish.yml` refuses to publish unless the
+// `provider-v<version>` tag it runs on equals this value (#853).
 group = "com.rousecontext"
 version = "1.0.0"
 
@@ -51,12 +54,6 @@ android {
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
-        }
-    }
-
-    publishing {
-        singleVariant("release") {
-            withSourcesJar()
         }
     }
 }
@@ -88,43 +85,55 @@ tasks.withType<Test>().configureEach {
     timeout.set(Duration.ofMinutes(10))
 }
 
-afterEvaluate {
-    publishing {
-        publications {
-            create<MavenPublication>("release") {
-                from(components["release"])
-                groupId = "com.rousecontext"
-                artifactId = "provider"
-                version = project.version.toString()
+// Publishing (#853): the vanniktech plugin, as in the owner's other libraries
+// (sdbus-kotlin, lsp-kotlin, ksrpc), uploading through the Central Portal.
+//
+// Only this module applies the plugin, so `:sample-provider` and every other
+// module stay unpublished.
+//
+// Signing is off unless `RELEASE_SIGNING_ENABLED=true` is set, so
+// `publishToMavenLocal` works with no secrets. The publish workflow sets it and
+// hands the key over in memory: `signingInMemoryKey` and
+// `signingInMemoryKeyPassword`, as `ORG_GRADLE_PROJECT_*` environment variables.
+// Central credentials arrive the same way, as `mavenCentralUsername` and
+// `mavenCentralPassword`. Don't call `signAllPublications()` here; the property
+// already does (see ksrpc's compiler/plugin/build.gradle.kts).
+mavenPublishing {
+    configure(
+        AndroidSingleVariantLibrary(
+            javadocJar = JavadocJar.Javadoc(),
+            sourcesJar = SourcesJar.Sources(),
+            variant = "release"
+        )
+    )
+    coordinates("com.rousecontext", "provider", project.version.toString())
 
-                pom {
-                    name.set("Rouse Context provider")
-                    description.set(
-                        "Expose an MCP server from your Android app to Rouse Context " +
-                            "over a bound service and a socket."
-                    )
-                    url.set("https://github.com/Monkopedia/rouse-context")
-                    licenses {
-                        license {
-                            name.set("The Apache License, Version 2.0")
-                            url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
-                        }
-                    }
-                    developers {
-                        developer {
-                            id.set("monkopedia")
-                            name.set("Jason Monk")
-                        }
-                    }
-                    scm {
-                        url.set("https://github.com/Monkopedia/rouse-context")
-                        connection.set("scm:git:https://github.com/Monkopedia/rouse-context.git")
-                        developerConnection.set(
-                            "scm:git:ssh://git@github.com/Monkopedia/rouse-context.git"
-                        )
-                    }
-                }
+    pom {
+        name.set("Rouse Context provider")
+        description.set(
+            "Expose an MCP server from your Android app to Rouse Context " +
+                "over a bound service and a socket."
+        )
+        url.set("https://github.com/Monkopedia/rouse-context")
+        licenses {
+            license {
+                name.set("The Apache License, Version 2.0")
+                url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
             }
         }
+        developers {
+            developer {
+                id.set("monkopedia")
+                name.set("Jason Monk")
+                email.set("monkopedia@gmail.com")
+            }
+        }
+        scm {
+            url.set("https://github.com/Monkopedia/rouse-context")
+            connection.set("scm:git:git://github.com/Monkopedia/rouse-context.git")
+            developerConnection.set("scm:git:ssh://git@github.com/Monkopedia/rouse-context.git")
+        }
     }
+
+    publishToMavenCentral(automaticRelease = true)
 }

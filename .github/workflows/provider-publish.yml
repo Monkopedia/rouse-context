@@ -1,0 +1,137 @@
+name: Provider publish
+
+# Publishes the `:provider` library (`com.rousecontext:provider`) to Maven
+# Central through the Central Portal (#853). Nothing else in this repo is
+# published.
+#
+# A Maven Central release CANNOT be undone: a version, once published, is
+# permanent and can never be replaced. So the run refuses to publish unless:
+#   - it runs on a `provider-v<version>` tag (a manual dispatch must pick a
+#     tag in "Use workflow from"; a branch is refused);
+#   - `<version>` equals `:provider`'s Gradle `version`;
+#   - the release unit tests pass, and the artifacts carry no debug-Rouse pin
+#     (the same check ci.yml makes on every PR, run against this commit).
+# See docs/design/third-party-providers.md, "Releasing the provider library".
+
+on:
+  push:
+    tags: ['provider-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: provider-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Tag must match the :provider version
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/tags/provider-v*) ;;
+            *)
+              echo "::error::Run this on a provider-v<version> tag, not $GITHUB_REF." >&2
+              exit 1
+              ;;
+          esac
+          tag_version="${GITHUB_REF_NAME#provider-v}"
+          gradle_version=$(./gradlew -q :provider:properties --property version \
+            | sed -n 's/^version: //p')
+          if [[ -z "$gradle_version" ]]; then
+            echo "::error::Could not read :provider's version from Gradle." >&2
+            exit 1
+          fi
+          if [[ "$tag_version" != "$gradle_version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME says $tag_version but :provider's version is $gradle_version. Refusing to publish." >&2
+            exit 1
+          fi
+          echo "OK: tag $GITHUB_REF_NAME matches :provider version $gradle_version"
+
+      - name: Release tests and debug-pin check
+        # Same rule as ci.yml's "Published provider library does not pin the
+        # debug key" step, read from the artifacts this run is about to
+        # upload. The debug AAR is the positive control: it MUST contain both
+        # strings, or the negative grep could pass by matching nothing.
+        run: |
+          set -euo pipefail
+          ./gradlew :provider:testReleaseUnitTest :provider:assembleDebug :provider:publishToMavenLocal
+          debug_fp=66b58631fcbbe06258e4caafca7b5251ea04eb7126901618ba586c9277dc4eb5
+          debug_perm=com.rousecontext.debug.permission.BIND_MCP_PROVIDER
+          m2="$HOME/.m2/repository/com/rousecontext/provider/${GITHUB_REF_NAME#provider-v}"
+          debug_dir=$(mktemp -d)
+          release_dir=$(mktemp -d)
+          sources_dir=$(mktemp -d)
+          unzip -q -o provider/build/outputs/aar/provider-debug.aar classes.jar -d "$debug_dir"
+          unzip -q -o "$debug_dir/classes.jar" -d "$debug_dir/classes"
+          unzip -q -o "$m2"/provider-*[0-9].aar -d "$release_dir"
+          unzip -q -o "$release_dir/classes.jar" -d "$release_dir/classes"
+          # The sources jar has duplicate entries that unzip rejects; see ci.yml.
+          sources_abs=$(realpath "$m2"/provider-*-sources.jar)
+          (cd "$sources_dir" && jar xf "$sources_abs")
+          for needle in "$debug_fp" "$debug_perm"; do
+            if ! grep -rqa "$needle" "$debug_dir/classes"; then
+              echo "::error::Positive control failed: $needle not in the debug AAR." >&2
+              exit 1
+            fi
+            if grep -rqa "$needle" "$release_dir" "$sources_dir"; then
+              echo "::error::$needle is in the release artifacts. Refusing to publish." >&2
+              exit 1
+            fi
+          done
+          echo "OK: release artifacts carry no debug-Rouse pin"
+
+      - name: Publish to Maven Central
+        # Secrets reach Gradle only as ORG_GRADLE_PROJECT_* environment
+        # variables: never on the command line (argv is visible in `ps`) and
+        # never echoed. The names contain no dots, which matters because dash
+        # (the runner's /bin/sh, which runs `gradlew`) drops dotted env vars
+        # (see sdbus-kotlin's publish.yaml).
+        #
+        # The key secret is ASCII-armored. `printf %b` also accepts one stored
+        # with literal `\n` escapes (the form ksrpc's `echo -e` reads); armor
+        # itself has no backslashes, so a plain key passes through unchanged.
+        #
+        # SONATYPE_CLOSE_TIMEOUT_SECONDS: wait out the Portal's asynchronous
+        # PUBLISHING phase instead of failing a release that succeeded (the
+        # lsp-kotlin RC1 lesson).
+        env:
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.OSSRH_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.OSSRH_TOKEN }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.OSSRH_GPG_SECRET_KEY_PASSWORD }}
+          GPG_SECRET_KEY: ${{ secrets.OSSRH_GPG_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          ORG_GRADLE_PROJECT_signingInMemoryKey="$(printf '%b' "$GPG_SECRET_KEY")"
+          export ORG_GRADLE_PROJECT_signingInMemoryKey
+          unset GPG_SECRET_KEY
+          case "$ORG_GRADLE_PROJECT_signingInMemoryKey" in
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----"*) ;;
+            *)
+              echo "::error::OSSRH_GPG_SECRET_KEY is not an ASCII-armored private key." >&2
+              exit 1
+              ;;
+          esac
+          for v in ORG_GRADLE_PROJECT_mavenCentralUsername ORG_GRADLE_PROJECT_mavenCentralPassword ORG_GRADLE_PROJECT_signingInMemoryKeyPassword; do
+            if [[ -z "${!v}" ]]; then
+              echo "::error::$v is empty; check the repository secrets." >&2
+              exit 1
+            fi
+          done
+          ./gradlew :provider:publishToMavenCentral \
+            -PRELEASE_SIGNING_ENABLED=true \
+            -PSONATYPE_CLOSE_TIMEOUT_SECONDS=3600
