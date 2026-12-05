@@ -10,6 +10,7 @@ import java.io.OutputStream
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SNIServerName
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
@@ -231,6 +232,51 @@ class SessionHandlerSniSmugglingTest {
             coroutineContext.cancelChildren()
         }
 
+    // -- Keep-alive: pipelined chunked bodies, then plain requests (#895). --
+
+    private fun chunked(
+        path: String,
+        method: String,
+        body: String,
+        close: Boolean = false
+    ): String {
+        val half = body.length / 2
+        val first = body.substring(0, half)
+        val second = body.substring(half)
+        return "$method $path HTTP/1.1\r\nHost: $HEALTH_HOST\r\n" +
+            "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n" +
+            (if (close) "Connection: close\r\n" else "") + "\r\n" +
+            "${first.length.toString(HEX)}\r\n$first\r\n" +
+            "${second.length.toString(HEX)};note=\"x\"\r\n$second\r\n0\r\n\r\n"
+    }
+
+    private fun plain(path: String, close: Boolean = false): String =
+        "GET $path HTTP/1.1\r\nHost: $HEALTH_HOST\r\n" +
+            (if (close) "Connection: close\r\n" else "") + "\r\n"
+
+    @Test
+    fun `pipelined chunked requests then plain requests are all routed and injected`() =
+        runBlocking {
+            val json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"
+            val out = send(
+                HEALTH_HOST,
+                chunked(PROTECTED_RESOURCE, "GET", json) +
+                    chunked("/mcp", "POST", json) +
+                    chunked(PROTECTED_RESOURCE, "GET", json) +
+                    plain(PROTECTED_RESOURCE) +
+                    chunked("/mcp", "POST", json) +
+                    plain(PROTECTED_RESOURCE) +
+                    plain(PROTECTED_RESOURCE, close = true)
+            )
+
+            // 200 is the protected-resource document; 401 is /mcp asking for a
+            // bearer token, which it only reaches past both the token guard
+            // (403) and the SNI guard (421).
+            assertEquals(listOf(200, 401, 200, 200, 401, 200, 200), statuses(out), out)
+            assertEquals(5, Regex("https://$HEALTH_HOST/mcp").findAll(out).count(), out)
+            coroutineContext.cancelChildren()
+        }
+
     // -- Control: the probe harness can observe a routed request at all. --
 
     @Test
@@ -254,5 +300,6 @@ class SessionHandlerSniSmugglingTest {
         const val IO_TIMEOUT_MS = 10_000L
         const val READ_WINDOW_MS = 4_000L
         const val BUF_SIZE = 8192
+        const val HEX = 16
     }
 }

@@ -15,7 +15,10 @@ package com.rousecontext.bridge
  *
  * HTTP/1.1 persistent connections are handled -- after a request body is
  * fully forwarded (via Content-Length or chunked encoding), the injector
- * loops back to header-scanning for the next request.
+ * loops back to header-scanning for the next request. Body framing mirrors
+ * Ktor CIO 3.4.2's `parseHttpBody` and `decodeChunked` exactly, including
+ * their refusals: chunked trailers, which Ktor does not support, end the
+ * connection (#895).
  *
  * Header lines must end in strict CRLF. Ktor CIO also accepts a bare LF;
  * the injector rejects one instead (and a bare CR), ending the connection,
@@ -41,10 +44,11 @@ package com.rousecontext.bridge
  *    well-formed lines.
  *
  * Exceeding any of them puts the injector in a terminal failed state and
- * throws. It does NOT fall through to [State.PASSTHROUGH]: passthrough would
+ * throws. It never falls through to forwarding bytes unexamined: that would
  * forward the request without the `X-Internal-Token` header, which merely
  * fails closed at the Ktor guard *after* the bytes have already been consumed
- * and copied.
+ * and copied -- and, were the framing misread, could forward a client's
+ * reserved header unstripped (#895).
  *
  * Not thread-safe: construct one per connection; feed bytes via [feed] in
  * a single coroutine.
@@ -64,7 +68,20 @@ internal class HttpHeaderInjector(
 
     private val stripped: Set<String> = strippedHeaderNames.map { it.lowercase() }.toSet()
 
-    private enum class State { HEADERS, BODY_FIXED, BODY_CHUNKED, PASSTHROUGH, FAILED }
+    private enum class State {
+        HEADERS,
+        BODY_FIXED,
+
+        /** Reading a chunk-size line, as Ktor's `parseChunkSize` does. */
+        CHUNK_SIZE,
+
+        /** Forwarding [chunkRemaining] bytes of chunk data. */
+        CHUNK_DATA,
+
+        /** Expecting the strict CRLF after chunk data, or after the last chunk. */
+        CHUNK_CRLF,
+        FAILED
+    }
 
     private var state: State = State.HEADERS
     private val headerBuf = StringBuilder()
@@ -72,8 +89,20 @@ internal class HttpHeaderInjector(
     /** Index in [headerBuf] where the header line currently being read starts. */
     private var headerLineStart = 0
     private var bodyRemaining: Long = 0
-    private var chunkRemaining: Long = -1
+    private var chunkRemaining: Long = 0
+
+    /** The chunk-size line read so far; only its length matters (the limit). */
     private var chunkSizeBuf = StringBuilder()
+    private var chunkSize = 0L
+    private var chunkInExtension = false
+    private var chunkInQuotes = false
+    private var chunkAfterCr = false
+
+    /** In [State.CHUNK_CRLF]: whether the CR has been seen. */
+    private var chunkCrSeen = false
+
+    /** In [State.CHUNK_CRLF]: whether this CRLF ends the last chunk. */
+    private var lastChunk = false
     private var failedOnLimit = false
 
     private val injectedBytes: ByteArray =
@@ -97,11 +126,9 @@ internal class HttpHeaderInjector(
                 State.FAILED -> throw framingException(FAILED_STATE_MESSAGE)
                 State.HEADERS -> i = consumeHeaderBytes(input, i, end, emit)
                 State.BODY_FIXED -> i = consumeFixedBody(input, i, end, emit)
-                State.BODY_CHUNKED -> i = consumeChunkedBody(input, i, end, emit)
-                State.PASSTHROUGH -> {
-                    emit(input, i, end - i)
-                    i = end
-                }
+                State.CHUNK_SIZE -> i = consumeChunkSize(input, i, end, emit)
+                State.CHUNK_DATA -> i = consumeChunkData(input, i, end, emit)
+                State.CHUNK_CRLF -> i = consumeChunkCrlf(input, i, emit)
             }
         }
     }
@@ -184,7 +211,7 @@ internal class HttpHeaderInjector(
     /**
      * Enters the terminal [State.FAILED], drops both buffers so the memory is
      * released immediately, and throws. Never returns, and in particular never
-     * degrades to [State.PASSTHROUGH]. [limit] picks
+     * degrades to forwarding bytes unexamined. [limit] picks
      * [HttpFramingLimitExceededException] over the general
      * [HttpFramingException]; every later [feed] throws the same kind.
      */
@@ -231,29 +258,57 @@ internal class HttpHeaderInjector(
         emit(block, 0, block.size)
         emit(injectedBytes, 0, injectedBytes.size)
         emit(CRLF, 0, CRLF.size)
-        transitionAfterHeaders(kept.joinToString("\r\n"))
+        transitionAfterHeaders(kept)
     }
 
-    private fun transitionAfterHeaders(rawHeaders: String) {
-        val contentLength = parseContentLength(rawHeaders)
-        val chunked = isChunked(rawHeaders)
-        when {
-            chunked -> {
-                state = State.BODY_CHUNKED
-                chunkRemaining = -1
-                chunkSizeBuf.setLength(0)
+    /**
+     * Chooses the body framing from [headers] (the header lines as emitted,
+     * which are the ones Ktor reads) the way Ktor CIO 3.4.2's `parseHttpBody`
+     * does: the first `Transfer-Encoding` wins if it is chunked, otherwise the
+     * first `Content-Length`, otherwise no body. Values Ktor would refuse are
+     * refused here too, so the two never frame a body differently.
+     */
+    private fun transitionAfterHeaders(headers: List<String>) {
+        val transferEncoding = firstHeaderValue(headers, "transfer-encoding")
+        if (transferEncoding != null && isTransferEncodingChunked(transferEncoding)) {
+            state = State.CHUNK_SIZE
+            resetChunkSizeLine()
+            return
+        }
+        val contentLength = firstHeaderValue(headers, "content-length")?.let { value ->
+            value.takeIf { v ->
+                v.isNotEmpty() &&
+                    v.length <= MAX_DECIMAL_DIGITS &&
+                    v.all { it in '0'..'9' }
             }
-            contentLength != null && contentLength > 0 -> {
-                state = State.BODY_FIXED
-                bodyRemaining = contentLength
-            }
-            else -> {
-                // Zero-length body or missing framing: the next thing on the
-                // wire will be the next request's start line (or connection
-                // close). Go straight back to HEADERS.
-                state = State.HEADERS
+                ?.toLong()
+                ?: failFraming("unusable Content-Length in an HTTP request")
+        }
+        if (contentLength != null && contentLength > 0) {
+            state = State.BODY_FIXED
+            bodyRemaining = contentLength
+        } else {
+            // No body: the next bytes are the next request (or EOF).
+            state = State.HEADERS
+        }
+    }
+
+    /** Ktor's `isTransferEncodingChunked`, failing the connection where Ktor throws. */
+    private fun isTransferEncodingChunked(value: String): Boolean {
+        if (value.equals("chunked", ignoreCase = true)) return true
+        if (value.equals("identity", ignoreCase = true)) return false
+        var chunked = false
+        for (token in value.split(',')) {
+            when (token.trim().lowercase()) {
+                "chunked" -> {
+                    if (chunked) failFraming("double-chunked Transfer-Encoding")
+                    chunked = true
+                }
+                "identity" -> Unit
+                else -> failFraming("unsupported Transfer-Encoding in an HTTP request")
             }
         }
+        return chunked
     }
 
     private fun consumeFixedBody(
@@ -262,8 +317,7 @@ internal class HttpHeaderInjector(
         end: Int,
         emit: (ByteArray, Int, Int) -> Unit
     ): Int {
-        val available = (end - start).toLong()
-        val take = minOf(available, bodyRemaining).toInt()
+        val take = minOf((end - start).toLong(), bodyRemaining).toInt()
         if (take > 0) {
             emit(input, start, take)
             bodyRemaining -= take
@@ -274,8 +328,21 @@ internal class HttpHeaderInjector(
         return start + take
     }
 
-    @Suppress("CyclomaticComplexMethod", "NestedBlockDepth", "ReturnCount")
-    private fun consumeChunkedBody(
+    private fun resetChunkSizeLine() {
+        chunkSizeBuf.setLength(0)
+        chunkSize = 0L
+        chunkInExtension = false
+        chunkInQuotes = false
+        chunkAfterCr = false
+    }
+
+    /**
+     * A port of ktor-http-cio 3.4.2 `parseChunkSize`, one byte at a time:
+     * hex digits, an optional `;` extension (ignored, with quoted strings
+     * skipped whole), and a line that must end in CRLF. Each byte is forwarded
+     * as it is read.
+     */
+    private fun consumeChunkSize(
         input: ByteArray,
         start: Int,
         end: Int,
@@ -283,70 +350,139 @@ internal class HttpHeaderInjector(
     ): Int {
         var i = start
         while (i < end) {
-            if (chunkRemaining < 0) {
-                // Read chunk size line.
-                val b = input[i]
-                emit(input, i, 1)
-                i++
-                if (b == '\n'.code.toByte()) {
-                    val line = chunkSizeBuf.toString().trim()
-                    chunkSizeBuf.setLength(0)
-                    val sizeStr = line.substringBefore(';').trim()
-                    val size = runCatching { sizeStr.toLong(HEX_RADIX) }.getOrNull()
-                    if (size == null) {
-                        // Malformed framing; fall through to passthrough so we
-                        // don't silently drop data. The local Ktor server will
-                        // reject the request.
-                        state = State.PASSTHROUGH
-                        return i
-                    }
-                    if (size == 0L) {
-                        // Last chunk. Trailer may follow; simplest is to switch
-                        // to HEADERS-scanning, which will pick up the trailing
-                        // CRLF and then the next request line.
-                        chunkRemaining = TRAILER_MODE
-                    } else {
-                        chunkRemaining = size
-                    }
-                } else if (b != '\r'.code.toByte()) {
-                    chunkSizeBuf.append((b.toInt() and 0xFF).toChar())
-                    if (chunkSizeBuf.length > MAX_CHUNK_SIZE_LINE_BYTES) {
-                        failFraming(
-                            "HTTP chunk-size line exceeded $MAX_CHUNK_SIZE_LINE_BYTES bytes " +
-                                "(Ktor CIO's MAX_CHUNK_SIZE_LENGTH)",
-                            limit = true
-                        )
-                    }
-                }
-            } else if (chunkRemaining == TRAILER_MODE) {
-                // We've seen size=0; consume any trailer headers + the final
-                // CRLF until we see \r\n\r\n, then reset to HEADERS. Cheap
-                // implementation: reuse the header scanner.
-                state = State.HEADERS
-                // Push the remaining bytes back through by returning i so the
-                // outer loop dispatches to HEADERS.
-                return i
-            } else {
-                val available = (end - i).toLong()
-                val take = minOf(available, chunkRemaining).toInt()
-                if (take > 0) {
-                    emit(input, i, take)
-                    chunkRemaining -= take
-                    i += take
-                }
-                if (chunkRemaining == 0L) {
-                    // CRLF terminator after chunk data.
-                    chunkRemaining = -1
-                }
+            val b = input[i]
+            emit(input, i, 1)
+            i++
+            chunkSizeBuf.append((b.toInt() and 0xFF).toChar())
+            val position = chunkSizeBuf.length
+            if (position > MAX_CHUNK_SIZE_LINE_BYTES) {
+                failFraming(
+                    "HTTP chunk-size line exceeded $MAX_CHUNK_SIZE_LINE_BYTES bytes " +
+                        "(Ktor CIO's MAX_CHUNK_SIZE_LENGTH)",
+                    limit = true
+                )
             }
+            // Ktor skips a quoted byte before updating its after-CR flag.
+            if (chunkInQuotes && b != QUOTE) continue
+            if (chunkSizeByte(b, position)) {
+                startChunk()
+                return i
+            }
+            chunkAfterCr = b == CR
         }
         return i
     }
 
+    /** One byte of a chunk-size line; true when the line is complete. */
+    private fun chunkSizeByte(b: Byte, position: Int): Boolean {
+        when (b) {
+            CR -> Unit
+            LF -> {
+                if (!chunkAfterCr) failFraming("bare LF ending an HTTP chunk-size line")
+                if (position < MIN_CHUNK_SIZE_LINE) failFraming("empty HTTP chunk size")
+                return true
+            }
+            QUOTE -> chunkInQuotes = !chunkInQuotes
+            SEMICOLON -> {
+                if (position == 1) failFraming("empty HTTP chunk size")
+                chunkInExtension = true
+            }
+            else -> if (!chunkInExtension) addChunkSizeDigit(b)
+        }
+        return false
+    }
+
+    private fun addChunkSizeDigit(b: Byte) {
+        val digit = Character.digit((b.toInt() and 0xFF).toChar(), HEX_RADIX)
+        if (digit < 0 || (b.toInt() and 0xFF) > ASCII_MAX) {
+            failFraming("invalid character in an HTTP chunk size")
+        }
+        if (chunkSize and CHUNK_SIZE_OVERFLOW_MASK != 0L) {
+            failFraming("HTTP chunk size overflow (Ktor's limit, 60 bits)", limit = true)
+        }
+        chunkSize = (chunkSize shl HEX_DIGIT_BITS) or digit.toLong()
+    }
+
+    private fun startChunk() {
+        val size = chunkSize
+        resetChunkSizeLine()
+        if (size == 0L) {
+            // Ktor reads exactly CRLF after the last chunk: no trailers.
+            lastChunk = true
+            chunkCrSeen = false
+            state = State.CHUNK_CRLF
+        } else {
+            chunkRemaining = size
+            state = State.CHUNK_DATA
+        }
+    }
+
+    private fun consumeChunkData(
+        input: ByteArray,
+        start: Int,
+        end: Int,
+        emit: (ByteArray, Int, Int) -> Unit
+    ): Int {
+        val take = minOf((end - start).toLong(), chunkRemaining).toInt()
+        if (take > 0) {
+            emit(input, start, take)
+            chunkRemaining -= take
+        }
+        if (chunkRemaining == 0L) {
+            lastChunk = false
+            chunkCrSeen = false
+            state = State.CHUNK_CRLF
+        }
+        return start + take
+    }
+
+    /**
+     * Ktor's `skipCrLf`: exactly CR then LF, after chunk data and after the
+     * last chunk. Anything else -- trailers included, which Ktor does not
+     * support -- ends the connection.
+     */
+    private fun consumeChunkCrlf(
+        input: ByteArray,
+        i: Int,
+        emit: (ByteArray, Int, Int) -> Unit
+    ): Int {
+        val b = input[i]
+        val expected = if (chunkCrSeen) LF else CR
+        if (b != expected) {
+            failFraming(
+                if (lastChunk) {
+                    "HTTP chunked trailers (unsupported by Ktor) or no CRLF after the last chunk"
+                } else {
+                    "no CRLF after HTTP chunk data"
+                }
+            )
+        }
+        emit(input, i, 1)
+        if (chunkCrSeen) {
+            state = if (lastChunk) State.HEADERS else State.CHUNK_SIZE
+        }
+        chunkCrSeen = !chunkCrSeen
+        return i + 1
+    }
+
     companion object {
         private val CRLF = byteArrayOf('\r'.code.toByte(), '\n'.code.toByte())
+        private const val CR = '\r'.code.toByte()
+        private const val LF = '\n'.code.toByte()
+        private const val QUOTE = '"'.code.toByte()
+        private const val SEMICOLON = ';'.code.toByte()
         private const val HEX_RADIX = 16
-        private const val TRAILER_MODE = Long.MIN_VALUE
+        private const val HEX_DIGIT_BITS = 4
+        private const val ASCII_MAX = 0x7F
+
+        /** Ktor's overflow check: a top hex digit already set. */
+        private const val CHUNK_SIZE_OVERFLOW_MASK = -0x1000000000000000L
+
+        /** Ktor's `i < 3` check: at least one byte before the CRLF. */
+        private const val MIN_CHUNK_SIZE_LINE = 3
+
+        /** Long.MAX_VALUE has 19 decimal digits. */
+        private const val MAX_DECIMAL_DIGITS = 18
 
         /** ktor-http-cio 3.4.2 `HttpParser.HTTP_LINE_LIMIT`. */
         internal const val MAX_HEADER_LINE_BYTES = 8 * 1024
@@ -366,33 +502,11 @@ internal class HttpHeaderInjector(
             return if (colon < 0) "" else line.substring(0, colon).trim().lowercase()
         }
 
-        private fun parseContentLength(headers: String): Long? {
-            for (line in headers.split("\r\n")) {
-                val colon = line.indexOf(':')
-                if (colon > 0 &&
-                    line.substring(0, colon).trim()
-                        .equals("Content-Length", ignoreCase = true)
-                ) {
-                    return runCatching {
-                        line.substring(colon + 1).trim().toLong()
-                    }.getOrNull()
-                }
-            }
-            return null
-        }
-
-        private fun isChunked(headers: String): Boolean {
-            for (line in headers.split("\r\n")) {
-                val colon = line.indexOf(':')
-                if (colon > 0 &&
-                    line.substring(0, colon).trim()
-                        .equals("Transfer-Encoding", ignoreCase = true)
-                ) {
-                    val v = line.substring(colon + 1).trim().lowercase()
-                    if (v.contains("chunked")) return true
-                }
-            }
-            return false
-        }
+        /**
+         * The value of the first header named [lowerName] (as Ktor's
+         * `headers[name]` returns it), trimmed; `null` if there is none.
+         */
+        private fun firstHeaderValue(headers: List<String>, lowerName: String): String? =
+            headers.firstOrNull { headerName(it) == lowerName }?.substringAfter(':')?.trim()
     }
 }
