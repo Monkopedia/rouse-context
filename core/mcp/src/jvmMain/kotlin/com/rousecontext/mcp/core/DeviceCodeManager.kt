@@ -1,6 +1,7 @@
 package com.rousecontext.mcp.core
 
 import java.security.SecureRandom
+import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -45,11 +46,18 @@ private const val USER_CODE_HALF_LENGTH = 6
  *
  * Each integration gets independent device codes and tokens. A device code expires
  * after 10 minutes. The user approves or denies via the app UI using the user_code.
+ *
+ * Each authorisation is its own client: it gets a random UUID clientId, as dynamic
+ * client registration does, so it can be revoked on its own (#825). The device flow
+ * carries no client name, so when [unknownClientLabeler] is set the token is labelled
+ * `Unknown (#N)`, as a DCR client with no `client_name` is. Tokens issued before #825
+ * all share [LEGACY_SHARED_CLIENT_ID] and are left as they are.
  */
 class DeviceCodeManager(
     private val tokenStore: TokenStore = InMemoryTokenStore(),
     private val clock: Clock = SystemClock,
-    private val auditListener: AuditListener? = null
+    private val auditListener: AuditListener? = null,
+    private val unknownClientLabeler: UnknownClientLabeler? = null
 ) {
 
     private data class PendingCode(
@@ -57,6 +65,7 @@ class DeviceCodeManager(
         val userCode: String,
         val integrationId: String,
         val createdAt: Long,
+        val clientId: String,
         // null = pending, true = approved, false = denied
         var approved: Boolean? = null,
         var lastPolledAt: Long? = null
@@ -97,7 +106,8 @@ class DeviceCodeManager(
                     deviceCode = deviceCode,
                     userCode = userCode,
                     integrationId = integrationId,
-                    createdAt = now
+                    createdAt = now,
+                    clientId = UUID.randomUUID().toString()
                 )
             )
             publishPendingCodesLocked(now)
@@ -116,52 +126,73 @@ class DeviceCodeManager(
 
     /**
      * Polls the status of a device code. Called by the MCP client.
+     *
+     * On approval the code is consumed under the lock, so only one poll can be
+     * granted for it; the client label and token are created after the lock is
+     * released because [UnknownClientLabeler.labelFor] suspends.
      */
-    fun poll(deviceCode: String): DeviceCodePollResult {
-        synchronized(this) {
-            val now = clock.currentTimeMillis()
-            val pending = pendingCodes.find { it.deviceCode == deviceCode }
-                ?: return DeviceCodePollResult(DeviceCodeStatus.INVALID_CODE)
+    suspend fun poll(deviceCode: String): DeviceCodePollResult =
+        when (val step = synchronized(this) { pollLocked(deviceCode) }) {
+            is PollStep.Done -> step.result
+            is PollStep.Grant -> grant(step.code)
+        }
 
-            val elapsed = now - pending.createdAt
-            if (elapsed > DEVICE_CODE_TTL_MS) {
+    /** Outcome of the locked part of [poll]. */
+    private sealed interface PollStep {
+        data class Done(val result: DeviceCodePollResult) : PollStep
+        data class Grant(val code: PendingCode) : PollStep
+    }
+
+    /** Must be called inside synchronized(this). */
+    private fun pollLocked(deviceCode: String): PollStep {
+        val now = clock.currentTimeMillis()
+        val pending = pendingCodes.find { it.deviceCode == deviceCode }
+            ?: return PollStep.Done(DeviceCodePollResult(DeviceCodeStatus.INVALID_CODE))
+
+        val elapsed = now - pending.createdAt
+        if (elapsed > DEVICE_CODE_TTL_MS) {
+            pendingCodes.remove(pending)
+            publishPendingCodesLocked(now)
+            return PollStep.Done(DeviceCodePollResult(DeviceCodeStatus.EXPIRED_TOKEN))
+        }
+
+        // RFC 8628 §3.5: slow_down if client polls faster than the issued interval
+        val lastPoll = pending.lastPolledAt
+        pending.lastPolledAt = now
+        if (lastPoll != null && (now - lastPoll) < DEFAULT_POLL_INTERVAL_SECONDS * 1000L) {
+            return PollStep.Done(DeviceCodePollResult(DeviceCodeStatus.SLOW_DOWN))
+        }
+
+        return when (pending.approved) {
+            null -> PollStep.Done(DeviceCodePollResult(DeviceCodeStatus.AUTHORIZATION_PENDING))
+            true -> {
                 pendingCodes.remove(pending)
-                publishPendingCodesLocked(now)
-                return DeviceCodePollResult(DeviceCodeStatus.EXPIRED_TOKEN)
+                PollStep.Grant(pending)
             }
-
-            // RFC 8628 §3.5: slow_down if client polls faster than the issued interval
-            val lastPoll = pending.lastPolledAt
-            pending.lastPolledAt = now
-            if (lastPoll != null && (now - lastPoll) < DEFAULT_POLL_INTERVAL_SECONDS * 1000L) {
-                return DeviceCodePollResult(DeviceCodeStatus.SLOW_DOWN)
-            }
-
-            return when (pending.approved) {
-                null -> DeviceCodePollResult(DeviceCodeStatus.AUTHORIZATION_PENDING)
-                true -> {
-                    pendingCodes.remove(pending)
-                    val pair = tokenStore.createTokenPair(
-                        pending.integrationId,
-                        "device-code-client"
-                    )
-                    auditListener?.onTokenGranted(
-                        TokenGrantEvent(
-                            timestamp = clock.currentTimeMillis(),
-                            integration = pending.integrationId,
-                            clientId = "device-code-client",
-                            clientName = null,
-                            grantType = "device_code"
-                        )
-                    )
-                    DeviceCodePollResult(DeviceCodeStatus.APPROVED, tokenPair = pair)
-                }
-                false -> {
-                    pendingCodes.remove(pending)
-                    DeviceCodePollResult(DeviceCodeStatus.ACCESS_DENIED)
-                }
+            false -> {
+                pendingCodes.remove(pending)
+                PollStep.Done(DeviceCodePollResult(DeviceCodeStatus.ACCESS_DENIED))
             }
         }
+    }
+
+    private suspend fun grant(approved: PendingCode): DeviceCodePollResult {
+        val clientName = unknownClientLabeler?.labelFor(approved.clientId)
+        val pair = tokenStore.createTokenPair(
+            approved.integrationId,
+            approved.clientId,
+            clientName
+        )
+        auditListener?.onTokenGranted(
+            TokenGrantEvent(
+                timestamp = clock.currentTimeMillis(),
+                integration = approved.integrationId,
+                clientId = approved.clientId,
+                clientName = clientName,
+                grantType = "device_code"
+            )
+        )
+        return DeviceCodePollResult(DeviceCodeStatus.APPROVED, tokenPair = pair)
     }
 
     /**
@@ -211,7 +242,8 @@ class DeviceCodeManager(
             PendingDeviceCode(
                 userCode = it.userCode,
                 integrationId = it.integrationId,
-                createdAt = it.createdAt
+                createdAt = it.createdAt,
+                clientId = it.clientId
             )
         }
 
@@ -240,9 +272,24 @@ class DeviceCodeManager(
             .concatToString()
         return "$first-$second"
     }
+
+    companion object {
+        /**
+         * The clientId every device-code grant shared before #825. Tokens issued
+         * under it are not migrated, so revoking one of them still revokes all of
+         * them on that integration until they expire or the clients re-authorise.
+         */
+        const val LEGACY_SHARED_CLIENT_ID = "device-code-client"
+    }
 }
 
 /**
  * A pending device code awaiting user approval, for display in the UI.
+ * [clientId] is the id the token will be granted under if approved.
  */
-data class PendingDeviceCode(val userCode: String, val integrationId: String, val createdAt: Long)
+data class PendingDeviceCode(
+    val userCode: String,
+    val integrationId: String,
+    val createdAt: Long,
+    val clientId: String
+)

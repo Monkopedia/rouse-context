@@ -1,5 +1,6 @@
 package com.rousecontext.mcp.core
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Test
@@ -7,7 +8,7 @@ import org.junit.Test
 class DeviceCodeSlowDownTest {
 
     @Test
-    fun `polls at correct interval both return authorization pending`() {
+    fun `polls at correct interval both return authorization pending`() = runBlocking {
         val clock = FakeClock()
         val manager = DeviceCodeManager(clock = clock)
         val auth = manager.authorize("health")
@@ -23,7 +24,7 @@ class DeviceCodeSlowDownTest {
     }
 
     @Test
-    fun `fast poll returns slow down`() {
+    fun `fast poll returns slow down`() = runBlocking {
         val clock = FakeClock()
         val manager = DeviceCodeManager(clock = clock)
         val auth = manager.authorize("health")
@@ -39,7 +40,7 @@ class DeviceCodeSlowDownTest {
     }
 
     @Test
-    fun `recovery after slow down returns authorization pending`() {
+    fun `recovery after slow down returns authorization pending`() = runBlocking {
         val clock = FakeClock()
         val manager = DeviceCodeManager(clock = clock)
         val auth = manager.authorize("health")
@@ -59,7 +60,7 @@ class DeviceCodeSlowDownTest {
     }
 
     @Test
-    fun `fast poll does not prevent approval after backing off`() {
+    fun `fast poll does not prevent approval after backing off`() = runBlocking {
         val clock = FakeClock()
         val tokenStore = InMemoryTokenStore()
         val manager = DeviceCodeManager(tokenStore = tokenStore, clock = clock)
@@ -84,7 +85,7 @@ class DeviceCodeSlowDownTest {
     }
 
     @Test
-    fun `slow down is per device code`() {
+    fun `slow down is per device code`() = runBlocking {
         val clock = FakeClock()
         val manager = DeviceCodeManager(clock = clock)
         val auth1 = manager.authorize("health")
