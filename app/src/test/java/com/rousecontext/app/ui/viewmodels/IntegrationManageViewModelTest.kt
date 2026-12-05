@@ -6,6 +6,8 @@ import com.rousecontext.api.McpIntegration
 import com.rousecontext.app.McpUrlProvider
 import com.rousecontext.app.testing.MainDispatcherRule
 import com.rousecontext.app.ui.screens.IntegrationStatus
+import com.rousecontext.mcp.core.DeviceCodeManager
+import com.rousecontext.mcp.core.DeviceCodeStatus
 import com.rousecontext.mcp.core.InMemoryTokenStore
 import com.rousecontext.mcp.core.McpServerProvider
 import com.rousecontext.mcp.core.TokenInfo
@@ -19,6 +21,7 @@ import io.mockk.mockk
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -246,6 +249,47 @@ class IntegrationManageViewModelTest {
         assertTrue(store.validateToken("health", b.accessToken))
     }
 
+    // --- #825: each new device-code grant is its own client; legacy rows unchanged ---
+
+    @Test
+    fun `new device-code clients revoke singly and legacy shared-id rows revoke together`() {
+        val store = InMemoryTokenStore()
+        val legacy1 = store.createTokenPair("health", LEGACY_DEVICE_CODE_ID)
+        val legacy2 = store.createTokenPair("health", LEGACY_DEVICE_CODE_ID)
+        val manager = DeviceCodeManager(tokenStore = store)
+        val fresh = List(2) {
+            val auth = manager.authorize("health")
+            manager.approve(auth.userCode)
+            val result = runBlocking { manager.poll(auth.deviceCode) }
+            assertEquals(DeviceCodeStatus.APPROVED, result.status)
+            val pair = result.tokenPair!!
+            store.resolveClientId("health", pair.accessToken)!! to pair
+        }
+        val (freshA, freshB) = fresh
+        val vm = revokeVm(store)
+
+        vm.revokeClient(freshA.first)
+
+        assertFalse(store.validateToken("health", freshA.second.accessToken))
+        assertTrue(store.validateToken("health", freshB.second.accessToken))
+        assertTrue(store.validateToken("health", legacy1.accessToken))
+        assertTrue(store.validateToken("health", legacy2.accessToken))
+        // Legacy rows are still listed under their old label.
+        assertEquals(
+            listOf(LEGACY_DEVICE_CODE_ID, LEGACY_DEVICE_CODE_ID),
+            store.listTokens("health")
+                .filter { it.clientId == LEGACY_DEVICE_CODE_ID }
+                .map { it.label }
+        )
+
+        vm.revokeClient(LEGACY_DEVICE_CODE_ID)
+
+        assertFalse(store.validateToken("health", legacy1.accessToken))
+        assertFalse(store.validateToken("health", legacy2.accessToken))
+        assertTrue(store.validateToken("health", freshB.second.accessToken))
+        assertEquals(listOf(freshB.first), store.listTokens("health").map { it.clientId })
+    }
+
     private fun fakeIntegration(): McpIntegration = object : McpIntegration {
         override val id = "health"
         override val displayName = "Health Connect"
@@ -255,5 +299,9 @@ class IntegrationManageViewModelTest {
         override suspend fun isAvailable() = true
         override val onboardingRoute = "setup"
         override val settingsRoute = "settings"
+    }
+
+    private companion object {
+        const val LEGACY_DEVICE_CODE_ID = "device-code-client"
     }
 }

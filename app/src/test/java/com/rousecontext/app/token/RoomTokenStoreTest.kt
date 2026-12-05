@@ -4,9 +4,12 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.rousecontext.app.TestApplication
+import com.rousecontext.mcp.core.DeviceCodeManager
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -175,5 +178,38 @@ class RoomTokenStoreTest {
         store.upgradeClientLabel("health", "does-not-exist", "Unknown (#99)")
 
         assertEquals("Real Name", store.resolveClientLabel("health", pair.accessToken))
+    }
+
+    // --- issue #825 ---
+
+    @Test
+    fun `device-code grants revoke individually and legacy shared-id rows revoke together`() {
+        val legacy1 = store.createTokenPair("health", "device-code-client")
+        val legacy2 = store.createTokenPair("health", "device-code-client")
+        val manager = DeviceCodeManager(tokenStore = store)
+        val (a, b) = List(2) {
+            val auth = manager.authorize("health")
+            manager.approve(auth.userCode)
+            runBlocking { manager.poll(auth.deviceCode) }.tokenPair!!
+        }
+        val idA = store.resolveClientId("health", a.accessToken)!!
+        val idB = store.resolveClientId("health", b.accessToken)!!
+        assertNotEquals(idA, idB)
+
+        store.revokeByClientId("health", idA)
+
+        assertFalse(store.validateToken("health", a.accessToken))
+        assertTrue(store.validateToken("health", b.accessToken))
+        assertTrue(store.validateToken("health", legacy1.accessToken))
+        assertTrue(store.validateToken("health", legacy2.accessToken))
+        // Legacy rows keep their label and the "no client name" signal.
+        assertEquals("device-code-client", store.resolveClientLabel("health", legacy1.accessToken))
+        assertNull(store.resolveClientName("health", legacy1.accessToken))
+
+        store.revokeByClientId("health", "device-code-client")
+
+        assertFalse(store.validateToken("health", legacy1.accessToken))
+        assertFalse(store.validateToken("health", legacy2.accessToken))
+        assertTrue(store.validateToken("health", b.accessToken))
     }
 }
