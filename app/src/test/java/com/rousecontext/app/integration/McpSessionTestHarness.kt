@@ -2,6 +2,7 @@ package com.rousecontext.app.integration
 
 import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.app.integration.harness.AppIntegrationTestHarness
+import com.rousecontext.mcp.core.INTERNAL_SNI_HEADER
 import com.rousecontext.mcp.core.INTERNAL_TOKEN_HEADER
 import com.rousecontext.mcp.core.McpSession
 import com.rousecontext.tunnel.TunnelState
@@ -111,11 +112,32 @@ class McpTestDriver(
         sb.append("Content-Length: ${bodyBytes.size}\r\n")
         sb.append("Connection: keep-alive\r\n")
         sb.append("$INTERNAL_TOKEN_HEADER: ${session.internalToken}\r\n")
+        // The bridge also injects the connection's TLS SNI, which routing
+        // trusts over Host (#812). There is no TLS here, so stand in for it
+        // with the host this driver addresses.
+        sb.append("$INTERNAL_SNI_HEADER: $hostHeader\r\n")
         sb.append("Authorization: Bearer $bearerToken\r\n")
         mcpSessionId?.let { sb.append("Mcp-Session-Id: $it\r\n") }
         sb.append("\r\n")
         return IntegrationHttpSupport.exchange(input, output, sb.toString(), bodyBytes)
     }
+}
+
+/**
+ * The host a loopback driver should address for [integrationId]:
+ * `{secret}.example.test`, where `{secret}` is the per-integration label the
+ * device's [com.rousecontext.tunnel.CertificateStore] holds. Seeds a
+ * `synth-{integrationId}` label first if the store has none, so the
+ * production [com.rousecontext.mcp.core.SniPolicy] accepts the SNI the
+ * driver injects (#812).
+ */
+suspend fun AppIntegrationTestHarness.syntheticHost(integrationId: String): String {
+    val existing = certStore.getIntegrationSecrets().orEmpty()
+    val secret = existing[integrationId]
+        ?: "synth-$integrationId".also {
+            certStore.storeIntegrationSecrets(existing + (integrationId to it))
+        }
+    return "$secret.example.test"
 }
 
 /**

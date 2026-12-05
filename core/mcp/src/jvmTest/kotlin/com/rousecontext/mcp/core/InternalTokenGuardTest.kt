@@ -289,7 +289,8 @@ class InternalTokenGuardTest {
             tokenStore = tokenStore,
             hostname = "test.rousecontext.com",
             integration = "health",
-            serverVersion = TEST_SERVER_VERSION
+            serverVersion = TEST_SERVER_VERSION,
+            sniPolicy = null
         )
 
         try {

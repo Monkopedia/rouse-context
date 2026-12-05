@@ -3,6 +3,8 @@ package com.rousecontext.bridge
 import com.rousecontext.mcp.core.DeviceCodeManager
 import com.rousecontext.mcp.core.InMemoryProviderRegistry
 import com.rousecontext.mcp.core.InMemoryTokenStore
+import com.rousecontext.mcp.core.LogLevel
+import com.rousecontext.mcp.core.SniPolicy
 import com.rousecontext.mcp.core.configureMcpRouting
 import com.rousecontext.mcp.core.generateInternalToken
 import io.ktor.server.cio.CIO
@@ -18,7 +20,10 @@ class KtorMcpSessionFactory(
     private val registry: InMemoryProviderRegistry,
     private val tokenStore: InMemoryTokenStore,
     private val deviceCodeManager: DeviceCodeManager =
-        DeviceCodeManager(tokenStore = tokenStore)
+        DeviceCodeManager(tokenStore = tokenStore),
+    /** Routes by the connection's SNI when set, as production does (#812). */
+    private val sniPolicy: SniPolicy? = null,
+    private val log: (LogLevel, String) -> Unit = { _, _ -> }
 ) : McpSessionFactory {
 
     override suspend fun create(): McpSessionHandle {
@@ -36,7 +41,9 @@ class KtorMcpSessionFactory(
                 hostname = "test.rousecontext.com",
                 integration = defaultIntegration,
                 internalToken = token,
-                serverVersion = "0.0.0-test"
+                serverVersion = "0.0.0-test",
+                sniPolicy = sniPolicy,
+                log = log
             )
         }
         server.start(wait = false)

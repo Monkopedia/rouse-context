@@ -83,6 +83,7 @@ import com.rousecontext.integrations.notifications.NotificationKeyHasher
 import com.rousecontext.mcp.core.AuditListener
 import com.rousecontext.mcp.core.McpSession
 import com.rousecontext.mcp.core.ProviderRegistry
+import com.rousecontext.mcp.core.SniPolicy
 import com.rousecontext.mcp.core.TokenStore
 import com.rousecontext.mcp.core.UnknownClientLabeler
 import com.rousecontext.notifications.AndroidSecurityCheckNotifier
@@ -631,6 +632,13 @@ val appModule = module {
             // The version every MCP client is told in the `initialize`
             // handshake. See #603.
             serverVersion = BuildConfig.VERSION_NAME,
+            // Route by the TLS SNI the client connected with and check its
+            // secret label against the stored one, never by the client-chosen
+            // Host header. See #812.
+            sniPolicy = run {
+                val certStore: CertificateStore = get()
+                SniPolicy { integration -> certStore.getSecretForIntegration(integration) }
+            },
             unknownClientLabeler = get(),
             securityAlertCheck = run {
                 // Issue #419 finding #1: wrap the combined alert flow in a
@@ -663,7 +671,7 @@ val appModule = module {
             }
             // #606: the RFC 8628 device flow had no notification hook at all, so a
             // headless client's request never reached the user. `integration` here
-            // is the one the request resolved to (Host-header derived, see
+            // is the one the request resolved to (TLS-SNI derived since #812, see
             // McpRouting.resolveIntegration) -- NOT `defaultIntegration` above,
             // which would mislabel approvals for any non-first integration.
             session.deviceCodeManager.onNewRequest = { userCode, integration ->

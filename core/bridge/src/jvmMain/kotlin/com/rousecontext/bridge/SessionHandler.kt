@@ -1,5 +1,6 @@
 package com.rousecontext.bridge
 
+import com.rousecontext.mcp.core.INTERNAL_SNI_HEADER
 import com.rousecontext.mcp.core.INTERNAL_TOKEN_HEADER
 import com.rousecontext.tunnel.MuxStream
 import com.rousecontext.tunnel.TlsAcceptor
@@ -173,7 +174,8 @@ class SessionHandler(
             val socketIn = socket.openReadChannel()
             val socketOut = socket.openWriteChannel()
             val injector = HttpHeaderInjector(
-                "$INTERNAL_TOKEN_HEADER: $internalToken"
+                headerLines = trustedHeaderLines(internalToken, tlsSession.sniHostName),
+                strippedHeaderNames = setOf(INTERNAL_TOKEN_HEADER, INTERNAL_SNI_HEADER)
             )
             val activity = ActivityClock()
             val done = CompletableDeferred<Unit>()
@@ -218,9 +220,27 @@ class SessionHandler(
     }
 
     /**
+     * The headers the local server trusts because only this bridge can set
+     * them: the per-session token (#177) and the connection's TLS SNI (#812),
+     * read from the handshake. Any copy the client sent is stripped by the
+     * injector first.
+     *
+     * No SNI, or one that is not a plain DNS name (which also keeps CR/LF out
+     * of the header block), means no SNI header, and the routing layer fails
+     * closed on its absence.
+     */
+    private fun trustedHeaderLines(internalToken: String, sniHostName: String?): List<String> {
+        val sni = sniHostName?.takeIf { SNI_HOST_NAME.matches(it) }
+        return listOfNotNull(
+            "$INTERNAL_TOKEN_HEADER: $internalToken",
+            sni?.let { "$INTERNAL_SNI_HEADER: $it" }
+        )
+    }
+
+    /**
      * Copies plaintext bytes out of [tlsSession] and into [to] until EOF or error,
      * running every byte through [injector] so that each request's header block
-     * is rewritten to include the `X-Internal-Token` shared secret.
+     * is rewritten to carry the trusted headers from [trustedHeaderLines].
      *
      * Ordinary failures -- the peer hanging up mid-copy, the stream closing --
      * are normal, frequent, and end the loop quietly. The exceptions that do
@@ -328,6 +348,9 @@ class SessionHandler(
     companion object {
         private const val BUFFER_SIZE = 8192
         private const val LOOPBACK_HOST = "127.0.0.1"
+
+        /** A DNS host name as SNI carries it: LDH labels, at most 253 octets. */
+        private val SNI_HOST_NAME = Regex("[A-Za-z0-9.-]{1,253}")
 
         /**
          * How long a session may move no bytes in either direction before it

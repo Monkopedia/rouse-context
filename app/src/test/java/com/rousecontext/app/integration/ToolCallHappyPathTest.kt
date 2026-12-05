@@ -103,7 +103,7 @@ class ToolCallHappyPathTest {
 
         McpTestDriver(
             session = mcpSession,
-            hostHeader = "synth-${TestEchoMcpIntegration.ID}.example.test",
+            hostHeader = harness.syntheticHost(TestEchoMcpIntegration.ID),
             bearerToken = tokenPair.accessToken
         ).use { driver ->
             driver.initialize()

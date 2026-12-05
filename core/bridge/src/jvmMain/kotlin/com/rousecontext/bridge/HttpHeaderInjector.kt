@@ -51,7 +51,20 @@ package com.rousecontext.bridge
  * Not thread-safe: construct one per connection; feed bytes via [feed] in
  * a single coroutine.
  */
-internal class HttpHeaderInjector(private val headerLine: String) {
+internal class HttpHeaderInjector(
+    headerLines: List<String>,
+    /**
+     * Header names (case-insensitive) dropped from every client request
+     * before [headerLines] are appended. The injected headers are trusted by
+     * the local server, so a client must not be able to supply its own copy:
+     * Ktor would hand the first of two values to a plain lookup. See #812.
+     */
+    strippedHeaderNames: Set<String> = emptySet()
+) {
+    /** A single injected line and nothing stripped -- the #177 shape. */
+    constructor(headerLine: String) : this(listOf(headerLine))
+
+    private val stripped: Set<String> = strippedHeaderNames.map { it.lowercase() }.toSet()
 
     private enum class State { HEADERS, BODY_FIXED, BODY_CHUNKED, PASSTHROUGH, FAILED }
 
@@ -64,7 +77,8 @@ internal class HttpHeaderInjector(private val headerLine: String) {
     private var chunkRemaining: Long = -1
     private var chunkSizeBuf = StringBuilder()
 
-    private val injectedBytes: ByteArray = (headerLine + "\r\n").toByteArray(Charsets.ISO_8859_1)
+    private val injectedBytes: ByteArray =
+        headerLines.joinToString(separator = "") { "$it\r\n" }.toByteArray(Charsets.ISO_8859_1)
 
     /**
      * Consume [input] of length [length] and emit the transformed stream via
@@ -158,14 +172,46 @@ internal class HttpHeaderInjector(private val headerLine: String) {
     private fun emitInjectedHeaders(fullHeaderBlock: String, emit: (ByteArray, Int, Int) -> Unit) {
         // fullHeaderBlock ends just before the final blank line (i.e. at the
         // second \r\n of the last header). We emit:
-        //   <original request line + headers>\r\n
-        //   <injected header>\r\n
+        //   <original request line + headers, reserved ones stripped>\r\n
+        //   <each injected header>\r\n
         //   \r\n
-        val startBytes = fullHeaderBlock.toByteArray(Charsets.ISO_8859_1)
+        val startBytes = stripReserved(fullHeaderBlock).toByteArray(Charsets.ISO_8859_1)
         emit(startBytes, 0, startBytes.size)
         emit(CRLF, 0, CRLF.size)
         emit(injectedBytes, 0, injectedBytes.size)
         emit(CRLF, 0, CRLF.size)
+    }
+
+    /**
+     * [headerBlock] (request line plus headers, no final line break) with
+     * every header named in [stripped] removed.
+     *
+     * Lines are split on bare LF, not CRLF, because Ktor's parser accepts
+     * either ending: a header hidden behind a bare LF is still a header to
+     * the server, so it must be one here too. A dropped header's obs-fold
+     * continuation lines (leading space or tab) are dropped with it, so they
+     * cannot fold onto the line before.
+     */
+    private fun stripReserved(headerBlock: String): String {
+        if (stripped.isEmpty()) return headerBlock
+        val lines = headerBlock.split('\n')
+        val kept = ArrayList<String>(lines.size)
+        var droppingFold = false
+        lines.forEachIndexed { index, line ->
+            val isContinuation = index > 0 && (line.startsWith(' ') || line.startsWith('\t'))
+            val drop = when {
+                index == 0 -> false // request line
+                isContinuation -> droppingFold
+                else -> line.substringBefore(':').trim().lowercase() in stripped
+            }
+            if (!isContinuation) droppingFold = drop
+            if (!drop) kept.add(line)
+        }
+        // [headerBlock] carries no final line break, so its last line has no
+        // CR. If that line was dropped, the new last line still ends in the
+        // CR of its old CRLF; left in place, the caller's CRLF would follow
+        // it and Ktor would reject the stray CR with a 400.
+        return kept.joinToString("\n").removeSuffix("\r")
     }
 
     private fun transitionAfterHeaders(rawHeaders: String) {
