@@ -49,6 +49,7 @@ import com.rousecontext.app.ui.components.ToolCallRow
 import com.rousecontext.app.ui.components.appBarColors
 import com.rousecontext.app.ui.navigation.ConfigureNavBar
 import com.rousecontext.app.ui.theme.RouseContextTheme
+import com.rousecontext.mcp.core.ToolCallCaps
 
 /** One row in the authorized-clients list. */
 @Immutable
@@ -77,7 +78,9 @@ data class IntegrationManageState(
     /** Set for a third-party provider (#851). */
     val thirdParty: ThirdPartyProvider? = null,
     /** Integration health (#844): the misbehaving details when over a budget. */
-    val health: IntegrationHealthState? = null
+    val health: IntegrationHealthState? = null,
+    /** "Now" for dating the last errors; null reads the clock. Fixed in screenshot tests. */
+    val healthNowMs: Long? = null
 ) {
     /** A provider paused on a signing change shows only the review (#843). */
     val needsSigningReview: Boolean
@@ -285,7 +288,13 @@ private fun IntegrationManageBody(
             // #844: misbehaving details on this page, built-ins and third-party alike.
             val health = state.health
             if (health != null && health.isMisbehaving) {
-                IntegrationHealthSection(health = health, thirdParty = state.thirdParty != null)
+                IntegrationHealthSection(
+                    health = health,
+                    thirdParty = state.thirdParty != null,
+                    responseCapBytes = state.thirdParty?.responseLimitBytes
+                        ?: ToolCallCaps.MAX_RESPONSE_BYTES,
+                    nowMs = state.healthNowMs ?: System.currentTimeMillis()
+                )
                 Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
             }
 

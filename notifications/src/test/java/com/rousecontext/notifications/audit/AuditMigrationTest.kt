@@ -153,14 +153,7 @@ class AuditMigrationTest {
                 )
                 .build()
         )
-        v4Helper.writableDatabase.use { db ->
-            db.execSQL(
-                "INSERT INTO audit_entries " +
-                    "(sessionId, toolName, provider, timestampMillis, " +
-                    "durationMillis, success, clientLabel) " +
-                    "VALUES ('s', 'get_steps', 'health', 1000, 5, 1, 'Claude')"
-            )
-        }
+        v4Helper.writableDatabase.use { db -> insertVariedV4Rows(db) }
         v4Helper.close()
 
         val roomDb = Room.databaseBuilder(context, AuditDatabase::class.java, dbFile.absolutePath)
@@ -168,10 +161,8 @@ class AuditMigrationTest {
             .allowMainThreadQueries()
             .build()
         try {
+            assertVariedV4RowsIntact(roomDb)
             val dao = roomDb.auditDao()
-            val old = kotlinx.coroutines.runBlocking { dao.queryBySession("s") }.single()
-            assertNull(old.capHit)
-            assertEquals("Claude", old.clientLabel)
             val id = kotlinx.coroutines.runBlocking {
                 dao.insert(
                     AuditEntry(
@@ -220,5 +211,80 @@ class AuditMigrationTest {
                 "`durationMillis` INTEGER NOT NULL, " +
                 "`resultBytes` INTEGER, " +
                 "`paramsJson` TEXT)"
+    }
+
+    /**
+     * v4 rows with varied fields (#844): every nullable column set, every one
+     * null, a failure, a third-party provider, and a request-log row.
+     */
+    private fun insertVariedV4Rows(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "INSERT INTO audit_entries " +
+                "(sessionId, toolName, provider, timestampMillis, " +
+                "durationMillis, success, clientLabel) " +
+                "VALUES ('s', 'get_steps', 'health', 1000, 5, 1, 'Claude')"
+        )
+        // Varied rows: every nullable column set, every one null, a failure,
+        // a third-party provider, and a request-log row in the other table.
+        db.execSQL(
+            "INSERT INTO audit_entries " +
+                "(sessionId, toolName, provider, timestampMillis, durationMillis, " +
+                "success, errorMessage, argumentsJson, resultJson, clientLabel) " +
+                "VALUES ('full', 'search_recipes', 'ext-0123456789ab', 2000, 30000, 0, " +
+                "'enc:err', 'enc:args', 'enc:result', 'Unknown (#3)')"
+        )
+        db.execSQL(
+            "INSERT INTO audit_entries " +
+                "(sessionId, toolName, provider, timestampMillis, durationMillis, success) " +
+                "VALUES ('bare', 'list_apps', 'usage', 3000, 0, 1)"
+        )
+        db.execSQL(
+            "INSERT INTO mcp_request_entries " +
+                "(sessionId, provider, method, timestampMillis, durationMillis, " +
+                "resultBytes, paramsJson) " +
+                "VALUES ('full', 'health', 'tools/list', 4000, 3, 512, 'enc:params')"
+        )
+    }
+
+    /** Every row [insertVariedV4Rows] wrote survives the 4 to 5 migration unchanged. */
+    private fun assertVariedV4RowsIntact(roomDb: AuditDatabase) {
+        val dao = roomDb.auditDao()
+        val old = kotlinx.coroutines.runBlocking { dao.queryBySession("s") }.single()
+        assertNull(old.capHit)
+        assertEquals("Claude", old.clientLabel)
+
+        val full = kotlinx.coroutines.runBlocking { dao.queryBySession("full") }.single()
+        assertEquals("search_recipes", full.toolName)
+        assertEquals("ext-0123456789ab", full.provider)
+        assertEquals(2000L, full.timestampMillis)
+        assertEquals(30_000L, full.durationMillis)
+        assertEquals(false, full.success)
+        assertEquals("enc:err", full.errorMessage)
+        assertEquals("enc:args", full.argumentsJson)
+        assertEquals("enc:result", full.resultJson)
+        assertEquals("Unknown (#3)", full.clientLabel)
+        assertNull(full.capHit)
+
+        val bare = kotlinx.coroutines.runBlocking { dao.queryBySession("bare") }.single()
+        assertEquals("list_apps", bare.toolName)
+        assertEquals(0L, bare.durationMillis)
+        assertNull(bare.errorMessage)
+        assertNull(bare.argumentsJson)
+        assertNull(bare.resultJson)
+        assertNull(bare.clientLabel)
+        assertNull(bare.capHit)
+        assertEquals(3, kotlinx.coroutines.runBlocking { dao.count() })
+
+        val request = roomDb.query(
+            "SELECT method, resultBytes, paramsJson FROM mcp_request_entries",
+            null
+        )
+        request.use {
+            assertEquals(1, it.count)
+            it.moveToFirst()
+            assertEquals("tools/list", it.getString(0))
+            assertEquals(512, it.getInt(1))
+            assertEquals("enc:params", it.getString(2))
+        }
     }
 }

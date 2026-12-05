@@ -21,4 +21,14 @@ class HealthFormatTest {
         assertEquals("1.6 MB", HealthFormat.bytes(1_677_722))
         assertEquals("4 MB", HealthFormat.bytes(4L * 1024 * 1024))
     }
+
+    @Test
+    fun `days ago is counted in calendar days in the given zone`() {
+        val zone = java.time.ZoneOffset.UTC
+        val now = java.time.Instant.parse("2026-12-05T10:00:00Z").toEpochMilli()
+        fun at(iso: String) = java.time.Instant.parse(iso).toEpochMilli()
+        assertEquals(0L, HealthFormat.daysAgo(at("2026-12-05T00:01:00Z"), now, zone))
+        assertEquals(1L, HealthFormat.daysAgo(at("2026-12-04T23:59:00Z"), now, zone))
+        assertEquals(2L, HealthFormat.daysAgo(at("2026-12-03T12:00:00Z"), now, zone))
+    }
 }

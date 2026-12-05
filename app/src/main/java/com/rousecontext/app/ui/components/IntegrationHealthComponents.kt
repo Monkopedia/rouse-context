@@ -37,8 +37,6 @@ import com.rousecontext.mcp.core.ToolCallCaps
 import com.rousecontext.mcp.health.CallSample
 import com.rousecontext.mcp.health.HealthBudgets
 import com.rousecontext.mcp.health.HealthStats
-import java.time.Instant
-import java.time.LocalDate
 
 /**
  * Integration health (#844), built to the #845 mockups approved 2026-11-30:
@@ -71,28 +69,36 @@ fun CapHitMarker(capHit: CapHit) {
             R.string.audit_cut_off_timeout,
             HealthFormat.duration(ToolCallCaps.TIMEOUT_MS)
         )
-        CapHit.RESPONSE_TOO_LARGE -> stringResource(
-            R.string.audit_cut_off_too_large,
-            HealthFormat.bytes(ToolCallCaps.MAX_RESPONSE_BYTES.toLong())
-        )
+        // An audit row doesn't carry the provider's own limit, so no size here.
+        CapHit.RESPONSE_TOO_LARGE -> stringResource(R.string.audit_cut_off_too_large)
     }
     WarningBadge(text)
 }
 
 /**
  * Manage page: which budget is exceeded and why it matters, then the window's
- * numbers against each budget and the last errors.
+ * numbers against each budget and the last errors. [responseCapBytes] is this
+ * integration's own response cap: 4 MB for built-ins, a provider's declared
+ * limit for third-party apps. [nowMs] dates the last errors ("Yesterday").
  */
 @Composable
-fun IntegrationHealthSection(health: IntegrationHealthState, thirdParty: Boolean) {
+fun IntegrationHealthSection(
+    health: IntegrationHealthState,
+    thirdParty: Boolean,
+    responseCapBytes: Int = ToolCallCaps.MAX_RESPONSE_BYTES,
+    nowMs: Long = System.currentTimeMillis()
+) {
     MisbehavingCard(health, thirdParty)
     val stats = health.stats ?: return
     Spacer(Modifier.height(20.dp))
     SectionHeader(
         pluralStringResource(R.plurals.health_behavior_header, stats.calls, stats.calls)
     )
-    BehaviorCard(health.warnings, stats, thirdParty)
+    BehaviorCard(health.warnings, stats, thirdParty, Limits(responseCapBytes, nowMs))
 }
+
+/** Per-integration context for the numbers card. */
+private class Limits(val responseCapBytes: Int, val nowMs: Long)
 
 @Composable
 private fun MisbehavingCard(health: IntegrationHealthState, thirdParty: Boolean) {
@@ -183,7 +189,12 @@ private fun explanation(warning: HealthWarning, thirdParty: Boolean): String {
 }
 
 @Composable
-private fun BehaviorCard(warnings: List<HealthWarning>, stats: HealthStats, thirdParty: Boolean) {
+private fun BehaviorCard(
+    warnings: List<HealthWarning>,
+    stats: HealthStats,
+    thirdParty: Boolean,
+    limits: Limits
+) {
     Card(Modifier.fillMaxWidth()) {
         Row(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)) {
             Spacer(Modifier.weight(1f))
@@ -216,7 +227,7 @@ private fun BehaviorCard(warnings: List<HealthWarning>, stats: HealthStats, thir
             HealthFormat.bytes(stats.maxResponseBytes),
             stringResource(
                 R.string.health_budget_cap,
-                HealthFormat.bytes(ToolCallCaps.MAX_RESPONSE_BYTES.toLong())
+                HealthFormat.bytes(limits.responseCapBytes.toLong())
             )
         )
         BudgetRow(
@@ -234,7 +245,7 @@ private fun BehaviorCard(warnings: List<HealthWarning>, stats: HealthStats, thir
                 stringResource(R.string.health_budget_none)
             )
         }
-        LastErrors(stats)
+        LastErrors(stats, limits)
         Text(
             stringResource(R.string.health_on_this_phone),
             style = MaterialTheme.typography.labelSmall,
@@ -257,7 +268,7 @@ private fun errorsValue(stats: HealthStats): String = if (stats.errorsOrTimeouts
 }
 
 @Composable
-private fun LastErrors(stats: HealthStats) {
+private fun LastErrors(stats: HealthStats, limits: Limits) {
     if (stats.recentErrors.isEmpty()) {
         Text(
             stringResource(R.string.health_no_errors, stats.calls),
@@ -280,12 +291,12 @@ private fun LastErrors(stats: HealthStats) {
     stats.recentErrors.forEach { sample ->
         Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
             Text(
-                errorLine(sample),
+                errorLine(sample, limits.responseCapBytes),
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace
             )
             Text(
-                errorTime(sample.timestampMs),
+                errorTime(sample.timestampMs, limits.nowMs),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -294,7 +305,7 @@ private fun LastErrors(stats: HealthStats) {
 }
 
 @Composable
-private fun errorLine(sample: CallSample): String = when (sample.capHit) {
+private fun errorLine(sample: CallSample, responseCapBytes: Int): String = when (sample.capHit) {
     CapHit.TIMEOUT -> stringResource(
         R.string.health_error_timed_out,
         sample.toolName,
@@ -303,7 +314,7 @@ private fun errorLine(sample: CallSample): String = when (sample.capHit) {
     CapHit.RESPONSE_TOO_LARGE -> stringResource(
         R.string.health_error_too_large,
         sample.toolName,
-        HealthFormat.bytes(ToolCallCaps.MAX_RESPONSE_BYTES.toLong())
+        HealthFormat.bytes(responseCapBytes.toLong())
     )
     null -> stringResource(
         R.string.health_error_message,
@@ -312,14 +323,14 @@ private fun errorLine(sample: CallSample): String = when (sample.capHit) {
     )
 }
 
-/** "10:41 AM" today, else "Apr 2 10:41 AM". */
-private fun errorTime(epochMillis: Long): String {
-    val day = Instant.ofEpochMilli(epochMillis).atZone(DisplayDateFormat.deviceZone()).toLocalDate()
+/** "10:41 AM" today, "Yesterday 8:02 PM", else "Apr 2 10:41 AM". */
+@Composable
+private fun errorTime(epochMillis: Long, nowMs: Long): String {
     val time = DisplayDateFormat.clockTime(epochMillis)
-    return if (day == LocalDate.now(DisplayDateFormat.deviceZone())) {
-        time
-    } else {
-        "${DisplayDateFormat.shortDate(epochMillis)} $time"
+    return when (HealthFormat.daysAgo(epochMillis, nowMs, DisplayDateFormat.deviceZone())) {
+        0L -> time
+        1L -> "${stringResource(R.string.screen_audit_history_date_yesterday)} $time"
+        else -> "${DisplayDateFormat.shortDate(epochMillis)} $time"
     }
 }
 

@@ -7,6 +7,14 @@ import com.rousecontext.mcp.health.IntegrationHealthMonitor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 
+/**
+ * Whether Notifications shows "Can't save notification history on this
+ * device" (#847/#840) as a Misbehaving reason. PENDING owner approval: this
+ * error surface is not in the approved #845 mockups. Set to false to remove
+ * it; nothing else reads [HealthWarning.CANT_SAVE_HISTORY].
+ */
+const val SHOW_NOTIFICATION_CAPTURE_WARNING: Boolean = true
+
 /** Integration id of the built-in Notifications integration. */
 const val NOTIFICATIONS_INTEGRATION_ID: String = "notifications"
 
@@ -44,7 +52,8 @@ data class IntegrationHealthState(
  */
 class IntegrationHealthRepository(
     monitor: IntegrationHealthMonitor,
-    cantSaveNotificationHistory: Flow<Boolean>
+    cantSaveNotificationHistory: Flow<Boolean>,
+    private val showCaptureWarning: Boolean = SHOW_NOTIFICATION_CAPTURE_WARNING
 ) {
     val states: Flow<Map<String, IntegrationHealthState>> =
         combine(monitor.health, cantSaveNotificationHistory) { byId, cantSave ->
@@ -54,7 +63,7 @@ class IntegrationHealthRepository(
                     stats = health.stats.takeIf { it.calls > 0 }
                 )
             }.toMutableMap()
-            if (cantSave) {
+            if (cantSave && showCaptureWarning) {
                 val current = states[NOTIFICATIONS_INTEGRATION_ID] ?: IntegrationHealthState()
                 states[NOTIFICATIONS_INTEGRATION_ID] =
                     current.copy(warnings = current.warnings + HealthWarning.CANT_SAVE_HISTORY)

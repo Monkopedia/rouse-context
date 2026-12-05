@@ -25,6 +25,14 @@ object HealthBudgets {
     /** Errors plus timeouts, as a percentage of the window: over this trips [Budget.ERROR_RATE]. */
     const val ERROR_RATE_BUDGET_PERCENT: Int = 20
 
+    /**
+     * The error-rate budget is judged only once the window holds at least
+     * this many calls, so one bad-argument error in a fresh window cannot
+     * trip it. Mirrors [LATENCY_MIN_CALLS] (coordinator's delegated decision,
+     * 2026-12-05).
+     */
+    const val ERROR_RATE_MIN_CALLS: Int = 10
+
     /** How many of the most recent errors the detail view lists. */
     const val RECENT_ERRORS_SHOWN: Int = 3
 
@@ -55,7 +63,7 @@ fun HealthStats.overBudget(): Set<Budget> {
     if (calls > 0 && avgResponseBytes > HealthBudgets.AVG_RESPONSE_BUDGET_BYTES) {
         over += Budget.RESPONSE_SIZE
     }
-    if (calls > 0 &&
+    if (calls >= HealthBudgets.ERROR_RATE_MIN_CALLS &&
         errorsOrTimeouts * PERCENT > HealthBudgets.ERROR_RATE_BUDGET_PERCENT * calls
     ) {
         over += Budget.ERROR_RATE

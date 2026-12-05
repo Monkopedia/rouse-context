@@ -148,6 +148,10 @@ class IntegrationHealthScreenshotTest {
         // Fixed instants (rendered in UTC, see the pin in the root build file).
         const val T0 = 1_796_034_724_118L
         const val HOUR = 3_600_000L
+        const val MINUTE = 60_000L
+
+        /** "Now" for the Manage goldens: 10:42 AM, so the errors read as today and yesterday. */
+        const val NOW = T0 + 10 * MINUTE
 
         val recipeBox = ThirdPartyApp("Recipe Box", "com.example.recipebox", InstallSource.F_DROID)
 
@@ -180,14 +184,16 @@ class IntegrationHealthScreenshotTest {
                     220,
                     200,
                     tool = "get_recipe",
-                    at = T0 - 15 * HOUR,
+                    // Yesterday 8:02 PM.
+                    at = T0 - 14 * HOUR - 30 * MINUTE,
                     isError = true,
                     error = "Recipe not found: 4411"
                 ),
                 sample(
                     30_000,
                     180,
-                    at = T0,
+                    // Today 10:41 AM.
+                    at = T0 + 9 * MINUTE,
                     isError = true,
                     capHit = CapHit.TIMEOUT,
                     error = "Recipe Box didn't respond within 30 seconds"
@@ -258,10 +264,13 @@ class IntegrationHealthScreenshotTest {
             app = recipeBox,
             condition = ThirdPartyCondition.Ready,
             shareClientName = false,
-            settingsActivity = "com.example.recipebox.SettingsActivity"
+            settingsActivity = "com.example.recipebox.SettingsActivity",
+            // Recipe Box declares a 2 MB limit; the detail shows its own cap.
+            responseLimitBytes = 2 * MB
         ),
         authorizedClients = clients,
-        health = IntegrationHealthState(listOf(HealthWarning.SLOW), slowStats())
+        health = IntegrationHealthState(listOf(HealthWarning.SLOW), slowStats()),
+        healthNowMs = NOW
     )
 
     private fun healthLarge() = IntegrationManageState(
@@ -269,7 +278,8 @@ class IntegrationHealthScreenshotTest {
         status = IntegrationStatus.ACTIVE,
         integrationId = "health",
         authorizedClients = clients,
-        health = IntegrationHealthState(listOf(HealthWarning.LARGE_RESPONSES), largeStats())
+        health = IntegrationHealthState(listOf(HealthWarning.LARGE_RESPONSES), largeStats()),
+        healthNowMs = NOW
     )
 
     private fun notificationsCantSave() = IntegrationManageState(

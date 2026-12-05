@@ -68,4 +68,15 @@ class IntegrationHealthRepositoryTest {
         cantSave.value = false
         assertNull(repo.states.first()[NOTIFICATIONS_INTEGRATION_ID])
     }
+
+    @Test
+    fun `the capture warning is off when its switch is off (pending owner approval)`() =
+        runBlocking {
+            val repo = IntegrationHealthRepository(
+                IntegrationHealthMonitor(),
+                MutableStateFlow(true),
+                showCaptureWarning = false
+            )
+            assertNull(repo.states.first()[NOTIFICATIONS_INTEGRATION_ID])
+        }
 }

@@ -456,7 +456,7 @@
     <string name="health_error_message">%1$s: \"%2$s\"</string>
     <string name="health_on_this_phone">These numbers stay on this phone.</string>
     <string name="audit_cut_off_timeout">Cut off: ran past %1$s, AI got an error</string>
-    <string name="audit_cut_off_too_large">Cut off: response over %1$s, AI got an error</string>
+    <string name="audit_cut_off_too_large">Cut off: response too large, AI got an error</string>
     <string name="health_debug_title">Integration health</string>
     <string name="health_debug_subtitle">Every integration\'s numbers over its last 20 calls</string>
     <string name="health_debug_empty">No calls yet since Rouse Context started.</string>

@@ -13,6 +13,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -204,12 +205,18 @@ internal class DismissNotificationTool(
  * silent. The first block stays the JSON array of records.
  *
  * Rows that fail to decrypt are skipped (#847): never matched on ciphertext.
+ *
+ * The scan also stops at [deadlineMs] (#844), well inside the 30 s hard cap
+ * every tool call has: the matches found so far come back with the same
+ * `truncated` notice, rather than the whole call being cut off as an error.
  */
 internal class SearchNotificationHistoryTool(
     private val dao: NotificationDao,
     private val fieldEncryptor: FieldEncryptor?,
     private val scanCap: Int = DEFAULT_SCAN_CAP,
-    private val pageSize: Int = DEFAULT_PAGE_SIZE
+    private val pageSize: Int = DEFAULT_PAGE_SIZE,
+    private val deadlineMs: Long = DEFAULT_SEARCH_DEADLINE_MS,
+    private val nowMs: () -> Long = { System.nanoTime() / NANOS_PER_MILLI }
 ) : McpTool() {
     override val name = "search_notification_history"
     override val description = "Search notification history by text, package, or time range."
@@ -248,10 +255,10 @@ internal class SearchNotificationHistoryTool(
         val result = buildJsonArray {
             for (match in outcome.matches) add(decryptedToJson(match))
         }
-        val extra = if (outcome.truncated) {
-            listOf(truncationNotice(scanCap))
-        } else {
-            emptyList()
+        val extra = when {
+            outcome.timedOut -> listOf(deadlineNotice(outcome.scanned, deadlineMs))
+            outcome.truncated -> listOf(truncationNotice(scanCap))
+            else -> emptyList()
         }
         return ToolResult.Success(result.toString(), extraContent = extra)
     }
@@ -262,7 +269,12 @@ internal class SearchNotificationHistoryTool(
         val text: String?
     )
 
-    private class MatchOutcome(val matches: List<DecryptedRecord>, val truncated: Boolean)
+    private class MatchOutcome(
+        val matches: List<DecryptedRecord>,
+        val truncated: Boolean,
+        val timedOut: Boolean = false,
+        val scanned: Int = 0
+    )
 
     private class CandidateFilter(
         val sinceMillis: Long,
@@ -281,21 +293,22 @@ internal class SearchNotificationHistoryTool(
      * shows that older candidates exist. That sets [MatchOutcome.truncated]
      * exactly as the single-load version did: fewer than [limit] matches and
      * more than [scanCap] candidates.
+     *
+     * The clock is read before each row; once [deadlineMs] has passed with
+     * more rows to check, the scan stops and reports [MatchOutcome.timedOut].
      */
     private suspend fun scanPages(
         filter: CandidateFilter,
         needle: String,
         limit: Int
     ): MatchOutcome = withContext(Dispatchers.IO) {
-        val matches = mutableListOf<DecryptedRecord>()
-        var scanned = 0
-        var moreBeyondCap = false
+        val scan = Scan(limit, deadline = nowMs() + deadlineMs)
         var beforePostedAt = Long.MAX_VALUE
         var beforeId = Long.MAX_VALUE
         var exhausted = false
-        while (matches.size < limit && !moreBeyondCap && !exhausted) {
+        while (!scan.done && !exhausted) {
             ensureActive()
-            val request = minOf(pageSize, scanCap - scanned + 1)
+            val request = minOf(pageSize, scanCap - scan.scanned + 1)
             val page = dao.searchPage(
                 sinceMillis = filter.sinceMillis,
                 untilMillis = filter.untilMillis,
@@ -305,21 +318,43 @@ internal class SearchNotificationHistoryTool(
                 limit = request
             )
             exhausted = page.size < request
-            val rows = page.iterator()
-            while (matches.size < limit && scanned < scanCap && rows.hasNext()) {
-                ensureActive()
-                scanned++
-                val decrypted = decryptOrNull(rows.next())
-                if (decrypted != null && decrypted.contains(needle)) matches += decrypted
-            }
-            // A row left over once the cap is reached is the one past it.
-            moreBeyondCap = scanned == scanCap && rows.hasNext()
+            scanPage(scan, page.iterator(), needle)
             page.lastOrNull()?.let {
                 beforePostedAt = it.postedAt
                 beforeId = it.id
             }
         }
-        MatchOutcome(matches, truncated = matches.size < limit && moreBeyondCap)
+        MatchOutcome(
+            scan.matches,
+            truncated = scan.timedOut || (scan.matches.size < limit && scan.moreBeyondCap),
+            timedOut = scan.timedOut,
+            scanned = scan.scanned
+        )
+    }
+
+    /** Progress of one text search across its pages. */
+    private class Scan(val limit: Int, val deadline: Long) {
+        val matches = mutableListOf<DecryptedRecord>()
+        var scanned = 0
+        var moreBeyondCap = false
+        var timedOut = false
+        val done: Boolean get() = matches.size >= limit || moreBeyondCap || timedOut
+    }
+
+    /** Decrypts and matches one page's rows, stopping at the limit, cap or deadline. */
+    private suspend fun scanPage(scan: Scan, rows: Iterator<NotificationRecord>, needle: String) {
+        while (scan.matches.size < scan.limit && scan.scanned < scanCap && rows.hasNext()) {
+            currentCoroutineContext().ensureActive()
+            if (nowMs() >= scan.deadline) {
+                scan.timedOut = true
+                return
+            }
+            scan.scanned++
+            val decrypted = decryptOrNull(rows.next())
+            if (decrypted != null && decrypted.contains(needle)) scan.matches += decrypted
+        }
+        // A row left over once the cap is reached is the one past it.
+        scan.moreBeyondCap = scan.scanned == scanCap && rows.hasNext()
     }
 
     /**
@@ -346,6 +381,29 @@ internal class SearchNotificationHistoryTool(
 
         /** Candidate rows read per keyset page during a text search (#897). */
         const val DEFAULT_PAGE_SIZE = 500
+
+        /**
+         * How long a text search may scan before returning what it has
+         * (#844): under the 30 s hard cap, leaving room for the response.
+         */
+        const val DEFAULT_SEARCH_DEADLINE_MS = 20_000L
+
+        private const val NANOS_PER_MILLI = 1_000_000L
+        private const val MS_PER_SECOND = 1_000L
+
+        private fun deadlineNotice(scanned: Int, deadlineMs: Long): String = buildJsonObject {
+            put("truncated", JsonPrimitive(true))
+            put("scanned", JsonPrimitive(scanned))
+            put(
+                "note",
+                JsonPrimitive(
+                    "Text search stopped after ${deadlineMs / MS_PER_SECOND} seconds, having " +
+                        "checked the $scanned most recent notifications matching the other " +
+                        "filters. Older matches may exist; narrow with since, until or " +
+                        "package to search further back."
+                )
+            )
+        }.toString()
 
         private fun truncationNotice(scanCap: Int): String = buildJsonObject {
             put("truncated", JsonPrimitive(true))

@@ -36,6 +36,22 @@ class HealthBudgetsTest {
         assertEquals(10, HealthBudgets.LATENCY_MIN_CALLS)
         assertEquals(1024 * 1024L, HealthBudgets.AVG_RESPONSE_BUDGET_BYTES)
         assertEquals(20, HealthBudgets.ERROR_RATE_BUDGET_PERCENT)
+        assertEquals(10, HealthBudgets.ERROR_RATE_MIN_CALLS)
+    }
+
+    @Test
+    fun `error rate does not trip below 10 calls, however many fail`() {
+        // One bad-argument error in a fresh window must not badge the integration.
+        assertTrue(breaches(listOf(sample(isError = true))).isEmpty())
+        assertTrue(breaches(List(9) { sample(isError = true, capHit = CapHit.TIMEOUT) }).isEmpty())
+    }
+
+    @Test
+    fun `error rate is judged from the 10th call`() {
+        val tenWithThree = List(7) { sample() } + List(3) { sample(isError = true) }
+        assertEquals(setOf(Budget.ERROR_RATE), breaches(tenWithThree))
+        val tenWithTwo = List(8) { sample() } + List(2) { sample(isError = true) }
+        assertTrue(breaches(tenWithTwo).isEmpty())
     }
 
     @Test
