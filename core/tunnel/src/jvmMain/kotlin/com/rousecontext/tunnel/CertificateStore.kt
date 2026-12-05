@@ -99,6 +99,18 @@ interface CertificateStore {
     /** Retrieve the stored integration secrets, or null if not yet assigned. */
     suspend fun getIntegrationSecrets(): Map<String, String>?
 
+    /**
+     * A value that changes whenever the stored integration secrets may have
+     * changed ([storeIntegrationSecrets], [clear]), so a reader can cache what
+     * [getIntegrationSecrets] returned and re-read only when this moves. Read
+     * it BEFORE reading the secrets: a write that lands in between then shows
+     * up as a newer revision on the next call.
+     *
+     * `null` (the default) means the implementation cannot tell, and callers
+     * must not cache. See #895.
+     */
+    fun integrationSecretsRevision(): Long? = null
+
     /** Convenience: look up the secret for a single integration. */
     suspend fun getSecretForIntegration(integration: String): String? =
         getIntegrationSecrets()?.get(integration)
