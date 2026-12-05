@@ -328,7 +328,9 @@ internal class HttpHeaderInjector(
         if (transferEncoding != null) return true
         if (method in BODYLESS_METHODS) return false
         val connection = firstHeaderValue(headers, "connection") ?: return false
-        return connection.split(',').any { it.trim(' ', '\t').equals("close", ignoreCase = true) }
+        // Ktor's ConnectionOptions.parse: tokens split on space and comma
+        // only (a tab is part of a token), each matched case-insensitively.
+        return connection.split(' ', ',').any { it.equals("close", ignoreCase = true) }
     }
 
     /** Ktor's `isTransferEncodingChunked`, failing the connection where Ktor throws. */

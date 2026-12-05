@@ -136,6 +136,38 @@ class HttpHeaderInjectorHeaderSyntaxTest {
     }
 
     @Test
+    fun `close separated by spaces alone is recognised, as Ktor splits on space`() {
+        // Review 6206686365: Ktor's ConnectionOptions.parseSlow splits on ' '
+        // and ',' only, so these are read-to-EOF requests to Ktor.
+        for (value in listOf(
+            "keep-alive close",
+            "foo close",
+            "close foo",
+            "  CLOSE ",
+            "a,, close"
+        )) {
+            rejects("POST /x HTTP/1.1\r\nHost: h\r\nConnection: $value\r\n\r\n")
+        }
+    }
+
+    @Test
+    fun `close separated only by a tab is not close, as in Ktor`() {
+        // A tab is not a separator to Ktor: "keep-alive\tclose" is one unknown
+        // token, so Ktor reads no body and parses the next request.
+        val head = "POST /x HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\tclose"
+        assertEquals(
+            injected(head) + injected("GET /b HTTP/1.1\r\nHost: h"),
+            run("$head\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\n\r\n")
+        )
+    }
+
+    @Test
+    fun `a Connection token that only contains close is not close`() {
+        val head = "POST /x HTTP/1.1\r\nHost: h\r\nConnection: closed, x-close"
+        assertEquals(injected(head), run("$head\r\n\r\n"))
+    }
+
+    @Test
     fun `a non-chunked Transfer-Encoding with no length is rejected`() {
         rejects("POST /x HTTP/1.0\r\nHost: h\r\nTransfer-Encoding: identity\r\n\r\nbody")
         rejects("POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: identity\r\n\r\nbody")
