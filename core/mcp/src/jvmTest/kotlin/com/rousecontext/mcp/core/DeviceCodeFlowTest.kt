@@ -1,5 +1,6 @@
 package com.rousecontext.mcp.core
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
@@ -69,7 +70,7 @@ class DeviceCodeFlowTest {
     }
 
     @Test
-    fun `poll before approval returns authorization pending`() {
+    fun `poll before approval returns authorization pending`() = runBlocking {
         val manager = DeviceCodeManager()
         val auth = manager.authorize("health")
 
@@ -78,7 +79,7 @@ class DeviceCodeFlowTest {
     }
 
     @Test
-    fun `poll after approval returns access token`() {
+    fun `poll after approval returns access token`() = runBlocking {
         val tokenStore = InMemoryTokenStore()
         val manager = DeviceCodeManager(tokenStore = tokenStore)
         val auth = manager.authorize("health")
@@ -92,7 +93,7 @@ class DeviceCodeFlowTest {
     }
 
     @Test
-    fun `poll after denial returns access denied`() {
+    fun `poll after denial returns access denied`() = runBlocking {
         val manager = DeviceCodeManager()
         val auth = manager.authorize("health")
 
@@ -103,7 +104,7 @@ class DeviceCodeFlowTest {
     }
 
     @Test
-    fun `poll after expiry returns expired token`() {
+    fun `poll after expiry returns expired token`() = runBlocking {
         val clock = FakeClock()
         val manager = DeviceCodeManager(clock = clock)
         val auth = manager.authorize("health")
@@ -116,7 +117,7 @@ class DeviceCodeFlowTest {
     }
 
     @Test
-    fun `multiple concurrent codes tracked independently`() {
+    fun `multiple concurrent codes tracked independently`() = runBlocking {
         val manager = DeviceCodeManager()
         val auth1 = manager.authorize("health")
         val auth2 = manager.authorize("health")
@@ -136,7 +137,7 @@ class DeviceCodeFlowTest {
     }
 
     @Test
-    fun `poll with invalid device code returns error`() {
+    fun `poll with invalid device code returns error`() = runBlocking {
         val manager = DeviceCodeManager()
 
         val result = manager.poll("nonexistent-device-code")
@@ -144,7 +145,7 @@ class DeviceCodeFlowTest {
     }
 
     @Test
-    fun `device codes across different integrations are independent`() {
+    fun `device codes across different integrations are independent`() = runBlocking {
         val manager = DeviceCodeManager()
         val healthAuth = manager.authorize("health")
         val notifAuth = manager.authorize("notifications")
