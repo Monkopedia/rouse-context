@@ -225,15 +225,18 @@ class SessionHandler(
      * read from the handshake. Any copy the client sent is stripped by the
      * injector first.
      *
-     * No SNI, or one that is not a plain DNS name (which also keeps CR/LF out
-     * of the header block), means no SNI header, and the routing layer fails
-     * closed on its absence.
+     * The SNI header is always sent (#895). With no SNI, or one that is not a
+     * plain DNS name (which also keeps CR/LF out of the header block), its
+     * value is empty, and the routing layer treats empty as missing and fails
+     * closed. Were it omitted instead, a client copy that ever slipped past
+     * the stripper would be the only value and would be believed; sent
+     * empty, such a copy is a second value and is refused.
      */
     private fun trustedHeaderLines(internalToken: String, sniHostName: String?): List<String> {
-        val sni = sniHostName?.takeIf { SNI_HOST_NAME.matches(it) }
-        return listOfNotNull(
+        val sni = sniHostName?.takeIf { SNI_HOST_NAME.matches(it) }.orEmpty()
+        return listOf(
             "$INTERNAL_TOKEN_HEADER: $internalToken",
-            sni?.let { "$INTERNAL_SNI_HEADER: $it" }
+            "$INTERNAL_SNI_HEADER: $sni"
         )
     }
 
@@ -293,9 +296,11 @@ class SessionHandler(
      *    stream, so one bad session still cannot take the tunnel down -- is how
      *    the defect becomes observable.
      *
-     *  - [HttpFramingLimitExceededException] means the peer sent a header block
-     *    or chunk-size line larger than [HttpHeaderInjector] will buffer, so the
-     *    injector aborted and is terminally failed. A session whose request
+     *  - [HttpFramingException] means the peer sent framing [HttpHeaderInjector]
+     *    will not forward: a header block or chunk-size line larger than it
+     *    will buffer ([HttpFramingLimitExceededException]), or framing the
+     *    local Ktor server might split differently, such as a bare LF (#895).
+     *    The injector aborted and is terminally failed. A session whose request
      *    direction has quietly stopped is worse than a closed one, so this ends
      *    the whole session. It is an [java.io.IOException] on purpose:
      *    `classifyTunnelFailure` files it as `PeerOrTransport` -- INFO, rate
@@ -303,7 +308,7 @@ class SessionHandler(
      *    would be a spam channel.
      */
     private fun mustEndSession(e: Exception): Boolean =
-        e is TunnelError.UnhandledTlsState || e is HttpFramingLimitExceededException
+        e is TunnelError.UnhandledTlsState || e is HttpFramingException
 
     /**
      * Copies bytes from [from] into [tlsSession] until EOF or error.

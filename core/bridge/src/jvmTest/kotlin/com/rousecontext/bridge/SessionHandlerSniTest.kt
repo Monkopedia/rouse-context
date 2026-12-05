@@ -192,6 +192,99 @@ class SessionHandlerSniTest {
         coroutineContext.cancelChildren()
     }
 
+    /**
+     * A stand-in for the local MCP server that answers each connection with
+     * the raw header block it received, so a test can see exactly what the
+     * bridge forwarded.
+     */
+    private class HeaderEchoFactory : McpSessionFactory {
+        override suspend fun create(): McpSessionHandle {
+            val server = java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())
+            val thread = Thread {
+                runCatching {
+                    server.accept().use { socket ->
+                        val received = StringBuilder()
+                        val input = socket.getInputStream()
+                        while (!received.endsWith("\r\n\r\n")) {
+                            val b = input.read()
+                            if (b == -1) break
+                            received.append(b.toChar())
+                        }
+                        val body = received.toString().toByteArray(Charsets.ISO_8859_1)
+                        socket.getOutputStream().apply {
+                            write(
+                                (
+                                    "HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\n" +
+                                        "Connection: close\r\n\r\n"
+                                    ).toByteArray(Charsets.ISO_8859_1)
+                            )
+                            write(body)
+                            flush()
+                        }
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+            return McpSessionHandle(
+                port = server.localPort,
+                internalToken = "echo-token",
+                stop = {
+                    server.close()
+                    thread.interrupt()
+                }
+            )
+        }
+    }
+
+    private suspend fun CoroutineScope.forwardedHeaders(sni: String?): String {
+        val certs = TestCertHelper()
+        val (serverStream, clientStream) = createMuxPipe(1u)
+        launch(Dispatchers.IO) {
+            SessionHandler(certProvider = certs, mcpSessionFactory = HeaderEchoFactory())
+                .handleStream(serverStream)
+        }
+        val serverNames: List<SNIServerName> =
+            if (sni != null) listOf(SNIHostName(sni)) else emptyList()
+        val clientIo = CompletableDeferred<Pair<InputStream, OutputStream>>()
+        launch(Dispatchers.IO) {
+            clientIo.complete(tlsClientHandshake(certs, clientStream, serverNames))
+        }
+        val (input, output) = withTimeout(IO_TIMEOUT_MS) { clientIo.await() }
+        return withTimeout(IO_TIMEOUT_MS) {
+            withContext(Dispatchers.IO) {
+                output.write(
+                    "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+                        .toByteArray(Charsets.ISO_8859_1)
+                )
+                output.flush()
+                readResponse(input).body
+            }
+        }
+    }
+
+    private fun sniValues(headers: String): List<String> = headers.split("\r\n")
+        .filter { it.substringBefore(':').equals("X-Internal-Sni", ignoreCase = true) }
+        .map { it.substringAfter(':').trim() }
+
+    @Test
+    fun `the bridge sends the handshake SNI header`() = runBlocking {
+        val headers = forwardedHeaders(sni = HEALTH_HOST)
+
+        assertEquals(listOf(HEALTH_HOST), sniValues(headers), headers)
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun `the bridge sends an empty SNI header when the handshake carried none`() = runBlocking {
+        // #895: always present, so a client copy can never be the only value.
+        val headers = forwardedHeaders(sni = null)
+
+        assertEquals(listOf(""), sniValues(headers), headers)
+        coroutineContext.cancelChildren()
+    }
+
     private data class Response(val status: Int, val body: String)
 
     /** Reads one `Connection: close` response to EOF. */

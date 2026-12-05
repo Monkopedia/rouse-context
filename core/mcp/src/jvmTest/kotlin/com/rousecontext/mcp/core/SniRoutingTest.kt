@@ -161,6 +161,29 @@ class SniRoutingTest {
     }
 
     @Test
+    fun `an empty bridge SNI plus a client-supplied one fails closed`() = testApplication {
+        // #895: the bridge always sends the header, empty without an SNI, so a
+        // client copy that slipped past the stripper is a second value and
+        // can never stand in for the missing one.
+        installRouting()
+
+        val emptyFirst = protectedResource(sni = "", host = HEALTH_HOST, HEALTH_HOST)
+        val clientFirst = protectedResource(sni = HEALTH_HOST, host = HEALTH_HOST, "")
+
+        assertEquals(MISDIRECTED_REQUEST, emptyFirst.status)
+        assertEquals(MISDIRECTED_REQUEST, clientFirst.status)
+    }
+
+    @Test
+    fun `whitespace-only SNI fails closed`() = testApplication {
+        installRouting()
+
+        val response = protectedResource(sni = " ", host = HEALTH_HOST)
+
+        assertEquals(MISDIRECTED_REQUEST, response.status)
+    }
+
+    @Test
     fun `more than one SNI value fails closed`() = testApplication {
         installRouting()
 
