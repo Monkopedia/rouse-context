@@ -23,7 +23,9 @@ package com.rousecontext.bridge
  * Header lines must end in strict CRLF. Ktor CIO also accepts a bare LF;
  * the injector rejects one instead (and a bare CR), ending the connection,
  * because a header block the two split differently could carry a header the
- * stripper never saw (#895). See [HttpFramingException].
+ * stripper never saw (#895). For the same reason every header name must be
+ * RFC 9110 token characters directly followed by the colon, and a request
+ * whose body Ktor would read to EOF is refused. See [HttpFramingException].
  *
  * Framing limits (see [HttpFramingLimitExceededException]): because nothing is
  * emitted downstream until the header terminator arrives, the local Ktor
@@ -166,7 +168,11 @@ internal class HttpHeaderInjector(
                 failFraming("bare CR in an HTTP header line")
             }
             when {
-                line.isNotEmpty() -> headerLineStart = headerBuf.length
+                line.isNotEmpty() -> {
+                    // The first line is the request line; every later one a header.
+                    if (headerLineStart != 0) requireTokenHeaderName(line)
+                    headerLineStart = headerBuf.length
+                }
                 headerLineStart == 0 -> {
                     // An empty line before any request line: Ktor skips it.
                     emit(CRLF, 0, CRLF.size)
@@ -231,26 +237,33 @@ internal class HttpHeaderInjector(
     }
 
     /**
+     * Ends the connection unless [line] is `name:value` with a [name] of RFC
+     * 9110 token characters only, the colon directly after it (#895).
+     *
+     * Ktor CIO decodes header lines as UTF-8 and keeps any character that is
+     * not a delimiter in a name, so a lone 0xA0 byte (U+FFFD to Ktor, U+00A0
+     * to a Latin-1 reader that trims Unicode whitespace) makes a name the two
+     * would read differently. On token names they agree exactly. Whitespace
+     * before the colon and obs-fold lines, both of which Ktor also refuses,
+     * fail here too, so no reserved header can hide behind either.
+     */
+    private fun requireTokenHeaderName(line: String) {
+        val colon = line.indexOf(':')
+        if (colon <= 0) failFraming("HTTP header line with no name or no colon")
+        for (j in 0 until colon) {
+            if (!isTokenChar(line[j])) failFraming("non-token character in an HTTP header name")
+        }
+    }
+
+    /**
      * Emits one header block: the request line, every header line not named
      * in [stripped], the trusted header lines, then the blank line. Framing is
      * then read from the headers as emitted, which are the ones Ktor sees.
-     *
-     * A header is dropped when its name, trimmed and case-folded, is reserved
-     * -- whatever surrounds it, so dropping never depends on fold handling.
-     * An obs-fold continuation (leading space or tab) of a dropped header is
-     * dropped with it, so it cannot fold onto the line before. (Ktor rejects
-     * folding outright; this only keeps a folded copy from reaching it.)
+     * Every header name here has already passed [requireTokenHeaderName], so
+     * matching is an exact case-insensitive comparison.
      */
     private fun emitBlock(lines: List<String>, emit: (ByteArray, Int, Int) -> Unit) {
-        val kept = ArrayList<String>(lines.size)
-        var droppingFold = false
-        for (index in 1 until lines.size) {
-            val line = lines[index]
-            val isContinuation = line.startsWith(' ') || line.startsWith('\t')
-            val drop = headerName(line) in stripped || (isContinuation && droppingFold)
-            if (!isContinuation) droppingFold = drop
-            if (!drop) kept.add(line)
-        }
+        val kept = lines.subList(1, lines.size).filter { headerName(it) !in stripped }
         val block = buildString {
             append(lines[0]).append("\r\n")
             for (line in kept) append(line).append("\r\n")
@@ -258,17 +271,25 @@ internal class HttpHeaderInjector(
         emit(block, 0, block.size)
         emit(injectedBytes, 0, injectedBytes.size)
         emit(CRLF, 0, CRLF.size)
-        transitionAfterHeaders(kept)
+        transitionAfterHeaders(lines[0].substringBefore(' '), kept)
     }
 
     /**
      * Chooses the body framing from [headers] (the header lines as emitted,
-     * which are the ones Ktor reads) the way Ktor CIO 3.4.2's `parseHttpBody`
-     * does: the first `Transfer-Encoding` wins if it is chunked, otherwise the
-     * first `Content-Length`, otherwise no body. Values Ktor would refuse are
-     * refused here too, so the two never frame a body differently.
+     * which are the ones Ktor reads) the way Ktor CIO 3.4.2's `expectHttpBody`
+     * and `parseHttpBody` do: the first `Transfer-Encoding` wins if it is
+     * chunked, otherwise the first `Content-Length`, otherwise no body. Values
+     * Ktor would refuse are refused here too, so the two never frame a body
+     * differently.
+     *
+     * One Ktor branch is refused rather than mirrored: with no length and no
+     * chunked coding, Ktor reads the body to EOF when the request carries a
+     * non-chunked coding, or `Connection: close` on a method other than GET,
+     * HEAD or OPTIONS. Forwarding that unexamined would put later bytes past
+     * the stripper; injecting into it would write the trusted headers into the
+     * handler's body. No HTTP/1.1 client needs it.
      */
-    private fun transitionAfterHeaders(headers: List<String>) {
+    private fun transitionAfterHeaders(method: String, headers: List<String>) {
         val transferEncoding = firstHeaderValue(headers, "transfer-encoding")
         if (transferEncoding != null && isTransferEncodingChunked(transferEncoding)) {
             state = State.CHUNK_SIZE
@@ -284,6 +305,9 @@ internal class HttpHeaderInjector(
                 ?.toLong()
                 ?: failFraming("unusable Content-Length in an HTTP request")
         }
+        if (contentLength == null && readsBodyToEof(method, transferEncoding, headers)) {
+            failFraming("HTTP request body delimited only by connection close")
+        }
         if (contentLength != null && contentLength > 0) {
             state = State.BODY_FIXED
             bodyRemaining = contentLength
@@ -293,13 +317,27 @@ internal class HttpHeaderInjector(
         }
     }
 
+    /** Whether Ktor would read this length-less, non-chunked request's body to EOF. */
+    private fun readsBodyToEof(
+        method: String,
+        transferEncoding: String?,
+        headers: List<String>
+    ): Boolean {
+        // A non-chunked coding with no length: Ktor expects a body and either
+        // reads to EOF or fails the request. Refused either way.
+        if (transferEncoding != null) return true
+        if (method in BODYLESS_METHODS) return false
+        val connection = firstHeaderValue(headers, "connection") ?: return false
+        return connection.split(',').any { it.trim(' ', '\t').equals("close", ignoreCase = true) }
+    }
+
     /** Ktor's `isTransferEncodingChunked`, failing the connection where Ktor throws. */
     private fun isTransferEncodingChunked(value: String): Boolean {
         if (value.equals("chunked", ignoreCase = true)) return true
         if (value.equals("identity", ignoreCase = true)) return false
         var chunked = false
         for (token in value.split(',')) {
-            when (token.trim().lowercase()) {
+            when (token.trim(' ', '\t').lowercase()) {
                 "chunked" -> {
                     if (chunked) failFraming("double-chunked Transfer-Encoding")
                     chunked = true
@@ -496,17 +534,29 @@ internal class HttpHeaderInjector(
         private const val FAILED_STATE_MESSAGE =
             "HTTP framing already rejected on this connection"
 
-        /** A header line's name, trimmed and lower-cased; `""` if it has no colon. */
-        private fun headerName(line: String): String {
-            val colon = line.indexOf(':')
-            return if (colon < 0) "" else line.substring(0, colon).trim().lowercase()
-        }
+        /** Methods for which Ktor's `expectHttpBody` never reads a length-less body. */
+        private val BODYLESS_METHODS = setOf("GET", "HEAD", "OPTIONS")
+
+        /** RFC 9110 `tchar`, the only characters allowed in a header name. */
+        private const val TOKEN_PUNCTUATION = "!#$%&'*+-.^_`|~"
+
+        private fun isTokenChar(c: Char): Boolean =
+            c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c in TOKEN_PUNCTUATION
+
+        /**
+         * A validated header line's name, lower-cased and untrimmed: only
+         * token characters precede the colon, so there is nothing to trim.
+         */
+        private fun headerName(line: String): String = line.substringBefore(':', "").lowercase()
 
         /**
          * The value of the first header named [lowerName] (as Ktor's
-         * `headers[name]` returns it), trimmed; `null` if there is none.
+         * `headers[name]` returns it), trimmed of spaces and tabs only (U+00A0 is
+         * not whitespace to Ktor's decoder); `null` if there is none.
          */
         private fun firstHeaderValue(headers: List<String>, lowerName: String): String? =
-            headers.firstOrNull { headerName(it) == lowerName }?.substringAfter(':')?.trim()
+            headers.firstOrNull { headerName(it) == lowerName }
+                ?.substringAfter(':')
+                ?.trim(' ', '\t')
     }
 }

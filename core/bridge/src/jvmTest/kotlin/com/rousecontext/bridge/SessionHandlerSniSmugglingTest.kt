@@ -232,6 +232,38 @@ class SessionHandlerSniSmugglingTest {
             coroutineContext.cancelChildren()
         }
 
+    // -- Variant E: a framing header name Ktor reads differently (review 6204555500). --
+    //
+    // Ktor decodes a lone 0xA0 as U+FFFD and keeps it in the name, so
+    // `Content-Length\xA0` frames no body for Ktor; Kotlin's trim() strips
+    // U+00A0, so the old injector framed 99 bytes and forwarded the next
+    // request unexamined.
+
+    private fun nbspFramingHeader(name: String, value: String, clientHost: String): String =
+        "GET $PROTECTED_RESOURCE HTTP/1.1\r\nHost: $clientHost\r\n$name\u00A0: $value\r\n\r\n" +
+            "GET $PROTECTED_RESOURCE HTTP/1.1\r\nHost: $clientHost\r\n" +
+            "X-Internal-Sni: $clientHost\r\nConnection: close\r\n\r\n"
+
+    @Test
+    fun `E - a 0xA0-suffixed framing header name never desyncs, with or without SNI`() =
+        runBlocking {
+            for ((name, value) in listOf(
+                "Content-Length" to "99",
+                "Transfer-Encoding" to "chunked"
+            )) {
+                for (sni in listOf(HEALTH_HOST, null)) {
+                    val clientHost = if (sni == null) HEALTH_HOST else EVIL_HOST
+                    val out = send(sni, nbspFramingHeader(name, value, clientHost))
+                    val variant = "E/$name/${if (sni == null) "no-SNI" else "with-SNI"}"
+                    assertNotRoutedBy(out, clientHost, variant)
+                    // Before the fix, Ktor answered a second request the
+                    // injector had forwarded as body: [200, 403] / [421, 403].
+                    assertTrue(statuses(out).size <= 1, "$variant: ${statuses(out)}\n$out")
+                }
+            }
+            coroutineContext.cancelChildren()
+        }
+
     // -- Keep-alive: pipelined chunked bodies, then plain requests (#895). --
 
     private fun chunked(

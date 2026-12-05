@@ -88,16 +88,30 @@ class HttpHeaderInjectorStripTest {
     }
 
     @Test
-    fun `stripping ignores case and whitespace around the name`() {
+    fun `stripping ignores case`() {
         val out = run(
             injector(),
-            "GET / HTTP/1.1\r\nx-internal-sni:evil\r\n X-INTERNAL-SNI : evil2\r\n" +
+            "GET / HTTP/1.1\r\nx-internal-sni:evil\r\nX-INTERNAL-SNI: evil2\r\n" +
                 "x-internal-token: forged\r\nHost: h\r\n\r\n"
         )
 
         assertFalse(out.contains("evil"), out)
         assertFalse(out.contains("forged"), out)
         assertEquals(listOf("real-token"), headerValues(out, "X-Internal-Token"))
+    }
+
+    @Test
+    fun `whitespace around a reserved name ends the connection before it is forwarded`() {
+        // Ktor refuses a header name with whitespace in or around it, and the
+        // injector refuses it first (#895 review 6204555500), so no spelling
+        // of a reserved name can be read one way here and another by Ktor.
+        val out = rejected(
+            "GET / HTTP/1.1\r\nx-internal-sni:evil\r\n X-INTERNAL-SNI : evil2\r\n" +
+                "x-internal-token: forged\r\nHost: h\r\n\r\n"
+        )
+
+        assertFalse(out.contains("evil"), out)
+        assertFalse(out.contains("forged"), out)
     }
 
     @Test
@@ -116,14 +130,11 @@ class HttpHeaderInjectorStripTest {
     }
 
     @Test
-    fun `a folded continuation of a dropped header is dropped with it`() {
-        val out = run(
-            injector(),
-            "GET / HTTP/1.1\r\nX-Internal-Sni: a\r\n\tevil\r\nHost: h\r\n\r\n"
-        )
+    fun `a folded continuation of a reserved header is never forwarded`() {
+        // Ktor refuses obs-fold; the injector ends the connection on it.
+        val out = rejected("GET / HTTP/1.1\r\nX-Internal-Sni: a\r\n\tevil\r\nHost: h\r\n\r\n")
 
         assertFalse(out.contains("evil"), out)
-        assertTrue(out.contains("Host: h\r\n"), out)
     }
 
     @Test
@@ -182,31 +193,33 @@ class HttpHeaderInjectorStripTest {
     }
 
     @Test
-    fun `a reserved name with a leading space is dropped by name, not as a fold`() {
+    fun `a reserved name with a leading space is never forwarded`() {
         // First header after the request line: there is no header before it
-        // to fold onto, so only the name match can drop it.
-        val out = run(injector(), "GET / HTTP/1.1\r\n X-Internal-Sni: evil\r\nHost: h\r\n\r\n")
+        // to fold onto, so no fold logic is involved.
+        val out = rejected("GET / HTTP/1.1\r\n X-Internal-Sni: evil\r\nHost: h\r\n\r\n")
 
-        assertOnlyTrusted(out)
-        assertTrue(out.contains("Host: h\r\n"), out)
+        assertFalse(out.contains("evil"), out)
     }
 
     @Test
-    fun `a reserved name with a leading space after a kept header is dropped`() {
-        // Fold logic would keep this as a continuation of Host.
-        val out = run(injector(), "GET / HTTP/1.1\r\nHost: h\r\n\tX-Internal-Token: forged\r\n\r\n")
+    fun `a reserved name with a leading tab after a kept header is never forwarded`() {
+        // Fold logic would have kept this as a continuation of Host.
+        val out = rejected("GET / HTTP/1.1\r\nHost: h\r\n\tX-Internal-Token: forged\r\n\r\n")
 
-        assertOnlyTrusted(out)
+        assertFalse(out.contains("forged"), out)
     }
 
     @Test
-    fun `a reserved name with space before the colon is dropped`() {
-        val out = run(
-            injector(),
-            "GET / HTTP/1.1\r\nHost: h\r\nX-Internal-Sni : evil\r\nX-Internal-Token\t: forged\r\n\r\n"
-        )
+    fun `a reserved name with whitespace before the colon is never forwarded`() {
+        for (line in listOf(
+            "X-Internal-Sni : evil",
+            "X-Internal-Token\t: forged",
+            "X-Internal-Sni\u00A0: evil"
+        )) {
+            val out = rejected("GET / HTTP/1.1\r\nHost: h\r\n$line\r\n\r\n")
 
-        assertOnlyTrusted(out)
+            assertFalse(out.contains("evil") || out.contains("forged"), out)
+        }
     }
 
     @Test
