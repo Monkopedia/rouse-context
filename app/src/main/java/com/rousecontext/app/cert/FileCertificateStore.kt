@@ -17,6 +17,7 @@ import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -178,9 +179,23 @@ class FileCertificateStore(private val context: Context) :
 
     override suspend fun isOnboardingComplete(): Boolean = onboardingCompleteFile.exists()
 
+    /**
+     * Bumped after every change to the secrets files, so cached readers
+     * (the SNI policy, #895) re-read. This store is a process-wide singleton
+     * and the only writer of those files, so its own writes are every change.
+     */
+    private val secretsRevision = AtomicLong()
+
+    override fun integrationSecretsRevision(): Long = secretsRevision.get()
+
     override suspend fun storeIntegrationSecrets(secrets: Map<String, String>) {
         val json = JsonObject(secrets.mapValues { (_, v) -> JsonPrimitive(v) })
-        atomicWrite(integrationSecretsFile, json.toString())
+        try {
+            atomicWrite(integrationSecretsFile, json.toString())
+        } finally {
+            // Even a failed write may have replaced the file.
+            secretsRevision.incrementAndGet()
+        }
     }
 
     override suspend fun getIntegrationSecrets(): Map<String, String>? {
@@ -280,6 +295,7 @@ class FileCertificateStore(private val context: Context) :
         onboardingCompleteFile.delete()
         integrationSecretsFile.delete()
         legacySecretPrefixFile.delete()
+        secretsRevision.incrementAndGet()
         // Full reset: drop the hardware-backed device identity too. This is ONLY
         // appropriate on a full wipe (user factory-resets or explicitly
         // reregisters) -- cert rollback uses clearCertificates(), which keeps

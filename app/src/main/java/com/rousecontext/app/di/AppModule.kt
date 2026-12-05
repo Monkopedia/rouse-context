@@ -27,6 +27,7 @@ import com.rousecontext.app.registry.IntegrationProviderRegistry
 import com.rousecontext.app.registry.NotificationIntegration
 import com.rousecontext.app.registry.OutreachIntegration
 import com.rousecontext.app.registry.UsageIntegration
+import com.rousecontext.app.session.CachingSniPolicy
 import com.rousecontext.app.session.CertStoreTlsCertProvider
 import com.rousecontext.app.session.SharedMcpSessionFactory
 import com.rousecontext.app.state.AppStatePreferences
@@ -84,7 +85,6 @@ import com.rousecontext.integrations.notifications.NotificationKeyHasher
 import com.rousecontext.mcp.core.AuditListener
 import com.rousecontext.mcp.core.McpSession
 import com.rousecontext.mcp.core.ProviderRegistry
-import com.rousecontext.mcp.core.SniPolicy
 import com.rousecontext.mcp.core.TokenStore
 import com.rousecontext.mcp.core.UnknownClientLabeler
 import com.rousecontext.notifications.AndroidSecurityCheckNotifier
@@ -646,10 +646,9 @@ val appModule = module {
             // Route by the TLS SNI the client connected with and check its
             // secret label against the stored one, never by the client-chosen
             // Host header. See #812.
-            sniPolicy = run {
-                val certStore: CertificateStore = get()
-                SniPolicy { integration -> certStore.getSecretForIntegration(integration) }
-            },
+            // Caches the parsed secrets file, re-reading it when the store's
+            // secrets change (#895).
+            sniPolicy = CachingSniPolicy(get<CertificateStore>()),
             unknownClientLabeler = get(),
             securityAlertCheck = run {
                 // Issue #419 finding #1: wrap the combined alert flow in a
