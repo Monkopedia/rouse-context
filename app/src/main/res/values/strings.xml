@@ -413,4 +413,52 @@
     <string name="third_party_approval_note">Approving lets this AI client use %1$s, a separate app that is not part of Rouse Context.</string>
     <string name="third_party_audit_tool_description">Tool description</string>
     <string name="third_party_notification_body">%1$s · Third-party, %2$s</string>
+
+    <!-- Integration health (#844): Misbehaving badge, Manage details, audit cut-off -->
+    <string name="health_misbehaving">Misbehaving</string>
+    <string name="health_note_slow">Slow</string>
+    <string name="health_note_large_responses">Large responses</string>
+    <string name="health_note_errors">Errors</string>
+    <string name="health_note_cant_save_history">Can\'t save history</string>
+    <string name="health_headline_slow">Slow: 1 in 20 calls takes %1$s or longer</string>
+    <string name="health_headline_large_responses">Large responses: %1$s on average</string>
+    <string name="health_headline_errors">Errors: %1$d of %2$d calls failed or timed out</string>
+    <string name="health_headline_cant_save_history">Can\'t save notification history on this device</string>
+    <string name="health_explain_slow">Budget: 95%% of calls should finish within %1$s.</string>
+    <string name="health_explain_large_responses">Budget: responses should average under %1$s.</string>
+    <string name="health_explain_errors">Budget: no more than %1$d%% of calls should fail or time out.</string>
+    <string name="health_explain_cant_save_history">Rouse Context can\'t encrypt notifications with this phone\'s secure key storage, so new notifications aren\'t being saved to history.</string>
+    <string name="health_explain_builtin">This is a built-in integration, so this is our bug.</string>
+    <string name="health_explain_not_blocked">Nothing is blocked.</string>
+    <string name="health_explain_not_blocked_timeout">Nothing is blocked; a call that runs past %1$s is cut off and the AI gets an error.</string>
+    <plurals name="health_behavior_header">
+        <item quantity="one">Behavior · last call</item>
+        <item quantity="other">Behavior · last %1$d calls</item>
+    </plurals>
+    <string name="health_column_now">Now</string>
+    <string name="health_column_budget">Budget</string>
+    <string name="health_row_p95">Latency (p95)</string>
+    <string name="health_row_p50_max">Latency (p50 / max)</string>
+    <string name="health_row_avg_response">Avg response</string>
+    <string name="health_row_largest_response">Largest response</string>
+    <string name="health_row_errors">Errors + timeouts</string>
+    <string name="health_row_app_crashes">App crashes</string>
+    <string name="health_value_pair">%1$s / %2$s</string>
+    <string name="health_value_errors_of">%1$d of %2$d</string>
+    <string name="health_value_errors_of_percent">%1$d of %2$d (%3$d%%)</string>
+    <string name="health_budget_cap">%1$s cap</string>
+    <string name="health_budget_none">—</string>
+    <string name="health_budget_percent">%1$d%%</string>
+    <string name="health_last_errors">Last errors</string>
+    <string name="health_no_errors">No errors in the last %1$d calls.</string>
+    <string name="health_error_timed_out">%1$s: timed out after %2$s (cut off)</string>
+    <string name="health_error_too_large">%1$s: response over the %2$s cap (cut off)</string>
+    <string name="health_error_message">%1$s: \"%2$s\"</string>
+    <string name="health_on_this_phone">These numbers stay on this phone.</string>
+    <string name="audit_cut_off_timeout">Cut off: ran past %1$s, AI got an error</string>
+    <string name="audit_cut_off_too_large">Cut off: response over %1$s, AI got an error</string>
+    <string name="health_debug_title">Integration health</string>
+    <string name="health_debug_subtitle">Every integration\'s numbers over its last 20 calls</string>
+    <string name="health_debug_empty">No calls yet since Rouse Context started.</string>
+    <string name="health_debug_open">Open</string>
 </resources>

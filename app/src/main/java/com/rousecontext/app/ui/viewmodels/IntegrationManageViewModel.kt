@@ -6,6 +6,7 @@ import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.api.McpIntegration
 import com.rousecontext.api.deriveIntegrationState
 import com.rousecontext.app.McpUrlProvider
+import com.rousecontext.app.health.IntegrationHealthState
 import com.rousecontext.app.thirdparty.ThirdPartyDirectory
 import com.rousecontext.app.thirdparty.auditLabel
 import com.rousecontext.app.ui.format.DisplayDateFormat
@@ -55,8 +56,12 @@ class IntegrationManageViewModel(
      */
     private val fieldEncryptor: FieldEncryptor? = null,
     /** Third-party providers (#851) share this page with built-ins. */
-    private val thirdParty: ThirdPartyDirectory = ThirdPartyDirectory.None
+    private val thirdParty: ThirdPartyDirectory = ThirdPartyDirectory.None,
+    /** Integration health by id (#844): the misbehaving details. */
+    integrationHealth: Flow<Map<String, IntegrationHealthState>> = flowOf(emptyMap())
 ) : ViewModel() {
+
+    private val healthFlow = integrationHealth.onStart { emit(emptyMap()) }
 
     private val integrationId = MutableStateFlow("")
 
@@ -90,8 +95,8 @@ class IntegrationManageViewModel(
         )
         val changes = stateStore.observeChanges().onStart { emit(Unit) }
 
-        return combine(tokens, audit, changes) { tokenList, auditEntries, _ ->
-            buildState(id, integration, tokenList, auditEntries)
+        return combine(tokens, audit, changes, healthFlow) { tokenList, auditEntries, _, health ->
+            buildState(id, integration, tokenList, auditEntries).copy(health = health[id])
         }
     }
 
@@ -103,7 +108,7 @@ class IntegrationManageViewModel(
             provider = id
         )
         val changes = thirdParty.changes.onStart { emit(Unit) }
-        return combine(tokens, audit, changes) { tokenList, auditEntries, _ ->
+        return combine(tokens, audit, changes, healthFlow) { tokenList, auditEntries, _, health ->
             val provider = thirdParty.provider(id) ?: return@combine IntegrationManageState(
                 integrationName = "",
                 integrationId = id
@@ -119,7 +124,8 @@ class IntegrationManageViewModel(
                 recentActivity = recentFrom(auditEntries),
                 authorizedClients = clientsFrom(tokenList),
                 integrationId = id,
-                thirdParty = provider
+                thirdParty = provider,
+                health = health[id]
             )
         }
     }

@@ -97,7 +97,8 @@ class AuditMigrationTest {
             .addMigrations(
                 AuditDatabase.MIGRATION_1_2,
                 AuditDatabase.MIGRATION_2_3,
-                AuditDatabase.MIGRATION_3_4
+                AuditDatabase.MIGRATION_3_4,
+                AuditDatabase.MIGRATION_4_5
             )
             .allowMainThreadQueries()
             .build()
@@ -129,8 +130,70 @@ class AuditMigrationTest {
         }
     }
 
+    @Test
+    fun `migrate from v4 to v5 adds the nullable capHit column (#844)`() {
+        val factory = FrameworkSQLiteOpenHelperFactory()
+        val v4Helper = factory.create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbFile.absolutePath)
+                .callback(
+                    object : SupportSQLiteOpenHelper.Callback(V4_VERSION) {
+                        override fun onCreate(db: SupportSQLiteDatabase) {
+                            db.execSQL(AUDIT_V3_DDL)
+                            db.execSQL("ALTER TABLE audit_entries ADD COLUMN clientLabel TEXT")
+                            db.execSQL(MCP_REQUEST_V3_DDL)
+                        }
+
+                        override fun onUpgrade(
+                            db: SupportSQLiteDatabase,
+                            oldVersion: Int,
+                            newVersion: Int
+                        ) = Unit
+                    }
+                )
+                .build()
+        )
+        v4Helper.writableDatabase.use { db ->
+            db.execSQL(
+                "INSERT INTO audit_entries " +
+                    "(sessionId, toolName, provider, timestampMillis, " +
+                    "durationMillis, success, clientLabel) " +
+                    "VALUES ('s', 'get_steps', 'health', 1000, 5, 1, 'Claude')"
+            )
+        }
+        v4Helper.close()
+
+        val roomDb = Room.databaseBuilder(context, AuditDatabase::class.java, dbFile.absolutePath)
+            .addMigrations(AuditDatabase.MIGRATION_4_5)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val dao = roomDb.auditDao()
+            val old = kotlinx.coroutines.runBlocking { dao.queryBySession("s") }.single()
+            assertNull(old.capHit)
+            assertEquals("Claude", old.clientLabel)
+            val id = kotlinx.coroutines.runBlocking {
+                dao.insert(
+                    AuditEntry(
+                        sessionId = "s2",
+                        toolName = "get_steps",
+                        provider = "health",
+                        timestampMillis = 2000,
+                        durationMillis = 30_000,
+                        success = true,
+                        capHit = "TIMEOUT"
+                    )
+                )
+            }
+            assertEquals("TIMEOUT", kotlinx.coroutines.runBlocking { dao.getById(id) }?.capHit)
+        } finally {
+            roomDb.close()
+        }
+    }
+
     private companion object {
         private const val V3_VERSION = 3
+        private const val V4_VERSION = 4
 
         /** The audit_entries CREATE TABLE matching the @Entity at Room v3. */
         private const val AUDIT_V3_DDL =

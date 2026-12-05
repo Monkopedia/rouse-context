@@ -4,6 +4,8 @@ import app.cash.turbine.test
 import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.api.McpIntegration
 import com.rousecontext.app.McpUrlProvider
+import com.rousecontext.app.health.HealthWarning
+import com.rousecontext.app.health.IntegrationHealthState
 import com.rousecontext.app.testing.MainDispatcherRule
 import com.rousecontext.app.ui.screens.IntegrationStatus
 import com.rousecontext.mcp.core.InMemoryTokenStore
@@ -97,6 +99,43 @@ class IntegrationManageViewModelTest {
                 assertEquals(IntegrationStatus.ACTIVE, updated.status)
             }
         }
+
+    @Test
+    fun `health detail follows the integration health (#844)`() = runTest(testDispatcher) {
+        val stateStore = mockk<IntegrationStateStore> {
+            coEvery { isUserEnabled("health") } returns true
+            coEvery { wasEverEnabled("health") } returns true
+            every { observeChanges() } returns flowOf(Unit)
+        }
+        val tokenStore = mockk<TokenStore> {
+            every { hasTokens("health") } returns true
+            every { listTokens("health") } returns emptyList()
+            every { tokensFlow("health") } returns flowOf(emptyList())
+        }
+        val auditDao = mockk<AuditDao> {
+            every { observeByDateRange(any(), any(), any()) } returns flowOf(emptyList())
+        }
+        val health = MutableStateFlow<Map<String, IntegrationHealthState>>(emptyMap())
+        val vm = IntegrationManageViewModel(
+            integrations = listOf(fakeIntegration()),
+            stateStore = stateStore,
+            tokenStore = tokenStore,
+            auditDao = auditDao,
+            urlProvider = fakeUrlProvider,
+            integrationHealth = health
+        )
+        vm.loadIntegration("health")
+
+        vm.state.test {
+            awaitItem()
+            assertEquals(null, awaitItem().health)
+            health.value = mapOf(
+                "health" to IntegrationHealthState(listOf(HealthWarning.SLOW)),
+                "usage" to IntegrationHealthState(listOf(HealthWarning.ERRORS))
+            )
+            assertEquals(listOf(HealthWarning.SLOW), awaitItem().health?.warnings)
+        }
+    }
 
     @Test
     fun `recent activity updates reactively when new audit entry is inserted`() =

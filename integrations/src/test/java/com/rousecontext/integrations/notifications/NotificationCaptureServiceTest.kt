@@ -649,6 +649,49 @@ class NotificationCaptureServiceTest {
             encController.destroy()
         }
 
+    /**
+     * #844 / #847: when capture keeps failing because the encryption key is
+     * unusable, the Notifications integration shows a health warning ("Can't
+     * save notification history on this device"). It clears on the next
+     * notification that is saved.
+     */
+    @Test
+    fun `repeated encryption failures raise the capture health warning, a success clears it`() =
+        runBlocking<Unit> {
+            val enc = mockk<FieldEncryptor>()
+            every { enc.encrypt("poison") } throws IllegalBlockSizeException()
+            every { enc.encrypt(match<String> { it != "poison" }) } answers { firstArg() }
+            every { enc.encrypt(null) } returns null
+            val health = NotificationCaptureHealth()
+
+            stopKoin()
+            startKoin {
+                modules(
+                    module {
+                        single<NotificationDao> { dao }
+                        single<FieldEncryptor> { enc }
+                        single<NotificationKeyHasher> { hasher }
+                        single { health }
+                    }
+                )
+            }
+            val encController = Robolectric.buildService(NotificationCaptureService::class.java)
+            val encService = encController.create().get()
+
+            repeat(NotificationCaptureHealth.CONSECUTIVE_FAILURES_TO_WARN - 1) {
+                encService.onNotificationPosted(mockSbn(key = "p$it", title = "poison"))
+            }
+            assertFalse(health.cantSaveHistory.value)
+            encService.onNotificationPosted(mockSbn(key = "p-last", title = "poison"))
+            assertTrue(health.cantSaveHistory.value)
+
+            encService.onNotificationPosted(mockSbn(key = "ok", title = "fine"))
+            assertFalse(health.cantSaveHistory.value)
+
+            encService.joinCaptureWork()
+            encController.destroy()
+        }
+
     /** A FieldEncryptor whose construction itself fails must not crash capture either. */
     @Test
     fun `onNotificationPosted survives encryptor resolution failure`() = runBlocking<Unit> {

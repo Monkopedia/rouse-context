@@ -32,10 +32,13 @@ import java.net.URI
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.readByteArray
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -43,6 +46,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -121,6 +126,8 @@ fun Application.configureMcpRouting(
     internalToken: String? = null,
     unknownClientLabeler: UnknownClientLabeler? = null,
     sniPolicy: SniPolicy? = null,
+    /** Hard per-call caps (#844); tests shrink them. */
+    toolCallCaps: ToolCallCaps = ToolCallCaps(),
     log: (LogLevel, String) -> Unit = { _, _ -> }
 ): McpRoutes {
     // Installed BEFORE ContentNegotiation so it intercepts well-known and
@@ -156,6 +163,7 @@ fun Application.configureMcpRouting(
         serverVersion = serverVersion,
         unknownClientLabeler = unknownClientLabeler,
         sniEnforced = sniPolicy != null,
+        toolCallCaps = toolCallCaps,
         log = log
     )
 
@@ -204,6 +212,7 @@ class McpRoutes(
     private val unknownClientLabeler: UnknownClientLabeler? = null,
     /** True when an [SniPolicy] is installed: route by SNI, never by `Host` (#812). */
     private val sniEnforced: Boolean = false,
+    private val toolCallCaps: ToolCallCaps = ToolCallCaps(),
     private val log: (LogLevel, String) -> Unit
 ) {
     // Per-session MCP servers, keyed by "$integration:$sessionId"
@@ -1019,27 +1028,114 @@ class McpRoutes(
             }
             respond(HttpStatusCode.Accepted)
         } else {
-            val startMs = clock.currentTimeMillis()
             val context = McpClientContext(clientName, callerClientId, parsed.requestIdOrNull())
-            val responseJson = withContext(context) {
-                dispatchJsonRpc(session.transport, requestBody)
-            }
-
-            if (auditListener != null) {
-                emitAuditEvent(
-                    auditListener,
-                    parsed,
-                    responseJson,
-                    ri,
-                    session.clientLabel,
-                    startMs,
-                    clock,
-                    log
-                )
-            }
-
+            val responseJson = dispatchAndAudit(
+                DispatchRequest(requestBody, parsed, method, ri, provider, session),
+                context
+            )
             respondMcpResponse(responseJson)
         }
+    }
+
+    private class DispatchRequest(
+        val body: String,
+        val parsed: JsonObject,
+        val method: String?,
+        val integration: String,
+        val provider: McpServerProvider,
+        val session: SessionEntry
+    )
+
+    /**
+     * Dispatches one JSON-RPC request with a response and emits its audit
+     * events. A built-in `tools/call` runs under the hard caps (#844); the
+     * tool-call audit event carries the sizes and any cap hit.
+     */
+    private suspend fun dispatchAndAudit(
+        request: DispatchRequest,
+        context: McpClientContext
+    ): String {
+        val startMs = clock.currentTimeMillis()
+        val observation = ToolCallObservation()
+        val transport = request.session.transport
+        val dispatched = withContext(context + observation) {
+            if (request.method == "tools/call" && !request.provider.enforcesCallCaps) {
+                dispatchCappedToolCall(transport, request.body, request.parsed, request.provider)
+            } else {
+                val response = dispatchJsonRpc(transport, request.body)
+                CappedResponse(response, utf8Length(response))
+            }
+        }
+
+        if (auditListener != null) {
+            emitAuditEvent(
+                auditListener,
+                request.parsed,
+                dispatched.json,
+                request.integration,
+                request.session.clientLabel,
+                startMs,
+                clock,
+                log,
+                ToolCallMeasures(
+                    requestBytes = utf8Length(request.body),
+                    responseBytes = dispatched.producedBytes,
+                    capHit = observation.capHit,
+                    providerStopped = observation.providerStopped
+                )
+            )
+        }
+        return dispatched.json
+    }
+
+    /**
+     * Runs one built-in `tools/call` under the hard caps (#844). Past
+     * [ToolCallCaps.timeoutMs] the call is cancelled; a response over
+     * [ToolCallCaps.maxResponseBytes] is discarded. Either way the AI client
+     * gets a tool error naming the integration, and [ToolCallObservation.capHit]
+     * is set for the audit entry.
+     *
+     * The tool runs in a child so the timeout cancels it. A tool blocked in
+     * non-cancellable I/O holds the HTTP response until it returns, and the
+     * AI client then still gets the cut-off error, not the late result.
+     */
+    private suspend fun dispatchCappedToolCall(
+        transport: HttpTransport,
+        requestBody: String,
+        parsed: JsonObject,
+        provider: McpServerProvider
+    ): CappedResponse = coroutineScope {
+        val observation = checkNotNull(coroutineContext[ToolCallObservation])
+        val id = parsed["id"] ?: JsonNull
+        val call = async { dispatchJsonRpc(transport, requestBody) }
+        val response = withTimeoutOrNull(toolCallCaps.timeoutMs) { call.await() }
+        if (response == null) {
+            call.cancel()
+            observation.capHit = CapHit.TIMEOUT
+            val error = toolErrorResponse(
+                id,
+                ToolCallCaps.timeoutMessage(provider.displayName, toolCallCaps.timeoutMs)
+            )
+            return@coroutineScope CappedResponse(error, utf8Length(error))
+        }
+        val size = utf8Length(response)
+        if (size > toolCallCaps.maxResponseBytes) {
+            observation.capHit = CapHit.RESPONSE_TOO_LARGE
+            val tool = parsed["params"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
+                ?: "this tool"
+            log(LogLevel.WARN, "McpRouting: ${provider.id}/$tool response over the size cap")
+            val error = toolErrorResponse(
+                id,
+                ToolCallCaps.responseTooLargeMessage(
+                    provider.displayName,
+                    tool,
+                    size,
+                    toolCallCaps.maxResponseBytes
+                )
+            )
+            return@coroutineScope CappedResponse(error, size)
+        }
+        CappedResponse(response, size)
     }
 
     /**
@@ -1506,7 +1602,8 @@ private suspend fun emitAuditEvent(
     clientLabel: String,
     startMs: Long,
     clock: Clock,
-    log: (LogLevel, String) -> Unit
+    log: (LogLevel, String) -> Unit,
+    measures: ToolCallMeasures = ToolCallMeasures()
 ) {
     val method = try {
         request["method"]?.jsonPrimitive?.content
@@ -1536,7 +1633,8 @@ private suspend fun emitAuditEvent(
             clientLabel,
             startMs,
             durationMs,
-            log
+            log,
+            measures
         )
     }
 }
@@ -1580,7 +1678,8 @@ private suspend fun emitToolCallEvent(
     clientLabel: String,
     startMs: Long,
     durationMs: Long,
-    log: (LogLevel, String) -> Unit
+    log: (LogLevel, String) -> Unit,
+    measures: ToolCallMeasures
 ) {
     try {
         val params = request["params"]?.jsonObject ?: return
@@ -1600,13 +1699,76 @@ private suspend fun emitToolCallEvent(
                 arguments = arguments,
                 result = result,
                 durationMs = durationMs,
-                clientLabel = clientLabel
+                clientLabel = clientLabel,
+                requestBytes = measures.requestBytes,
+                responseBytes = measures.responseBytes,
+                capHit = measures.capHit,
+                providerStopped = measures.providerStopped
             )
         )
     } catch (e: Exception) {
         // Audit is best-effort; never fail the request due to audit errors
         log(LogLevel.ERROR, "Audit: failed to emit tool-call event: ${e.message}")
     }
+}
+
+/** A dispatched response, and the size the tool produced before any cap replaced it. */
+private class CappedResponse(val json: String, val producedBytes: Int)
+
+/** Per-call numbers for the tool-call audit event (#844). */
+private data class ToolCallMeasures(
+    val requestBytes: Int = 0,
+    val responseBytes: Int = 0,
+    val capHit: CapHit? = null,
+    val providerStopped: Boolean = false
+)
+
+/** A JSON-RPC success response carrying a tool error with [message]. */
+private fun toolErrorResponse(id: JsonElement, message: String): String = mcpJson.encodeToString(
+    JsonObject.serializer(),
+    buildJsonObject {
+        put("jsonrpc", "2.0")
+        put("id", id)
+        put(
+            "result",
+            buildJsonObject {
+                put(
+                    "content",
+                    buildJsonArray {
+                        add(
+                            buildJsonObject {
+                                put("type", "text")
+                                put("text", message)
+                            }
+                        )
+                    }
+                )
+                put("isError", true)
+            }
+        )
+    }
+)
+
+/** UTF-8 byte length of [s] without allocating the encoded bytes. */
+internal fun utf8Length(s: String): Int {
+    var bytes = 0
+    var i = 0
+    while (i < s.length) {
+        val c = s[i]
+        bytes += when {
+            c.code < 0x80 -> 1
+            c.code < 0x800 -> 2
+            Character.isHighSurrogate(c) &&
+                i + 1 < s.length &&
+                Character.isLowSurrogate(s[i + 1]) -> {
+                i++
+                4
+            }
+            else -> 3
+        }
+        i++
+    }
+    return bytes
 }
 
 private fun parseToolCallResult(responseJson: String): CallToolResult {

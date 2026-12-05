@@ -1,7 +1,9 @@
 package com.rousecontext.integrations.external
 
+import com.rousecontext.mcp.core.CapHit
 import com.rousecontext.mcp.core.McpClientContext
 import com.rousecontext.mcp.core.McpServerProvider
+import com.rousecontext.mcp.core.ToolCallObservation
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import io.modelcontextprotocol.kotlin.sdk.server.ServerSession
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
@@ -63,6 +65,13 @@ class ExternalProviderProxy(
 
     override fun register(server: Server) = Unit
 
+    /**
+     * [connection] enforces the #844 hard caps (timeout and response size,
+     * with a cancel to the provider), so the routing layer must not wrap its
+     * calls a second time. Hits are reported through [ToolCallObservation].
+     */
+    override val enforcesCallCaps: Boolean = true
+
     override fun configureSession(session: ServerSession) {
         // Remote request id -> forwarded call, per session (ids are per session).
         val inFlight = ConcurrentHashMap<RequestId, Deferred<CallToolResult>>()
@@ -103,12 +112,14 @@ class ExternalProviderProxy(
             shareClientName = shareClientName()
         )
         val remoteId = context?.requestId
+        val observation = coroutineContext[ToolCallObservation]
         return coroutineScope {
             val call = async {
                 try {
                     connection.callTool(request.name, request.arguments, caller.toMeta())
                 } catch (e: ProviderException) {
                     log("$id: ${request.name} failed: ${e.javaClass.simpleName}")
+                    observation?.let { observe(it, e) }
                     ExternalProviderConnection.toolError(e.message.orEmpty())
                 }
             }
@@ -124,6 +135,17 @@ class ExternalProviderProxy(
             } finally {
                 remoteId?.let { inFlight.remove(it, call) }
             }
+        }
+    }
+
+    /** Tells the routing layer which cap this call hit, or that the provider stopped (#844). */
+    private fun observe(observation: ToolCallObservation, e: ProviderException) {
+        when (e) {
+            is ProviderException.TimedOut -> observation.capHit = CapHit.TIMEOUT
+            is ProviderException.ResponseTooLarge,
+            is ProviderException.MessageTooLarge -> observation.capHit = CapHit.RESPONSE_TOO_LARGE
+            is ProviderException.Stopped -> observation.providerStopped = true
+            else -> Unit
         }
     }
 }

@@ -48,6 +48,14 @@ interface AuditListener {
  *   sessions or callers that have not yet wired label capture. The
  *   `Unknown (#N)` monotonic numbering for anonymous clients is tracked
  *   separately in issue #345.
+ * @property requestBytes UTF-8 size of the JSON-RPC request body (#844).
+ * @property responseBytes UTF-8 size of the JSON-RPC response the tool
+ *   produced, before any cap replaced it (#844). For a call cut off by the
+ *   timeout this is the size of the tool error sent instead.
+ * @property capHit the hard cap this call hit, if any (#844); the call was
+ *   answered with a tool error.
+ * @property providerStopped a third-party provider's process stopped while
+ *   handling this call (#844 crash count).
  */
 data class ToolCallEvent(
     val sessionId: String,
@@ -57,7 +65,11 @@ data class ToolCallEvent(
     val arguments: Map<String, JsonElement>,
     val result: CallToolResult,
     val durationMs: Long,
-    val clientLabel: String = UNKNOWN_CLIENT_LABEL
+    val clientLabel: String = UNKNOWN_CLIENT_LABEL,
+    val requestBytes: Int = 0,
+    val responseBytes: Int = 0,
+    val capHit: CapHit? = null,
+    val providerStopped: Boolean = false
 )
 
 /**
