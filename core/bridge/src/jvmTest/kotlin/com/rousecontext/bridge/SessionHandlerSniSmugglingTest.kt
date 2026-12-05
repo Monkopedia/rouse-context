@@ -65,7 +65,15 @@ class SessionHandlerSniSmugglingTest {
     private suspend fun CoroutineScope.send(sni: String?, raw: String): String {
         val certs = TestCertHelper()
         val (serverStream, clientStream) = createMuxPipe(1u)
-        launch(Dispatchers.IO) { handler(certs).handleStream(serverStream) }
+        launch(Dispatchers.IO) {
+            try {
+                handler(certs).handleStream(serverStream)
+            } catch (e: HttpFramingException) {
+                // The bridge refused the framing and ended the session: the
+                // fail-closed outcome this test is looking for.
+                println("session ended by the injector: ${e.message}")
+            }
+        }
 
         val serverNames: List<SNIServerName> =
             if (sni != null) listOf(SNIHostName(sni)) else emptyList()
@@ -141,10 +149,9 @@ class SessionHandlerSniSmugglingTest {
 
     // -- Variant B: bare-LF header end, a second request inside the block. --
 
-    private fun bareLfBlockEnd(clientHost: String) =
-        "GET /a HTTP/1.1\nHost: $clientHost\n\n" +
-            "GET $PROTECTED_RESOURCE HTTP/1.1\nHost: $clientHost\n" +
-            "X-Internal-Sni: $clientHost\nConnection: close\r\n\r\n"
+    private fun bareLfBlockEnd(clientHost: String) = "GET /a HTTP/1.1\nHost: $clientHost\n\n" +
+        "GET $PROTECTED_RESOURCE HTTP/1.1\nHost: $clientHost\n" +
+        "X-Internal-Sni: $clientHost\nConnection: close\r\n\r\n"
 
     @Test
     fun `B - bare-LF header end, with SNI, cannot replace the real SNI`() = runBlocking {

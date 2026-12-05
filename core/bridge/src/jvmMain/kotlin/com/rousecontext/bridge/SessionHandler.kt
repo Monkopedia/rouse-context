@@ -296,9 +296,11 @@ class SessionHandler(
      *    stream, so one bad session still cannot take the tunnel down -- is how
      *    the defect becomes observable.
      *
-     *  - [HttpFramingLimitExceededException] means the peer sent a header block
-     *    or chunk-size line larger than [HttpHeaderInjector] will buffer, so the
-     *    injector aborted and is terminally failed. A session whose request
+     *  - [HttpFramingException] means the peer sent framing [HttpHeaderInjector]
+     *    will not forward: a header block or chunk-size line larger than it
+     *    will buffer ([HttpFramingLimitExceededException]), or framing the
+     *    local Ktor server might split differently, such as a bare LF (#895).
+     *    The injector aborted and is terminally failed. A session whose request
      *    direction has quietly stopped is worse than a closed one, so this ends
      *    the whole session. It is an [java.io.IOException] on purpose:
      *    `classifyTunnelFailure` files it as `PeerOrTransport` -- INFO, rate
@@ -306,7 +308,7 @@ class SessionHandler(
      *    would be a spam channel.
      */
     private fun mustEndSession(e: Exception): Boolean =
-        e is TunnelError.UnhandledTlsState || e is HttpFramingLimitExceededException
+        e is TunnelError.UnhandledTlsState || e is HttpFramingException
 
     /**
      * Copies bytes from [from] into [tlsSession] until EOF or error.
