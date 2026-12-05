@@ -5,10 +5,12 @@ import androidx.test.core.app.ApplicationProvider
 import com.rousecontext.app.cert.FileCertificateStore
 import com.rousecontext.app.cert.TestAndroidKeyStoreProvider
 import com.rousecontext.tunnel.CertificateStore
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -42,6 +44,15 @@ class CachingSniPolicyTest {
         override fun integrationSecretsRevision(): Long? = null
         override suspend fun getIntegrationSecrets(): Map<String, String>? {
             reads.incrementAndGet()
+            return inner.getIntegrationSecrets()
+        }
+    }
+
+    /** A store whose first secrets read throws, as a transient I/O error would. */
+    private class FlakyStore(private val inner: CertificateStore) : CertificateStore by inner {
+        private val failuresLeft = AtomicInteger(1)
+        override suspend fun getIntegrationSecrets(): Map<String, String>? {
+            if (failuresLeft.getAndDecrement() > 0) throw java.io.IOException("transient")
             return inner.getIntegrationSecrets()
         }
     }
@@ -120,7 +131,34 @@ class CachingSniPolicyTest {
         assertEquals(LOOKUPS, store.reads.get())
     }
 
+    @Test
+    fun `a failed secrets read is not cached`() = runBlocking {
+        // FileCertificateStore reports a read or parse failure as null. That
+        // must not stick until the next rotation: the next request re-reads.
+        val secretsFile = File(context.filesDir, SECRETS_FILE)
+        secretsFile.writeText("{not json")
+        val policy = CachingSniPolicy(fileStore)
+        assertNull(policy.secretForIntegration("health"))
+
+        // The file heals without a store write (no revision bump).
+        secretsFile.writeText("{\"health\":\"brave-health\"}")
+
+        assertEquals("brave-health", policy.secretForIntegration("health"))
+    }
+
+    @Test
+    fun `a thrown secrets read is not cached`() = runBlocking {
+        fileStore.storeIntegrationSecrets(mapOf("health" to "brave-health"))
+        val policy = CachingSniPolicy(FlakyStore(fileStore))
+
+        val first = runCatching { policy.secretForIntegration("health") }
+        assertTrue(first.isFailure)
+
+        assertEquals("brave-health", policy.secretForIntegration("health"))
+    }
+
     private companion object {
         const val LOOKUPS = 5
+        const val SECRETS_FILE = "rouse_integration_secrets.json"
     }
 }

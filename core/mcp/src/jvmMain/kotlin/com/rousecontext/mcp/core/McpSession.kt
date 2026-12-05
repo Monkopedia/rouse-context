@@ -24,7 +24,7 @@ import kotlinx.coroutines.CompletableDeferred
  *     hostname = "brave-health.abc123.rousecontext.com",
  *     integration = "health",
  *     serverVersion = BuildConfig.VERSION_NAME,
- *     sniPolicy = SniPolicy { certStore.getSecretForIntegration(it) }
+ *     sniPolicy = CachingSniPolicy(certStore) // :app; caches the secrets file
  * )
  * session.start(port = 0) // starts embedded HTTP server
  * session.awaitClose()    // suspends until stopped
