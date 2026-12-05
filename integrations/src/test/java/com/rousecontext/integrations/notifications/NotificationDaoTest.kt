@@ -65,6 +65,63 @@ class NotificationDaoTest {
     }
 
     @Test
+    fun `searchPage walks newest first by postedAt then id without gaps or repeats`() =
+        runBlocking {
+            // Ties on postedAt straddle the page boundary: only the id
+            // tie-break keeps the keyset from skipping or repeating rows.
+            val ids = listOf(5000L, 5000L, 5000L, 3000L, 3000L, 1000L).map {
+                dao.insert(record(postedAt = it))
+            }
+            val expected = ids.zip(listOf(5000L, 5000L, 5000L, 3000L, 3000L, 1000L))
+                .sortedWith(
+                    compareByDescending<Pair<Long, Long>> {
+                        it.second
+                    }.thenByDescending { it.first }
+                )
+                .map { it.first }
+
+            val seen = mutableListOf<Long>()
+            var beforePostedAt = Long.MAX_VALUE
+            var beforeId = Long.MAX_VALUE
+            while (true) {
+                val page = dao.searchPage(
+                    sinceMillis = 0L,
+                    untilMillis = Long.MAX_VALUE,
+                    packageFilter = null,
+                    beforePostedAt = beforePostedAt,
+                    beforeId = beforeId,
+                    limit = 2
+                )
+                assertTrue(page.size <= 2)
+                if (page.isEmpty()) break
+                seen += page.map { it.id }
+                beforePostedAt = page.last().postedAt
+                beforeId = page.last().id
+            }
+
+            assertEquals(expected, seen)
+        }
+
+    @Test
+    fun `searchPage applies package and time filters`() = runBlocking {
+        dao.insert(record(packageName = "com.a", postedAt = 5000L, title = "keep"))
+        dao.insert(record(packageName = "com.b", postedAt = 5000L, title = "other app"))
+        dao.insert(record(packageName = "com.a", postedAt = 9000L, title = "too new"))
+        dao.insert(record(packageName = "com.a", postedAt = 1000L, title = "too old"))
+
+        val page = dao.searchPage(
+            sinceMillis = 3000L,
+            untilMillis = 7000L,
+            packageFilter = "com.a",
+            beforePostedAt = Long.MAX_VALUE,
+            beforeId = Long.MAX_VALUE,
+            limit = 10
+        )
+
+        assertEquals(listOf("keep"), page.map { it.title })
+    }
+
+    @Test
     fun `mark removed updates timestamp`() = runBlocking {
         val id = dao.insert(record(packageName = "com.test", postedAt = 1000L))
 
