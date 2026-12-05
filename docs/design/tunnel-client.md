@@ -290,7 +290,9 @@ at all. The session path runs:
    loopback TCP socket to the already-running MCP server and pumps
    plaintext both ways, injecting an `X-Internal-Token` header on each
    forwarded request so the local server can tell bridge traffic from a
-   same-device app dialing the port (#177).
+   same-device app dialing the port (#177), and an `X-Internal-Sni` header
+   carrying the SNI from the accepted handshake, which routing trusts over
+   `Host` (#812). Client-sent copies of either header are dropped first.
 
 Nothing hands a stream to `McpSession`: it is one long-lived Ktor server
 started at app boot, and it receives ordinary HTTP over that loopback

@@ -4,6 +4,7 @@ import com.rousecontext.app.integration.harness.AppIntegrationTestHarness
 import com.rousecontext.app.integration.harness.TestEchoMcpIntegration
 import com.rousecontext.app.testing.MainDispatcherRule
 import com.rousecontext.app.token.TokenDatabase
+import com.rousecontext.mcp.core.INTERNAL_SNI_HEADER
 import com.rousecontext.mcp.core.INTERNAL_TOKEN_HEADER
 import com.rousecontext.mcp.core.McpSession
 import com.rousecontext.mcp.core.TokenStore
@@ -626,8 +627,8 @@ class OAuthDeviceFlowIntegrationTest {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
     }
 
-    private fun openClientSocket(session: McpSession): ClientSocket = ClientSocket(
-        hostHeader = "synth-${TestEchoMcpIntegration.ID}.example.test",
+    private suspend fun openClientSocket(session: McpSession): ClientSocket = ClientSocket(
+        hostHeader = harness.syntheticHost(TestEchoMcpIntegration.ID),
         session = session
     )
 
@@ -700,6 +701,9 @@ class OAuthDeviceFlowIntegrationTest {
             // "the bridge" from the production perspective, so it must
             // present the same rotating per-session token the bridge does.
             sb.append("$INTERNAL_TOKEN_HEADER: ${session.internalToken}\r\n")
+            // Likewise the connection's TLS SNI, which routing now trusts
+            // over Host (#812); this synthetic client opened no TLS at all.
+            sb.append("$INTERNAL_SNI_HEADER: $hostHeader\r\n")
             if (bearer != null) sb.append("Authorization: Bearer $bearer\r\n")
             if (sessionId != null) sb.append("Mcp-Session-Id: $sessionId\r\n")
             val bodyBytes = body?.toByteArray(Charsets.UTF_8)

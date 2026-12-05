@@ -268,16 +268,19 @@ MuxStream (raw, still-encrypted bytes from relay)
       each wrapped in its own try (one bad session cannot take the tunnel down)
   → :core:bridge — SessionHandler.handleStream
       TlsAcceptor.create(sslContext).accept(stream)   (device is the TLS server)
+      the accepted TlsSession carries the ClientHello's SNI (sniHostName)
   → plaintext HTTP/1.1 bytes
   → :core:bridge — SessionHandler.bridgeToMcpServer
       Socket("127.0.0.1", mcpPort) into the already-running MCP server,
-      HttpHeaderInjector rewrites each request's header block to add
-      `X-Internal-Token: <per-start secret>`
+      HttpHeaderInjector drops any client-sent X-Internal-* headers, then
+      adds `X-Internal-Token: <per-start secret>` and
+      `X-Internal-Sni: <the handshake's SNI>` to each request (#812)
   → :core:mcp — the one long-lived Ktor CIO server, bound to loopback
-      InternalTokenGuard rejects anything without a matching header
-  → resolve integration id from the HTTP Host header's first label
-      ({adjective}-{integrationId}) — SNI is gone by this point, terminated
-      one layer down, so the Host header is what survives the loopback hop
+      InternalTokenGuard rejects anything without a matching token
+      SniGuard (#812) answers 421 Misdirected Request unless the SNI's first
+      label ({adjective}-{integrationId}) equals the secret stored for that
+      integration and any Host header names the same host as the SNI
+  → integration id = the one the SNI names; Host never picks it
   → route within that integration:
       /.well-known/oauth-authorization-server → that integration's OAuth metadata
       /register → Dynamic Client Registration
@@ -291,7 +294,7 @@ MuxStream (raw, still-encrypted bytes from relay)
 
 ### Auth per integration
 
-Each per-integration host is a self-contained MCP server with its own OAuth. The `Host` header's first label resolves the integration; each integration handler checks its own Bearer token. A missing or invalid token gets a 401 whose `WWW-Authenticate` is `Bearer resource_metadata="https://<host>/.well-known/oauth-protected-resource"` (`McpRoutes.respondUnauthorized`).
+Each per-integration host is a self-contained MCP server with its own OAuth. The connection's TLS SNI resolves the integration (#812); each integration handler checks its own Bearer token. A missing or invalid token gets a 401 whose `WWW-Authenticate` is `Bearer resource_metadata="https://<host>/.well-known/oauth-protected-resource"` (`McpRoutes.respondUnauthorized`).
 
 ### `:core:mcp` Interfaces
 

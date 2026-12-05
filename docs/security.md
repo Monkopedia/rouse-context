@@ -62,7 +62,7 @@ Each integration you enable gets its own secret hostname:
 
 The first part (`brave-health`, `falcon-notifs`) is a per-integration secret. The second part (`cool-penguin`) is your device identity. You share each URL only with the AI clients you want to have access.
 
-If you only share your health URL with Claude, Claude isn't given your notifications hostname. The secret is a readable adjective plus the integration name, so it is a filter against casual scanning, not a strong credential. The real gate is the OAuth approval: a client that reaches your phone still has to be approved by you on the phone before it gets any data. The relay also throttles guessing (see [Secret URL scheme](#secret-url-scheme)).
+If you only share your health URL with Claude, Claude isn't given your notifications hostname, and the phone will not serve notifications over a connection opened to the health URL. The secret is a readable adjective plus the integration name, so it is a filter against casual scanning, not a strong credential. The real gate is the OAuth approval: a client that reaches your phone still has to be approved by you on the phone before it gets any data. The relay also throttles guessing (see [Secret URL scheme](#secret-url-scheme)).
 
 ### FCM wake
 
@@ -140,6 +140,7 @@ To keep guessing slow, the relay throttles wrong secrets per (client IP, subdoma
 **Why this matters:**
 - Knowing a device's subdomain exists is useless without the integration secret. The relay validates the secret against the stored value *before* sending an FCM wake. Invalid secrets result in a silent TCP close -- no wake, no battery drain, no indication the device exists.
 - Each integration has a different secret, so compromising one URL doesn't reveal others.
+- The phone enforces the same boundary inside the tunnel. It routes each request by the TLS SNI the client actually connected with, read from the handshake, never by the HTTP `Host` header the client writes afterwards. It also checks the SNI's secret label against the one it stored for that integration, so a label the relay still accepts but the phone no longer holds is refused too. A request whose `Host` names a different host than its connection's SNI gets `421 Misdirected Request`, the signal for a client to retry on a fresh connection; so does a connection with no SNI or a wrong secret. Holding one integration's URL therefore reaches only that integration's OAuth and discovery endpoints. Rejections are logged at WARN with integration names only, never a secret.
 - Secrets can be rotated instantly without reissuing certificates (the wildcard cert covers all prefixes).
 - There's no timing oracle -- the relay rejects invalid secrets at the same point in the code path regardless of whether the device exists.
 
@@ -191,6 +192,7 @@ Multiple layers, applied at different points:
 | Layer | Scope | Limit |
 |---|---|---|
 | Secret URL validation | Per connection | Invalid secret = silent TCP close, no FCM |
+| SNI routing on the phone | Per request | Routes by TLS SNI; secret mismatch, missing SNI, or `Host` naming another host = `421` |
 | FCM wake throttle | Per subdomain | One FCM push per cooldown window |
 | `/wake` endpoint | Per subdomain | 6 requests per minute (token bucket) |
 | Connection rate limit | Per (source IP, subdomain) | Sliding window counter, rejects scanners |

@@ -23,7 +23,8 @@ import kotlinx.coroutines.CompletableDeferred
  *     auditListener = auditLog,
  *     hostname = "brave-health.abc123.rousecontext.com",
  *     integration = "health",
- *     serverVersion = BuildConfig.VERSION_NAME
+ *     serverVersion = BuildConfig.VERSION_NAME,
+ *     sniPolicy = SniPolicy { certStore.getSecretForIntegration(it) }
  * )
  * session.start(port = 0) // starts embedded HTTP server
  * session.awaitClose()    // suspends until stopped
@@ -50,6 +51,14 @@ class McpSession(
      * build has never been. Omitting it must be a compile error. See #603.
      */
     private val serverVersion: String,
+    /**
+     * Routes every request by its connection's TLS SNI and enforces it
+     * against the stored per-integration secrets (#812). Deliberately has no
+     * default: production must pass one, and omitting it would silently route
+     * by the client-chosen `Host` header again. Only tests that do not reach
+     * routing pass `null`.
+     */
+    private val sniPolicy: SniPolicy?,
     private val unknownClientLabeler: UnknownClientLabeler? = null,
     private val log: (LogLevel, String) -> Unit = { _, _ -> },
     /**
@@ -122,6 +131,7 @@ class McpSession(
                 serverVersion = serverVersion,
                 internalToken = token,
                 unknownClientLabeler = unknownClientLabeler,
+                sniPolicy = sniPolicy,
                 log = log
             )
         }

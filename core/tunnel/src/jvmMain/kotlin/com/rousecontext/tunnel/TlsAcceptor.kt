@@ -1,5 +1,7 @@
 package com.rousecontext.tunnel
 
+import javax.net.ssl.ExtendedSSLSession
+import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLEngineResult
@@ -154,6 +156,18 @@ class TlsAcceptor(
      */
     interface TlsSession {
         /**
+         * The host name the client sent in this connection's TLS SNI
+         * extension, read from the completed handshake, or `null` if the
+         * ClientHello carried none. It comes from the handshake, never from
+         * anything the client sends afterwards, so it is what routing must
+         * trust over the HTTP `Host` header (#812).
+         *
+         * Defaults to `null` so a session that cannot say fails closed.
+         */
+        val sniHostName: String?
+            get() = null
+
+        /**
          * Reads plaintext bytes into [buf] starting at [off] for up to [len] bytes.
          *
          * @return number of bytes read, or -1 on EOF -- including the ordinary
@@ -218,7 +232,8 @@ class TlsAcceptor(
     suspend fun accept(stream: MuxStream): TlsSession = withContext(Dispatchers.IO) {
         try {
             val engine = createServerEngine()
-            SuspendTlsSession(engine, stream, pumpHandshake(engine, stream))
+            val leftover = pumpHandshake(engine, stream)
+            SuspendTlsSession(engine, stream, leftover, requestedSniHostName(engine))
         } catch (e: CancellationException) {
             // MUST stay above the broad catch. On the JVM cancellation IS an
             // Exception -- `java.util.concurrent.CancellationException` extends
@@ -458,6 +473,24 @@ class TlsAcceptor(
 }
 
 /**
+ * The SNI host name from the ClientHello of [engine]'s just-completed
+ * handshake, or `null` if the client sent none (#812).
+ *
+ * Read from the server's session, which both the bundled Conscrypt and the
+ * platform provider expose as an [ExtendedSSLSession] carrying what the
+ * client requested. Lower-cased: DNS names are case-insensitive and the
+ * caller compares them.
+ */
+private fun requestedSniHostName(engine: SSLEngine): String? {
+    val session = engine.session as? ExtendedSSLSession ?: return null
+    return session.requestedServerNames
+        .firstNotNullOfOrNull { it as? SNIHostName }
+        ?.asciiName
+        ?.lowercase()
+        ?.takeIf { it.isNotEmpty() }
+}
+
+/**
  * What the handshake pump must do next after an `unwrap`, once its
  * `SSLEngineResult.Status` has been classified. The statuses that are not
  * recoverable do not appear here -- the classifier throws for them -- so every
@@ -607,7 +640,8 @@ private suspend fun runDelegatedTasks(engine: SSLEngine): Unit = withContext(Dis
 private class SuspendTlsSession(
     private val engine: SSLEngine,
     private val stream: MuxStream,
-    initialNetIn: java.nio.ByteBuffer
+    initialNetIn: java.nio.ByteBuffer,
+    override val sniHostName: String?
 ) : TlsAcceptor.TlsSession {
 
     private val readMutex = Mutex()

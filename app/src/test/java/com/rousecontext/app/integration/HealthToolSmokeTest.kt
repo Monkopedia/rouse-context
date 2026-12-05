@@ -109,7 +109,7 @@ class HealthToolSmokeTest {
 
         McpTestDriver(
             session = mcpSession,
-            hostHeader = "synth-$HEALTH_ID.example.test",
+            hostHeader = harness.syntheticHost(HEALTH_ID),
             bearerToken = tokenPair.accessToken
         ).use { driver ->
             driver.initialize()

@@ -120,6 +120,7 @@ fun Application.configureMcpRouting(
     serverVersion: String,
     internalToken: String? = null,
     unknownClientLabeler: UnknownClientLabeler? = null,
+    sniPolicy: SniPolicy? = null,
     log: (LogLevel, String) -> Unit = { _, _ -> }
 ): McpRoutes {
     // Installed BEFORE ContentNegotiation so it intercepts well-known and
@@ -128,6 +129,11 @@ fun Application.configureMcpRouting(
     // don't care leave it null. See issue #177.
     if (internalToken != null) {
         installInternalTokenGuard(internalToken)
+    }
+    // After the token guard, so only bridge-forwarded requests are judged,
+    // and before every route. See #812 and [SniPolicy].
+    if (sniPolicy != null) {
+        installSniGuard(sniPolicy, log)
     }
 
     install(ContentNegotiation) {
@@ -149,6 +155,7 @@ fun Application.configureMcpRouting(
         serverName = serverName,
         serverVersion = serverVersion,
         unknownClientLabeler = unknownClientLabeler,
+        sniEnforced = sniPolicy != null,
         log = log
     )
 
@@ -195,6 +202,8 @@ class McpRoutes(
     private val serverName: String,
     private val serverVersion: String,
     private val unknownClientLabeler: UnknownClientLabeler? = null,
+    /** True when an [SniPolicy] is installed: route by SNI, never by `Host` (#812). */
+    private val sniEnforced: Boolean = false,
     private val log: (LogLevel, String) -> Unit
 ) {
     // Per-session MCP servers, keyed by "$integration:$sessionId"
@@ -211,18 +220,35 @@ class McpRoutes(
      */
     internal var transportFactory: () -> HttpTransport = { HttpTransport() }
 
-    // Resolve the public hostname from the request's Host header, falling back
-    // to the configured hostname. This allows a single MCP session to serve
-    // multiple integration hostnames correctly.
-    private fun RoutingCall.resolveHostname(): String = request.headers["Host"]?.takeIf {
-        it.isNotEmpty()
-    } ?: hostname
+    /**
+     * What [SniGuard] established for this request, or `null` when no
+     * [SniPolicy] is installed. With one installed the guard has already
+     * answered every request it could not verify, so a missing route here is
+     * a wiring defect and fails closed rather than falling back to `Host`.
+     */
+    private fun RoutingCall.sniRoute(): SniRoute? {
+        val route = attributes.getOrNull(SniRouteKey)
+        check(route != null || !sniEnforced) { "SNI enforced but no SNI route resolved" }
+        return route
+    }
 
-    // Resolve the integration name from the Host header.
+    // Resolve the public hostname: the connection's SNI when routing by SNI
+    // (#812), otherwise the request's Host header, falling back to the
+    // configured hostname. This allows a single MCP session to serve
+    // multiple integration hostnames correctly.
+    private fun RoutingCall.resolveHostname(): String = sniRoute()?.hostname
+        ?: request.headers["Host"]?.takeIf { it.isNotEmpty() }
+        ?: hostname
+
+    // Resolve the integration name: from the connection's TLS SNI when an
+    // [SniPolicy] is installed (production), which [SniGuard] has already
+    // checked against the stored secret and against Host (#812). Without one
+    // (tests that do not exercise routing), from the Host header.
     // Hostname format: {adjective}-{integration}.{subdomain}.{domain}
     // e.g. "exact-health.abc123.rousecontext.com" -> "health"
     // Falls back to the configured integration parameter.
     private fun RoutingCall.resolveIntegration(): String {
+        sniRoute()?.let { return it.integration }
         val host = request.headers["Host"]
             ?.substringBefore(":") // strip port if present
             ?.takeIf { it.isNotEmpty() }

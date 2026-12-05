@@ -29,7 +29,8 @@ class McpSessionStartFailureTest {
             hostname = "test.rousecontext.com",
             integration = "health",
             serverStarter = { throw boom },
-            serverVersion = TEST_SERVER_VERSION
+            serverVersion = TEST_SERVER_VERSION,
+            sniPolicy = null
         )
 
         try {

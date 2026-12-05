@@ -137,13 +137,23 @@ internal fun createMuxPipe(streamId: UInt): Pair<ChannelMuxStream, ChannelMuxStr
  */
 internal suspend fun tlsClientHandshake(
     certHelper: TestCertHelper,
-    clientStream: ChannelMuxStream
+    clientStream: ChannelMuxStream,
+    /**
+     * The SNI to send, overriding the one the JDK derives from the peer host.
+     * `null` keeps that default; an empty list sends no SNI at all (#812).
+     */
+    serverNames: List<javax.net.ssl.SNIServerName>? = null
 ): Pair<InputStream, OutputStream> {
     val sslEngine = certHelper.trustingSslContext.createSSLEngine(
         "test.rousecontext.com",
         443
     )
     sslEngine.useClientMode = true
+    if (serverNames != null) {
+        val params = sslEngine.sslParameters
+        params.serverNames = serverNames
+        sslEngine.sslParameters = params
+    }
 
     val netIn = performTlsClientHandshake(sslEngine, clientStream)
     val pumps = startTlsClientPumps(clientStream)

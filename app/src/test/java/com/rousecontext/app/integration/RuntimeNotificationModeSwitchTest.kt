@@ -220,7 +220,7 @@ class RuntimeNotificationModeSwitchTest {
         tunnelState.markActive()
         McpTestDriver(
             session = mcpSession,
-            hostHeader = "synth-${TestEchoMcpIntegration.ID}.example.test",
+            hostHeader = harness.syntheticHost(TestEchoMcpIntegration.ID),
             bearerToken = accessToken
         ).use { driver ->
             driver.initialize()
