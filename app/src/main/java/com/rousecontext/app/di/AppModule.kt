@@ -80,7 +80,6 @@ import com.rousecontext.integrations.external.ExternalProviderManager
 import com.rousecontext.integrations.external.ProviderBlocklistCheck
 import com.rousecontext.integrations.health.HealthConnectRepository
 import com.rousecontext.integrations.health.RealHealthConnectRepository
-import com.rousecontext.integrations.notifications.NotificationCaptureHealth
 import com.rousecontext.integrations.notifications.NotificationDatabase
 import com.rousecontext.integrations.notifications.NotificationKeyHasher
 import com.rousecontext.mcp.core.AuditListener
@@ -226,18 +225,11 @@ val appModule = module {
     single { FieldEncryptor(androidContext()) }
     // Notification identity HMAC (#830); its own AndroidKeyStore alias.
     single { NotificationKeyHasher() }
-    // Whether capture can currently save history (#844, follow-up from #847/#840).
-    single { NotificationCaptureHealth() }
 
     // --- Integration health (#844) ---
     // Last-20-call numbers per integration, in memory and on the phone only.
     single { IntegrationHealthMonitor() }
-    single {
-        IntegrationHealthRepository(
-            monitor = get(),
-            cantSaveNotificationHistory = get<NotificationCaptureHealth>().cantSaveHistory
-        )
-    }
+    single { IntegrationHealthRepository(monitor = get()) }
 
     // --- Notification permission refresher ---
     single { NotificationPermissionRefresher() }

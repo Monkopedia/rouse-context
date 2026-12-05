@@ -102,17 +102,6 @@ class IntegrationHealthScreenshotTest {
         IntegrationManageScreen(state = healthLarge())
     }
 
-    // 113. Manage, Notifications: can't save history (#847/#840 follow-up).
-    @Test
-    fun manageCantSaveLight() = capture("113_health_manage_notifications_cant_save", false) {
-        IntegrationManageScreen(state = notificationsCantSave())
-    }
-
-    @Test
-    fun manageCantSaveDark() = capture("113_health_manage_notifications_cant_save", true) {
-        IntegrationManageScreen(state = notificationsCantSave())
-    }
-
     // 114. Audit history: a call cut off by the hard timeout (#845 05a).
     @Test
     fun auditCutOffLight() = capture("114_health_audit_cut_off", false) {
@@ -282,14 +271,6 @@ class IntegrationHealthScreenshotTest {
         healthNowMs = NOW
     )
 
-    private fun notificationsCantSave() = IntegrationManageState(
-        integrationName = "Notifications",
-        status = IntegrationStatus.ACTIVE,
-        integrationId = "notifications",
-        authorizedClients = clients,
-        health = IntegrationHealthState(listOf(HealthWarning.CANT_SAVE_HISTORY))
-    )
-
     private fun auditHistory() = AuditHistoryState(
         groups = listOf(
             AuditHistoryGroup.ofEntries(
@@ -337,11 +318,6 @@ class IntegrationHealthScreenshotTest {
             "health",
             "Health Connect",
             IntegrationHealthState(listOf(HealthWarning.LARGE_RESPONSES), largeStats())
-        ),
-        HealthDebugRow(
-            "notifications",
-            "Notifications",
-            IntegrationHealthState(listOf(HealthWarning.CANT_SAVE_HISTORY))
         ),
         HealthDebugRow(
             RECIPE_ID,

@@ -16,7 +16,6 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import org.koin.android.ext.android.getKoin
 import org.koin.android.ext.android.inject
 
 /**
@@ -44,11 +43,6 @@ class NotificationCaptureService : NotificationListenerService() {
     private val encryptor: FieldEncryptor by inject()
 
     private val keyHasher: NotificationKeyHasher by inject()
-
-    /** Optional: absent in hosts (and tests) that don't show integration health (#844). */
-    private val captureHealth: NotificationCaptureHealth? by lazy {
-        getKoin().getOrNull<NotificationCaptureHealth>()
-    }
 
     /**
      * Serializes every history write (#830). Each one is a read-then-write on a
@@ -86,7 +80,6 @@ class NotificationCaptureService : NotificationListenerService() {
                         logEncryptFailureOnce(e)
                         continue
                     }
-                    captureHealth?.onCaptured()
                     // Upsert, so reconnecting re-seeds still-showing
                     // notifications into their existing rows (#830), adopting
                     // the null-keyed rows left by the 1 -> 2 migration.
@@ -121,7 +114,6 @@ class NotificationCaptureService : NotificationListenerService() {
             logEncryptFailureOnce(e)
             return
         }
-        captureHealth?.onCaptured()
 
         launchWrite { upsert(record) }
     }
@@ -192,10 +184,8 @@ class NotificationCaptureService : NotificationListenerService() {
     /**
      * Warns once per process: a dead key fails every notification, and one
      * line is enough to diagnose it. Never logs title/text/key, only the type.
-     * Every failure also counts toward the capture health warning (#844).
      */
     private fun logEncryptFailureOnce(e: Exception) {
-        captureHealth?.onCaptureFailed()
         if (encryptFailureLogged.compareAndSet(false, true)) {
             Log.w(TAG, "Skipping notification capture: encryption failed (${e.javaClass.name})")
         }

@@ -35,11 +35,10 @@ response > 1 MB, errors or timeouts > 20%, all over the last 20 calls; the
 latency budget applies only once at least 10 calls are in the window. Surface
 approved 2026-12-05: badge only, no notification ("Badge only for now").
 
-**PENDING owner approval:** the Notifications "Can't save notification history
-on this device" badge reason (#847/#840 follow-up on #844). It is not in the
-approved #845 mockups and is a new error surface. It ships behind one switch,
-`SHOW_NOTIFICATION_CAPTURE_WARNING` in `app/.../health/IntegrationHealth.kt`;
-setting it to false removes the surface and nothing else depends on it.
+**Deferred by owner to backlog** (Jason, in session, 2026-12-05): a
+Notifications "Can't save notification history on this device" badge reason
+for when capture keeps failing to encrypt (#847/#840 follow-up on #844). It was
+not in the approved #845 mockups and is not part of this change.
 
 **Delegated decisions (made in implementation, overridable):**
 - **Auto-pause not implemented; out of scope.** An over-budget integration is
@@ -76,8 +75,6 @@ setting it to false removes the surface and nothing else depends on it.
 - **"App crashes"** (third-party only) is the larger of calls cut short by the
   provider stopping and binder deaths in the window, so a death mid-call counts
   once.
-- **Notifications warning trigger:** 3 encryption failures in a row with no
-  notification saved between; cleared by the next one saved. In memory.
 - **Built-in caps are enforced in the routing layer**; the third-party proxy
   keeps enforcing its own (#856, so it can cancel the provider) and reports hits
   the same way. Both use the same constants and the same error sentences.

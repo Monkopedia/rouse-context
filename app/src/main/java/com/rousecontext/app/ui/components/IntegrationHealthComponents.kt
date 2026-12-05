@@ -155,7 +155,6 @@ private fun headline(warning: HealthWarning, stats: HealthStats?): String = when
         stats?.errorsOrTimeouts ?: 0,
         stats?.calls ?: 0
     )
-    HealthWarning.CANT_SAVE_HISTORY -> stringResource(R.string.health_headline_cant_save_history)
 }
 
 @Composable
@@ -173,8 +172,6 @@ private fun explanation(warning: HealthWarning, thirdParty: Boolean): String {
             R.string.health_explain_errors,
             HealthBudgets.ERROR_RATE_BUDGET_PERCENT
         )
-        HealthWarning.CANT_SAVE_HISTORY ->
-            return stringResource(R.string.health_explain_cant_save_history)
     }
     val ours = if (thirdParty) null else stringResource(R.string.health_explain_builtin)
     val blocked = if (warning == HealthWarning.SLOW) {
@@ -380,7 +377,6 @@ private fun HealthWarning.noteRes(): Int = when (this) {
     HealthWarning.SLOW -> R.string.health_note_slow
     HealthWarning.LARGE_RESPONSES -> R.string.health_note_large_responses
     HealthWarning.ERRORS -> R.string.health_note_errors
-    HealthWarning.CANT_SAVE_HISTORY -> R.string.health_note_cant_save_history
 }
 
 private const val NOW_WIDTH = 104

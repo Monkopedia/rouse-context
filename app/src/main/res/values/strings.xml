@@ -419,15 +419,12 @@
     <string name="health_note_slow">Slow</string>
     <string name="health_note_large_responses">Large responses</string>
     <string name="health_note_errors">Errors</string>
-    <string name="health_note_cant_save_history">Can\'t save history</string>
     <string name="health_headline_slow">Slow: 1 in 20 calls takes %1$s or longer</string>
     <string name="health_headline_large_responses">Large responses: %1$s on average</string>
     <string name="health_headline_errors">Errors: %1$d of %2$d calls failed or timed out</string>
-    <string name="health_headline_cant_save_history">Can\'t save notification history on this device</string>
     <string name="health_explain_slow">Budget: 95%% of calls should finish within %1$s.</string>
     <string name="health_explain_large_responses">Budget: responses should average under %1$s.</string>
     <string name="health_explain_errors">Budget: no more than %1$d%% of calls should fail or time out.</string>
-    <string name="health_explain_cant_save_history">Rouse Context can\'t encrypt notifications with this phone\'s secure key storage, so new notifications aren\'t being saved to history.</string>
     <string name="health_explain_builtin">This is a built-in integration, so this is our bug.</string>
     <string name="health_explain_not_blocked">Nothing is blocked.</string>
     <string name="health_explain_not_blocked_timeout">Nothing is blocked; a call that runs past %1$s is cut off and the AI gets an error.</string>

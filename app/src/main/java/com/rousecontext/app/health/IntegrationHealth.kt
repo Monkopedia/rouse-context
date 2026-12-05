@@ -5,18 +5,7 @@ import com.rousecontext.mcp.health.Budget
 import com.rousecontext.mcp.health.HealthStats
 import com.rousecontext.mcp.health.IntegrationHealthMonitor
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.combine
-
-/**
- * Whether Notifications shows "Can't save notification history on this
- * device" (#847/#840) as a Misbehaving reason. PENDING owner approval: this
- * error surface is not in the approved #845 mockups. Set to false to remove
- * it; nothing else reads [HealthWarning.CANT_SAVE_HISTORY].
- */
-const val SHOW_NOTIFICATION_CAPTURE_WARNING: Boolean = true
-
-/** Integration id of the built-in Notifications integration. */
-const val NOTIFICATIONS_INTEGRATION_ID: String = "notifications"
+import kotlinx.coroutines.flow.map
 
 /** Why an integration shows the "Misbehaving" badge (#844), in display order. */
 enum class HealthWarning {
@@ -27,10 +16,7 @@ enum class HealthWarning {
     LARGE_RESPONSES,
 
     /** Errors or timeouts over budget. */
-    ERRORS,
-
-    /** Notifications only: capture can't encrypt, so history isn't being saved (#847/#840). */
-    CANT_SAVE_HISTORY
+    ERRORS
 }
 
 /**
@@ -46,29 +32,18 @@ data class IntegrationHealthState(
 }
 
 /**
- * Joins the per-call budgets from [IntegrationHealthMonitor] with the
- * notification-capture state into one map of integration id to
- * [IntegrationHealthState]. Integrations with nothing to report are absent.
+ * The per-call budgets from [IntegrationHealthMonitor] as one map of
+ * integration id to [IntegrationHealthState].
  */
-class IntegrationHealthRepository(
-    monitor: IntegrationHealthMonitor,
-    cantSaveNotificationHistory: Flow<Boolean>,
-    private val showCaptureWarning: Boolean = SHOW_NOTIFICATION_CAPTURE_WARNING
-) {
+class IntegrationHealthRepository(monitor: IntegrationHealthMonitor) {
     val states: Flow<Map<String, IntegrationHealthState>> =
-        combine(monitor.health, cantSaveNotificationHistory) { byId, cantSave ->
-            val states = byId.mapValues { (_, health) ->
+        monitor.health.map { byId ->
+            byId.mapValues { (_, health) ->
                 IntegrationHealthState(
                     warnings = health.overBudget.map { it.toWarning() },
                     stats = health.stats.takeIf { it.calls > 0 }
                 )
-            }.toMutableMap()
-            if (cantSave && showCaptureWarning) {
-                val current = states[NOTIFICATIONS_INTEGRATION_ID] ?: IntegrationHealthState()
-                states[NOTIFICATIONS_INTEGRATION_ID] =
-                    current.copy(warnings = current.warnings + HealthWarning.CANT_SAVE_HISTORY)
             }
-            states
         }
 
     private fun Budget.toWarning(): HealthWarning = when (this) {
