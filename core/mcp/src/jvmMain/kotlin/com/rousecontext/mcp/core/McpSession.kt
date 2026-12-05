@@ -34,7 +34,16 @@ import kotlinx.coroutines.CompletableDeferred
 class McpSession(
     private val registry: ProviderRegistry,
     private val tokenStore: TokenStore,
-    val deviceCodeManager: DeviceCodeManager = DeviceCodeManager(tokenStore = tokenStore),
+    /**
+     * Labels clients that supply no name: DCR clients without `client_name`
+     * (#345) and device-code clients (#825). Declared ahead of
+     * [deviceCodeManager] so its default can use it.
+     */
+    private val unknownClientLabeler: UnknownClientLabeler? = null,
+    val deviceCodeManager: DeviceCodeManager = DeviceCodeManager(
+        tokenStore = tokenStore,
+        unknownClientLabeler = unknownClientLabeler
+    ),
     val authorizationCodeManager: AuthorizationCodeManager =
         AuthorizationCodeManager(tokenStore = tokenStore),
     private val auditListener: AuditListener? = null,
@@ -59,7 +68,6 @@ class McpSession(
      * routing pass `null`.
      */
     private val sniPolicy: SniPolicy?,
-    private val unknownClientLabeler: UnknownClientLabeler? = null,
     private val log: (LogLevel, String) -> Unit = { _, _ -> },
     /**
      * Starter seam used by [start] to launch the embedded HTTP server.

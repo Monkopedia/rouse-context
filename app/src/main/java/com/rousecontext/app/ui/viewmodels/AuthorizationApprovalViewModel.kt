@@ -102,14 +102,14 @@ class AuthorizationApprovalViewModel(
             deviceCodeManager.pendingCodesFlow.value.map { it.toPendingAuthRequest() }
 
     /**
-     * A device-flow request rendered as an approval item. `clientId` matches the
-     * id [com.rousecontext.mcp.core.DeviceCodeManager] grants the token under;
-     * the device flow has no registered client name to show.
+     * A device-flow request rendered as an approval item. `clientId` is the
+     * per-grant id [com.rousecontext.mcp.core.DeviceCodeManager] will issue the
+     * token under (#825); the device flow has no registered client name to show.
      */
     private fun PendingDeviceCode.toPendingAuthRequest(): PendingAuthRequest = PendingAuthRequest(
         displayCode = userCode,
         integration = integrationId,
-        clientId = DEVICE_CODE_CLIENT_ID,
+        clientId = clientId,
         clientName = null,
         createdAt = createdAt
     )
@@ -136,6 +136,5 @@ class AuthorizationApprovalViewModel(
 
     companion object {
         private const val MAX_NOTIFICATIONS = 50
-        private const val DEVICE_CODE_CLIENT_ID = "device-code-client"
     }
 }
