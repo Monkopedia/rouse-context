@@ -8,6 +8,7 @@ import io.ktor.http.isSuccess
 import java.io.IOException
 import java.security.cert.X509Certificate
 import java.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -99,6 +100,9 @@ class CertspotterCtLogFetcher(
 
     private fun parseCertOrNull(base64: String): X509Certificate? = try {
         CtCertificates.parse(Base64.getDecoder().decode(base64))
+    } catch (e: CancellationException) {
+        // Not reachable (no suspension point), kept for the #674 clause order.
+        throw e
     } catch (_: Exception) {
         null
     }

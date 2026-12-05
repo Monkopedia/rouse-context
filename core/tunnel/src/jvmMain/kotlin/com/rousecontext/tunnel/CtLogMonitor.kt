@@ -67,7 +67,8 @@ class CtLogMonitor(
             "CT log check did not finish within ${timeBudgetMs / MS_PER_SECOND}s"
         )
 
-    @Suppress("ReturnCount") // one early return per failure stage, as before #754
+    // One early return and one cancellation rethrow per failure stage (#674, #754).
+    @Suppress("ReturnCount", "ThrowsCount")
     private suspend fun runCheck(): SecurityCheckResult {
         val subdomain = try {
             certificateStore.getSubdomain()
@@ -106,10 +107,11 @@ class CtLogMonitor(
         val entries: List<CtLogEntry>
         try {
             entries = json.decodeFromString<List<CtLogEntry>>(responseBody)
+        } catch (e: CancellationException) {
+            // `decodeFromString` does not suspend, so this cannot fire today; it
+            // keeps the clause order the #674 gate requires if that ever changes.
+            throw e
         } catch (e: Exception) {
-            // No cancellation rethrow here on purpose: `decodeFromString` is not
-            // a suspend function, so no coroutine cancellation can reach this
-            // clause. A guard here would be dead code (issue #646).
             return SecurityCheckResult.Warning(
                 "Malformed CT log response: ${e.message}"
             )

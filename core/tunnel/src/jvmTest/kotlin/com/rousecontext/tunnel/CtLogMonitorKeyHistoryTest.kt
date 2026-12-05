@@ -11,7 +11,10 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -389,6 +392,37 @@ class CtLogMonitorKeyHistoryTest {
 
         assertIs<SecurityCheckResult.Warning>(monitor.check())
     }
+
+    @Test
+    fun `cancelling the check's scope propagates instead of reporting a warning`(): Unit =
+        runBlocking {
+            // The 60s budget (withTimeoutOrNull) turns ITS OWN timeout into a Warning;
+            // cancellation of the caller's scope must still propagate (#674).
+            val downloadStarted = CompletableDeferred<Unit>()
+            val monitor = CtLogMonitor(
+                certificateStore = SecurityCertificateStore(subdomain = "abc123"),
+                ctLogFetcher = FakeCtLogFetcher(response = "[${crtSh(42, "11")}]"),
+                expectedIssuers = setOf(gts),
+                baseDomain = "rousecontext.com",
+                keyHistory = history(own),
+                certResolver = {
+                    downloadStarted.complete(Unit)
+                    awaitCancellation()
+                },
+                keyFactSource = { emptyMap() },
+                keyFactCache = InMemoryCtKeyFactCache(),
+                timeBudgetMs = 60_000,
+                clock = { now }
+            )
+            var result: SecurityCheckResult? = null
+
+            val job = launch { result = monitor.check() }
+            downloadStarted.await()
+            job.cancelAndJoin()
+
+            assertTrue(job.isCancelled)
+            assertEquals(null, result, "a cancelled check must not produce a result")
+        }
 
     @Test
     fun `cancellation from the resolver propagates`(): Unit = runBlocking {
