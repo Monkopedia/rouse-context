@@ -2,6 +2,7 @@ package com.rousecontext.app.thirdparty
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.ImageBitmap
+import com.rousecontext.mcp.core.ToolCallCaps
 
 /**
  * Where the package manager says an app was installed from (#843). This is the
@@ -110,7 +111,9 @@ data class ThirdPartyProvider(
     val condition: ThirdPartyCondition,
     val shareClientName: Boolean,
     /** Fully-qualified settings activity class in the provider's package, if declared. */
-    val settingsActivity: String? = null
+    val settingsActivity: String? = null,
+    /** The largest response any of its tools may send, after the 4 MB clamp (#844). */
+    val responseLimitBytes: Int = ToolCallCaps.MAX_RESPONSE_BYTES
 )
 
 /** Result of enabling a provider. */

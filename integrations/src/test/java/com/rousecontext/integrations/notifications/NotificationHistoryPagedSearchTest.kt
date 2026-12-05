@@ -68,6 +68,68 @@ class NotificationHistoryPagedSearchTest {
         server.registerTool { SearchNotificationHistoryTool(recording, encryptor, scanCap, PAGE) }
     }
 
+    /** Each clock read advances [stepMs], so the deadline lands after a known number of rows. */
+    private fun registerWithClock(deadlineMs: Long, stepMs: Long) {
+        var now = 0L
+        val server = harness.createMockServer()
+        server.registerTool {
+            SearchNotificationHistoryTool(
+                recording,
+                encryptor,
+                scanCap = 100,
+                pageSize = PAGE,
+                deadlineMs = deadlineMs,
+                nowMs = { now.also { now += stepMs } }
+            )
+        }
+    }
+
+    @Test
+    fun `the default search deadline is 20 s, under the 30 s hard cap (#844)`() {
+        assertEquals(20_000L, SearchNotificationHistoryTool.DEFAULT_SEARCH_DEADLINE_MS)
+        assertTrue(
+            SearchNotificationHistoryTool.DEFAULT_SEARCH_DEADLINE_MS <
+                com.rousecontext.mcp.core.ToolCallCaps.TIMEOUT_MS
+        )
+    }
+
+    @Test
+    fun `a search past its deadline returns the matches so far, flagged truncated (#844)`() =
+        runBlocking {
+            // Start read + one read per row; a 1 s step and a 5.5 s deadline
+            // allow 5 rows before the deadline stops the scan.
+            registerWithClock(deadlineMs = 5_500, stepMs = 1_000)
+            // Newest first: rows 19..0; matches at 18 and 15 (inside the
+            // first five) and at 3 (past the deadline).
+            for (i in 0 until 20) {
+                val title = if (i in setOf(18, 15, 3)) "Bank $i" else "noise $i"
+                insert(title = title, postedAt = 1_000L + i)
+            }
+
+            val result = search("query" to "Bank")
+
+            assertEquals(listOf("Bank 18", "Bank 15"), titlesOf(result))
+            val notice = truncationNotice(result)!!
+            assertTrue(notice["truncated"]!!.jsonPrimitive.boolean)
+            assertEquals(5, notice["scanned"]!!.jsonPrimitive.content.toInt())
+            assertTrue(
+                notice["note"]!!.jsonPrimitive.content,
+                notice["note"]!!.jsonPrimitive.content.contains("seconds")
+            )
+        }
+
+    @Test
+    fun `a search that finishes inside its deadline is not truncated`() = runBlocking {
+        registerWithClock(deadlineMs = 1_000_000, stepMs = 1_000)
+        for (i in 0 until 6) insert(title = "noise $i", postedAt = 1_000L + i)
+        insert(title = "Bank", postedAt = 500L)
+
+        val result = search("query" to "Bank")
+
+        assertEquals(listOf("Bank"), titlesOf(result))
+        assertEquals(null, truncationNotice(result))
+    }
+
     @Test
     fun `matches spread across pages come back newest first`() = runBlocking {
         register(scanCap = 20)

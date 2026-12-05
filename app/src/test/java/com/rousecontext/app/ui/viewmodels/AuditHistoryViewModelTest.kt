@@ -278,6 +278,25 @@ class AuditHistoryViewModelTest {
     }
 
     @Test
+    fun `toHistoryEntry carries the cap-hit mark (#844)`() {
+        val entry = AuditEntry(
+            id = 1,
+            sessionId = "s",
+            toolName = "get_steps",
+            provider = "health",
+            timestampMillis = 0,
+            durationMillis = 30_000,
+            success = true,
+            capHit = "TIMEOUT"
+        )
+        assertEquals(
+            com.rousecontext.mcp.core.CapHit.TIMEOUT,
+            AuditHistoryViewModel.toHistoryEntry(entry).capHit
+        )
+        assertEquals(null, AuditHistoryViewModel.toHistoryEntry(entry.copy(capHit = null)).capHit)
+    }
+
+    @Test
     fun `toHistoryEntry returns empty arguments when fieldEncryptor is null`() {
         // Regression for #383: when no FieldEncryptor is provided (for example in
         // surfaces that haven't been wired yet), the raw argumentsJson column

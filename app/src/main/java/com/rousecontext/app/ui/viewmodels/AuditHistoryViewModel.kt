@@ -18,6 +18,7 @@ import com.rousecontext.notifications.audit.AuditDao
 import com.rousecontext.notifications.audit.AuditEntry
 import com.rousecontext.notifications.audit.McpRequestDao
 import com.rousecontext.notifications.audit.McpRequestEntry
+import com.rousecontext.notifications.audit.capHitOrNull
 import java.time.Instant
 import java.time.LocalDate
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -208,7 +209,8 @@ class AuditHistoryViewModel(
                 argumentsJson = decryptedArgs,
                 resultJson = decryptedResult,
                 clientLabel = entry.clientLabel,
-                thirdPartyApp = thirdPartyLabel(entry.provider)
+                thirdPartyApp = thirdPartyLabel(entry.provider),
+                capHit = entry.capHitOrNull
             )
         }
 

@@ -28,6 +28,7 @@ import com.rousecontext.app.ui.navigation.destinations.authApprovalDestination
 import com.rousecontext.app.ui.navigation.destinations.backgroundDeliveryDestination
 import com.rousecontext.app.ui.navigation.destinations.healthConnectSetupDestination
 import com.rousecontext.app.ui.navigation.destinations.integrationEnabledDestination
+import com.rousecontext.app.ui.navigation.destinations.integrationHealthDebugDestination
 import com.rousecontext.app.ui.navigation.destinations.integrationManageDestination
 import com.rousecontext.app.ui.navigation.destinations.integrationSetupDestination
 import com.rousecontext.app.ui.navigation.destinations.mainDashboardDestination
@@ -88,6 +89,9 @@ object Routes {
 
     /** Enable screen for one third-party provider app (#851). */
     const val THIRD_PARTY_ENABLE = "third_party_enable/{packageName}"
+
+    /** Debug builds only: integration-health numbers (#844), from Settings > Developer. */
+    const val INTEGRATION_HEALTH_DEBUG = "debug/integration_health"
 
     /**
      * Concrete onboarding route that drives the destination to start
@@ -209,6 +213,7 @@ fun AppNavigation(
                 integrationEnabledDestination(navController)
                 authApprovalDestination(navController)
                 auditDetailDestination(navController)
+                integrationHealthDebugDestination(navController)
             }
         }
     }

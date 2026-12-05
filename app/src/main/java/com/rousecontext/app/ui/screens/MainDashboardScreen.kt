@@ -57,6 +57,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.rousecontext.app.BuildConfig
 import com.rousecontext.app.R
+import com.rousecontext.app.health.IntegrationHealthState
 import com.rousecontext.app.thirdparty.ThirdPartyApp
 import com.rousecontext.app.thirdparty.ThirdPartyCondition
 import com.rousecontext.app.ui.components.AppIconTile
@@ -64,6 +65,7 @@ import com.rousecontext.app.ui.components.BuiltInIconTile
 import com.rousecontext.app.ui.components.ErrorState
 import com.rousecontext.app.ui.components.ListDivider
 import com.rousecontext.app.ui.components.LoadingIndicator
+import com.rousecontext.app.ui.components.MisbehavingTrailing
 import com.rousecontext.app.ui.components.SectionHeader
 import com.rousecontext.app.ui.components.StatusWithIcon
 import com.rousecontext.app.ui.components.ThirdPartySourceLine
@@ -88,8 +90,12 @@ data class IntegrationItem(
     /** Set for a third-party provider (#851): labelled with the chip and its install source. */
     val thirdParty: ThirdPartyApp? = null,
     /** A third-party provider's condition (paused, needs an update, blocked). */
-    val condition: ThirdPartyCondition? = null
-)
+    val condition: ThirdPartyCondition? = null,
+    /** Integration health (#844): drives the "Misbehaving" badge. */
+    val health: IntegrationHealthState? = null
+) {
+    val isMisbehaving: Boolean get() = health?.isMisbehaving == true
+}
 
 enum class TerminalReason { KeyGenerationFailed, CnMismatch }
 
@@ -1108,20 +1114,30 @@ private fun IntegrationRowTrailing(integration: IntegrationItem) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        ThirdPartyCondition.Ready, null -> Text(
-            text = when (integration.status) {
-                IntegrationStatus.ACTIVE ->
-                    stringResource(R.string.screen_dashboard_integration_active)
-                IntegrationStatus.PENDING ->
-                    stringResource(R.string.screen_dashboard_integration_pending)
-            },
-            style = MaterialTheme.typography.labelMedium,
-            color = when (integration.status) {
-                IntegrationStatus.ACTIVE -> MaterialTheme.colorScheme.primary
-                IntegrationStatus.PENDING -> MaterialTheme.colorScheme.tertiary
-            }
-        )
+        ThirdPartyCondition.Ready, null -> if (integration.isMisbehaving) {
+            // #844: over a soft budget. Third-party conditions above win.
+            MisbehavingTrailing(checkNotNull(integration.health))
+        } else {
+            IntegrationStatusLabel(integration.status)
+        }
     }
+}
+
+@Composable
+private fun IntegrationStatusLabel(status: IntegrationStatus) {
+    Text(
+        text = when (status) {
+            IntegrationStatus.ACTIVE ->
+                stringResource(R.string.screen_dashboard_integration_active)
+            IntegrationStatus.PENDING ->
+                stringResource(R.string.screen_dashboard_integration_pending)
+        },
+        style = MaterialTheme.typography.labelMedium,
+        color = when (status) {
+            IntegrationStatus.ACTIVE -> MaterialTheme.colorScheme.primary
+            IntegrationStatus.PENDING -> MaterialTheme.colorScheme.tertiary
+        }
+    )
 }
 
 private val ROW_ICON_SIZE = 32.dp

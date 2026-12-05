@@ -64,6 +64,9 @@ fun NavGraphBuilder.settingsDestination(navController: NavController) {
         SettingsDestinationContent(
             onOpenBackgroundDelivery = {
                 navController.navigate(Routes.BACKGROUND_DELIVERY_SETTINGS)
+            },
+            onOpenIntegrationHealth = {
+                navController.navigate(Routes.INTEGRATION_HEALTH_DEBUG)
             }
         )
     }
@@ -76,7 +79,10 @@ fun NavGraphBuilder.settingsDestination(navController: NavController) {
  * "Renew cert now" callback into [SettingsContent].
  */
 @Composable
-private fun SettingsDestinationContent(onOpenBackgroundDelivery: () -> Unit) {
+private fun SettingsDestinationContent(
+    onOpenBackgroundDelivery: () -> Unit,
+    onOpenIntegrationHealth: () -> Unit
+) {
     val viewModel: SettingsViewModel = koinViewModel()
     val state by viewModel.state.collectAsState()
     val showAll by viewModel.showAllMcpMessages.collectAsState()
@@ -119,6 +125,7 @@ private fun SettingsDestinationContent(onOpenBackgroundDelivery: () -> Unit) {
         // Debug-only button (gated in SettingsContent via BuildConfig.DEBUG).
         // Route through the scheduler so WorkManager wiring stays in :work.
         onRenewCertNow = { CertRenewalScheduler.enqueueOneShot(settingsContext) },
+        onOpenIntegrationHealth = onOpenIntegrationHealth,
         onRetry = viewModel::refresh
     )
 }

@@ -272,6 +272,7 @@ fun SettingsContent(
     onCrashReportingToggled: (Boolean) -> Unit = {},
     onOpenPrivacy: () -> Unit = {},
     onRenewCertNow: () -> Unit = {},
+    onOpenIntegrationHealth: () -> Unit = {},
     showDeveloperSection: Boolean = BuildConfig.DEBUG,
     onRetry: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -642,7 +643,10 @@ fun SettingsContent(
 
         if (showDeveloperSection) {
             Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
-            DeveloperSection(onRenewCertNow = onRenewCertNow)
+            DeveloperSection(
+                onRenewCertNow = onRenewCertNow,
+                onOpenIntegrationHealth = onOpenIntegrationHealth
+            )
         }
 
         Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_xl)))
@@ -660,8 +664,33 @@ fun SettingsContent(
  * so the scheduler owns the `WorkManager` coupling instead of the UI layer.
  */
 @Composable
-private fun DeveloperSection(onRenewCertNow: () -> Unit) {
+private fun DeveloperSection(onRenewCertNow: () -> Unit, onOpenIntegrationHealth: () -> Unit) {
     SectionHeader(stringResource(R.string.screen_settings_section_developer))
+    SettingsSectionCard {
+        // #844: every integration's last-20-call numbers.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(dimensionResource(R.dimen.spacing_lg)),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.health_debug_title),
+                    style = MaterialTheme.typography.bodyLarge
+                )
+                Text(
+                    text = stringResource(R.string.health_debug_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            TextButton(onClick = onOpenIntegrationHealth) {
+                Text(stringResource(R.string.health_debug_open))
+            }
+        }
+    }
+    Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_md)))
     SettingsSectionCard {
         Column(modifier = Modifier.padding(dimensionResource(R.dimen.spacing_lg))) {
             var enqueuedLabelVisible by remember { mutableStateOf(false) }

@@ -38,8 +38,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.rousecontext.app.R
+import com.rousecontext.app.health.IntegrationHealthState
 import com.rousecontext.app.thirdparty.ThirdPartyCondition
 import com.rousecontext.app.thirdparty.ThirdPartyProvider
+import com.rousecontext.app.ui.components.IntegrationHealthSection
 import com.rousecontext.app.ui.components.ListDivider
 import com.rousecontext.app.ui.components.ListRow
 import com.rousecontext.app.ui.components.SectionHeader
@@ -47,6 +49,7 @@ import com.rousecontext.app.ui.components.ToolCallRow
 import com.rousecontext.app.ui.components.appBarColors
 import com.rousecontext.app.ui.navigation.ConfigureNavBar
 import com.rousecontext.app.ui.theme.RouseContextTheme
+import com.rousecontext.mcp.core.ToolCallCaps
 
 /** One row in the authorized-clients list. */
 @Immutable
@@ -73,7 +76,11 @@ data class IntegrationManageState(
     /** Picks the built-in glyph in the header; empty shows no header. */
     val integrationId: String = "",
     /** Set for a third-party provider (#851). */
-    val thirdParty: ThirdPartyProvider? = null
+    val thirdParty: ThirdPartyProvider? = null,
+    /** Integration health (#844): the misbehaving details when over a budget. */
+    val health: IntegrationHealthState? = null,
+    /** "Now" for dating the last errors; null reads the clock. Fixed in screenshot tests. */
+    val healthNowMs: Long? = null
 ) {
     /** A provider paused on a signing change shows only the review (#843). */
     val needsSigningReview: Boolean
@@ -278,9 +285,18 @@ private fun IntegrationManageBody(
 
             ManageHeader(state)
 
-            // #844's misbehaving details (budget section) go here, on this page,
-            // for built-ins and third-party alike, once integration-health data
-            // exists. Nothing measures it yet, so the slot is empty.
+            // #844: misbehaving details on this page, built-ins and third-party alike.
+            val health = state.health
+            if (health != null && health.isMisbehaving) {
+                IntegrationHealthSection(
+                    health = health,
+                    thirdParty = state.thirdParty != null,
+                    responseCapBytes = state.thirdParty?.responseLimitBytes
+                        ?: ToolCallCaps.MAX_RESPONSE_BYTES,
+                    nowMs = state.healthNowMs ?: System.currentTimeMillis()
+                )
+                Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_lg)))
+            }
 
             // -- Authorized Clients (top) --
             SectionHeader(stringResource(R.string.screen_integration_manage_authorized_clients))

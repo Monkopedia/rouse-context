@@ -1,5 +1,7 @@
 package com.rousecontext.integrations.external
 
+import com.rousecontext.mcp.core.ToolCallCaps
+import com.rousecontext.provider.McpProviderContract
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -41,5 +43,17 @@ class ToolLimitsTest {
         assertTrue(id, Regex("ext-[0-9a-f]{12}").matches(id))
         assertEquals(id, ExternalIntegrationIds.forPackage("com.rousecontext.sampleprovider"))
         assertTrue(id != ExternalIntegrationIds.forPackage("com.example.other"))
+    }
+
+    @Test
+    fun `the provider ceiling and timeout are the same hard caps built-ins run under (#844)`() {
+        assertEquals(
+            ToolCallCaps.MAX_RESPONSE_BYTES,
+            McpProviderContract.MAX_RESPONSE_BYTES_CEILING
+        )
+        assertEquals(
+            ToolCallCaps.TIMEOUT_MS,
+            ExternalProviderPolicy.CALL_TIMEOUT_MS
+        )
     }
 }

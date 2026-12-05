@@ -175,6 +175,29 @@ class ExternalProviderDirectoryTest {
     }
 
     @Test
+    fun `an enabled provider carries its response cap for the health view (#844)`() = runBlocking {
+        val h = harness()
+        h.device.install(recipes, "Recipe Box", certA, limits = listOf("*=2097152"))
+        h.device.install(trails, "Trail Log", certB)
+        h.manager.awaitReady()
+        h.directory.enable(recipes, shareClientName = false)
+        h.directory.enable(trails, shareClientName = false)
+        waitFor { h.manager.allRecords.value.size == 2 }
+        assertEquals(
+            2 * 1024 * 1024,
+            h.directory.provider(ExternalIntegrationIds.forPackage(recipes))!!
+                .responseLimitBytes
+        )
+        // No declaration: the default limit applies.
+        assertEquals(
+            ToolLimits.parse(emptyList()).defaultLimit,
+            h.directory.provider(ExternalIntegrationIds.forPackage(trails))!!
+                .responseLimitBytes
+        )
+        coroutineContext.cancelChildren()
+    }
+
+    @Test
     fun `enabled providers report needs-update, signing changes and the client-name choice`() =
         runBlocking {
             val h = harness()

@@ -112,6 +112,11 @@ fun ToolCallRow(entry: AuditHistoryEntry, onClick: (() -> Unit)? = null) {
                     )
                 }
             }
+            if (entry.capHit != null) {
+                // #844: the call hit a hard cap; the AI got a tool error instead.
+                Spacer(modifier = Modifier.height(THIRD_PARTY_LINE_GAP_DP.dp))
+                CapHitMarker(entry.capHit)
+            }
         }
     }
 }
