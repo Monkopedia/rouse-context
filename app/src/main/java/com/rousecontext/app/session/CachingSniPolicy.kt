@@ -13,12 +13,17 @@ import com.rousecontext.tunnel.CertificateStore
  * a rotation or wipe takes effect on the very next lookup. A store that
  * reports no revision is read every time.
  *
+ * Only a successful read is cached. A `null` from the store means no secrets
+ * file, or one it could not read or parse, and a thrown read is a failure
+ * too; neither is cached, so a transient failure heals on the next request
+ * instead of answering 421 until the next rotation.
+ *
  * Lock-free: two callers racing on a stale cache both re-read, which is
  * harmless, and each publishes a consistent (revision, secrets) pair.
  */
 class CachingSniPolicy(private val store: CertificateStore) : SniPolicy {
 
-    private class Snapshot(val revision: Long, val secrets: Map<String, String>?)
+    private class Snapshot(val revision: Long, val secrets: Map<String, String>)
 
     @Volatile
     private var cached: Snapshot? = null
@@ -30,7 +35,7 @@ class CachingSniPolicy(private val store: CertificateStore) : SniPolicy {
         val revision = store.integrationSecretsRevision()
             ?: return store.getIntegrationSecrets()
         cached?.takeIf { it.revision == revision }?.let { return it.secrets }
-        val secrets = store.getIntegrationSecrets()
+        val secrets = store.getIntegrationSecrets() ?: return null
         cached = Snapshot(revision, secrets)
         return secrets
     }
