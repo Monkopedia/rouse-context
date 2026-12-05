@@ -10,9 +10,10 @@ import kotlinx.coroutines.CancellationException
  * The SPKI half of the CT check (issue #754).
  *
  * For each logged certificate (a precert/cert pair counts once, grouped by serial):
- * 1. Find its key, cheapest source first: inline on the entry (Certspotter listing),
- *    Certspotter's per-serial facts, the durable crt.sh-id cache, and only then a
- *    crt.sh download. Expired certificates are never downloaded.
+ * 1. Find its key: inline on the entry (Certspotter listing) or the durable crt.sh-id
+ *    cache first, with no request; expired certificates stop there. Otherwise
+ *    Certspotter's per-serial facts (one request per check, only when something is
+ *    missing), and a crt.sh download only as a last resort.
  * 2. A key in [knownKeys] is expected.
  * 3. A foreign key is exempt only if a log-assigned SCT timestamp shows it was logged
  *    before [installEpochMs] (a previous holder of a reused subdomain). `notBefore` is
@@ -49,15 +50,23 @@ internal class CtKeyClassifier(
     private enum class Verdict { EXPECTED, FOREIGN, UNVERIFIABLE }
 
     private suspend fun classifyGroup(group: List<CtLogEntry>): Verdict {
-        val expired = group.all { entry -> parseCtDate(entry.notAfter)?.let { it < nowMs } == true }
-        val known = knownFact(group)
-        val attempt = if (known == null && !expired) download(group, needTime = false) else null
-        val fact = known ?: attempt?.fact
+        var fact = localFact(group)
+        var failed = false
+        if (fact == null) {
+            val expired = group.all { e -> parseCtDate(e.notAfter)?.let { it < nowMs } == true }
+            // Expired and never seen: out of scope, and not worth a third-party request.
+            if (expired) return Verdict.EXPECTED
+            fact = certspotterFact(group)
+            if (fact == null) {
+                val attempt = download(group, needTime = false)
+                fact = attempt.fact
+                failed = attempt.failed
+            }
+        }
         return when {
-            fact == null && expired -> Verdict.EXPECTED // never downloaded, out of scope
             fact == null -> Verdict.UNVERIFIABLE
             fact.spkiSha256 in knownKeys -> Verdict.EXPECTED
-            else -> classifyForeign(group, fact, attempt?.failed == true)
+            else -> classifyForeign(group, fact, failed)
         }
     }
 
@@ -67,6 +76,7 @@ internal class CtKeyClassifier(
         earlierDownloadFailed: Boolean
     ): Verdict {
         var loggedAt = fact.loggedAtEpochMs
+            ?: certspotterFact(group)?.takeIf { it.spkiSha256 == fact.spkiSha256 }?.loggedAtEpochMs
         var failed = earlierDownloadFailed
         if (loggedAt == null) {
             // Only a precert seen so far: the final cert in the pair carries the SCTs.
@@ -81,19 +91,29 @@ internal class CtKeyClassifier(
         }
     }
 
-    /** Key fact without any download: inline, Certspotter, or the durable cache. */
-    private suspend fun knownFact(group: List<CtLogEntry>): CtKeyFact? {
-        group.firstNotNullOfOrNull { it.inlineFact() }?.let { return it }
-        val serial = group.first().serialNumber.takeIf { it.isNotBlank() }
-            ?.let(CtCertificates::normalizeSerial)
-        if (serial != null) {
-            certspotterFacts()[serial]?.let { return it }
-        }
-        return cachedFacts(group).maxByOrNull { if (it.loggedAtEpochMs != null) 1 else 0 }
-    }
+    /**
+     * Key fact with no network request: inline on the entry, or from the durable cache
+     * (preferring one that carries a log time). The steady-state path: once every live
+     * certificate is cached, a check makes no request beyond the crt.sh search.
+     */
+    private suspend fun localFact(group: List<CtLogEntry>): CtKeyFact? =
+        group.firstNotNullOfOrNull { it.inlineFact() }
+            ?: group.filter { it.id > 0 }
+                .mapNotNull { cache.get(it.id) }
+                .maxByOrNull { if (it.loggedAtEpochMs != null) 1 else 0 }
 
-    private suspend fun cachedFacts(group: List<CtLogEntry>): List<CtKeyFact> =
-        group.filter { it.id > 0 }.mapNotNull { cache.get(it.id) }
+    /**
+     * Certspotter's fact for this group's serial. Certspotter is queried at most once
+     * per check, and only when a live certificate is missing from the cache; the
+     * result is cached under the group's crt.sh ids so it is never asked again.
+     */
+    private suspend fun certspotterFact(group: List<CtLogEntry>): CtKeyFact? {
+        val serial = group.first().serialNumber.takeIf { it.isNotBlank() }
+            ?.let(CtCertificates::normalizeSerial) ?: return null
+        val fact = certspotterFacts()[serial] ?: return null
+        group.filter { it.id > 0 }.forEach { cache.put(it.id, fact) }
+        return fact
+    }
 
     private suspend fun certspotterFacts(): Map<String, CtKeyFact> = certspotterFacts ?: try {
         keyFactSource.keyFacts(domain)

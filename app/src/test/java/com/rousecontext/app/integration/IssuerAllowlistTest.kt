@@ -90,7 +90,6 @@ class IssuerAllowlistTest {
                 "common_name": "*.$subdomain.$baseDomain",
                 "name_value": "*.$subdomain.$baseDomain",
                 "id": 1,
-                "entry_timestamp": "2025-01-01T00:00:00",
                 "not_before": "2025-01-01T00:00:00",
                 "not_after": "2026-01-01T00:00:00",
                 "serial_number": "01"

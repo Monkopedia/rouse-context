@@ -115,7 +115,7 @@ class CertspotterCtLogFetcherTest {
         }
 
     @Test
-    fun `key facts are keyed by serial with the earliest embedded SCT time`(): Unit = runBlocking {
+    fun `key facts are keyed by serial with the latest embedded SCT time`(): Unit = runBlocking {
         // A real final certificate (example.com, Sectigo) from a live
         // `expand=cert` response; two SCTs, earliest Sep 17 12:08:55.519 2026 GMT.
         val der = javaClass.getResourceAsStream("/ct/live-final-cert.der")!!.readBytes()
@@ -139,7 +139,7 @@ class CertspotterCtLogFetcherTest {
 
         val expected = CtKeyFact(
             "48613e13ccf2a48c01e2d4c4fd9abdc0cc9550a1f65d7beddfe9de083487a0ae",
-            1_789_646_935_519L
+            1_789_646_937_384L
         )
         assertEquals(mapOf("418551f6928dc225a6e0deeaa8465b76" to expected), facts)
         assertEquals("418551f6928dc225a6e0deeaa8465b76", entry.serialNumber)

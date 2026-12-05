@@ -9,7 +9,7 @@ import java.util.concurrent.ConcurrentHashMap
  * What the CT check needs to know about one logged certificate (issue #754).
  *
  * @property spkiSha256 lowercase hex SHA-256 of the DER `SubjectPublicKeyInfo`.
- * @property loggedAtEpochMs the earliest log-assigned SCT timestamp embedded in the
+ * @property loggedAtEpochMs the latest log-assigned SCT timestamp embedded in the
  *   final certificate, or null when only a precertificate (which carries no SCTs) was
  *   seen. Deliberately NOT `notBefore`: the CA chooses that and can backdate it.
  */
@@ -76,9 +76,9 @@ object CtCertificates {
     fun parse(der: ByteArray): X509Certificate = CertificateFactory.getInstance("X.509")
         .generateCertificate(ByteArrayInputStream(der)) as X509Certificate
 
-    /** Key fact for [cert]: its SPKI digest and earliest embedded SCT time. */
+    /** Key fact for [cert]: its SPKI digest and latest embedded SCT time. */
     fun keyFact(cert: X509Certificate): CtKeyFact =
-        CtKeyFact(CertKeyHistory.spkiSha256(cert), earliestSctEpochMs(cert))
+        CtKeyFact(CertKeyHistory.spkiSha256(cert), latestSctEpochMs(cert))
 
     /** Lowercase hex without separators or leading zeros, for matching across sources. */
     fun normalizeSerial(serial: String): String =
@@ -87,15 +87,19 @@ object CtCertificates {
     fun serialOf(cert: X509Certificate): String = normalizeSerial(cert.serialNumber.toString(16))
 
     /**
-     * Earliest timestamp among the v1 SCTs embedded in [cert], in epoch ms, or null if
+     * Latest timestamp among the v1 SCTs embedded in [cert], in epoch ms, or null if
      * there are none (precertificates never carry them) or the list is malformed.
-     * SCT signatures are not verified here.
+     *
+     * Latest, not earliest: SCT signatures are not verified here, so a malicious CA
+     * could add a fake old-dated SCT next to the real ones. Clients drop an SCT that
+     * doesn't verify, but we would not; taking the latest means a fake can only make
+     * a certificate look newer, never old enough to be exempted.
      */
-    fun earliestSctEpochMs(cert: X509Certificate): Long? {
+    fun latestSctEpochMs(cert: X509Certificate): Long? {
         val extension = cert.getExtensionValue(SCT_LIST_OID) ?: return null
         val tlsList = unwrapOctetString(extension)?.let(::unwrapOctetString) ?: return null
         return try {
-            sctTimestamps(tlsList).minOrNull()
+            sctTimestamps(tlsList).maxOrNull()
         } catch (_: IndexOutOfBoundsException) {
             null
         }

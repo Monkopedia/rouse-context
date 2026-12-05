@@ -6,6 +6,10 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -52,6 +56,55 @@ class CompositeCtLogFetcherTest {
 
         assertTrue(fallbackInvoked, "Fallback must be invoked when primary fails")
         assertEquals("fallback-result", result)
+    }
+
+    @Test
+    fun `a hanging primary times out and falls back (issue 754)`(): Unit = runBlocking {
+        // crt.sh has its own budget inside the check's overall 60s, so a hang falls
+        // back to Certspotter instead of timing the whole check out.
+        val composite = CompositeCtLogFetcher(
+            primary = fetcher { awaitCancellation() },
+            fallback = fetcher { "fallback-result" },
+            primaryTimeoutMs = 100
+        )
+
+        assertEquals("fallback-result", composite.fetch("abc123.rousecontext.com"))
+    }
+
+    @Test
+    fun `a hanging primary with a failing fallback reports the timeout`(): Unit = runBlocking {
+        val composite = CompositeCtLogFetcher(
+            primary = fetcher { awaitCancellation() },
+            fallback = fetcher { throw IOException("certspotter returned HTTP 503") },
+            primaryTimeoutMs = 100
+        )
+
+        val thrown = assertFailsWith<IOException> { composite.fetch("abc123.rousecontext.com") }
+        assertTrue(thrown.message!!.contains("crt.sh"), "was: ${thrown.message}")
+    }
+
+    @Test
+    fun `outer cancellation during the primary still propagates`(): Unit = runBlocking {
+        var fallbackInvoked = false
+        val started = CompletableDeferred<Unit>()
+        val composite = CompositeCtLogFetcher(
+            primary = fetcher {
+                started.complete(Unit)
+                awaitCancellation()
+            },
+            fallback = fetcher {
+                fallbackInvoked = true
+                "fallback-result"
+            },
+            primaryTimeoutMs = 60_000
+        )
+
+        val job = launch { composite.fetch("abc123.rousecontext.com") }
+        started.await()
+        job.cancelAndJoin()
+
+        assertTrue(job.isCancelled)
+        assertFalse(fallbackInvoked, "outer cancellation is not a primary failure")
     }
 
     @Test

@@ -29,12 +29,20 @@ source without key data "fail neither silently-verified nor falsely-alerted".
 
 **Delegated decisions (made in implementation, overridable):**
 - *Pre-install exemption.* A foreign-key certificate whose log-assigned SCT time
-  predates this install's first recorded key is not flagged: subdomains are
+  predates this install's first recorded key (latest embedded SCT; a fake
+  old-dated SCT can't win) is not flagged: subdomains are
   reused across installs, and alarming on a previous holder's certificates would
   fire on every reused name. Chosen by the coordinator on #892 review. No SCT time
   available means no exemption.
 - *Unreadable key → Warning.* Missing key data is reported through the existing
   Warning path (with its three-run debounce), not as a new surface.
+- *Privacy text: when Certspotter is contacted.* Certspotter used to be a
+  fallback only. Now the app also asks it when a new, unexpired certificate
+  appears whose key isn't cached yet, then caches the answer; in steady state a
+  check sends only the crt.sh search, as before. The privacy page
+  (`docs/user/privacy.md`), the F-Droid description and `docs/security.md` now
+  say so plainly. Order (cache, skip expired, Certspotter on a miss, crt.sh
+  download last) chosen by the coordinator on #892 re-review.
 
 **Context:** #754. A second, unauthorised certificate from the same CA read as
 Verified.

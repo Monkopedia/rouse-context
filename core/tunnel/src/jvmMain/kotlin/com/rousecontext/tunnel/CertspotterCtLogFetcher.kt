@@ -53,7 +53,7 @@ class CertspotterCtLogFetcher(
         // Map each issuance into a crt.sh-shaped entry, plus the key facts the
         // monitor's SPKI check needs (issue #754): `pubkey_sha256` (SHA-256 of the
         // DER SPKI -- verified against an expanded live cert), the serial, and the
-        // earliest SCT time embedded in the expanded cert. `id` stays 0 on purpose:
+        // latest SCT time embedded in the expanded cert. `id` stays 0 on purpose:
         // a Certspotter id is not a crt.sh id and must never reach the crt.sh
         // certificate download.
         val entries = issuances(domain).map { (issuance, cert) ->
@@ -63,7 +63,7 @@ class CertspotterCtLogFetcher(
                 notAfter = issuance.notAfter,
                 serialNumber = cert?.let(CtCertificates::serialOf).orEmpty(),
                 spkiSha256 = issuance.pubkeySha256 ?: cert?.let(CertKeyHistory::spkiSha256),
-                loggedAtEpochMs = cert?.let(CtCertificates::earliestSctEpochMs)
+                loggedAtEpochMs = cert?.let(CtCertificates::latestSctEpochMs)
             )
         }
         return json.encodeToString(entries)
@@ -79,7 +79,7 @@ class CertspotterCtLogFetcher(
             val spki = issuance.pubkeySha256?.let(CertKeyHistory::normalize)
                 ?: CertKeyHistory.spkiSha256(cert)
             CtCertificates.serialOf(cert) to
-                CtKeyFact(spki, CtCertificates.earliestSctEpochMs(cert))
+                CtKeyFact(spki, CtCertificates.latestSctEpochMs(cert))
         }.toMap()
 
     private suspend fun issuances(

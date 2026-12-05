@@ -69,6 +69,7 @@ class CtLogMonitorKeyHistoryTest {
         val timeBudgetMs: Long = 10_000
     ) {
         val downloaded = mutableListOf<Long>()
+        var certspotterCalls = 0
         val monitor = CtLogMonitor(
             certificateStore = store,
             ctLogFetcher = FakeCtLogFetcher(response = entries.joinToString(",", "[", "]")),
@@ -80,7 +81,10 @@ class CtLogMonitorKeyHistoryTest {
                 if (id in failingDownloads) throw IOException("crt.sh returned HTTP 502")
                 (downloads[id] ?: throw AssertionError("unexpected download of $id")).encoded
             },
-            keyFactSource = { facts ?: throw IOException("certspotter down") },
+            keyFactSource = {
+                certspotterCalls++
+                facts ?: throw IOException("certspotter down")
+            },
             keyFactCache = cache,
             timeBudgetMs = timeBudgetMs,
             clock = { now }
@@ -255,6 +259,75 @@ class CtLogMonitorKeyHistoryTest {
 
         assertIs<SecurityCheckResult.Warning>(h.check())
     }
+
+    @Test
+    fun `steady state contacts crt sh search only - no Certspotter, no downloads`(): Unit =
+        runBlocking {
+            // Privacy (#892 review): with nothing new logged, a check must make exactly
+            // the request it made before #754 -- the crt.sh search -- and nothing else.
+            val cache = InMemoryCtKeyFactCache()
+            val first = Harness(
+                entries = listOf(crtShFor(1, own), crtShFor(2, own)),
+                history = history(own),
+                facts = mapOf(CtTestCerts.serial(own) to factFor(own)),
+                cache = cache
+            )
+            assertEquals(SecurityCheckResult.Verified, first.check())
+            assertEquals(1, first.certspotterCalls, "a new cert is looked up once")
+
+            val steady = Harness(
+                entries = listOf(crtShFor(1, own), crtShFor(2, own)),
+                history = history(own),
+                facts = mapOf(CtTestCerts.serial(own) to factFor(own)),
+                cache = cache
+            )
+            assertEquals(SecurityCheckResult.Verified, steady.check())
+            assertEquals(0, steady.certspotterCalls)
+            assertEquals(emptyList(), steady.downloaded)
+        }
+
+    @Test
+    fun `expired uncached certs do not trigger a Certspotter lookup`(): Unit = runBlocking {
+        val h = Harness(
+            entries = listOf(
+                crtSh(
+                    9,
+                    serial = "0a",
+                    notBeforeMs = daysFromNow(-200),
+                    notAfterMs = daysFromNow(-110)
+                )
+            ),
+            history = history(own),
+            facts = emptyMap()
+        )
+
+        assertEquals(SecurityCheckResult.Verified, h.check())
+        assertEquals(0, h.certspotterCalls)
+    }
+
+    @Test
+    fun `a fake old-dated SCT next to real ones does not exempt a foreign cert`(): Unit =
+        runBlocking {
+            // A malicious CA can embed an extra SCT dated before the install. Clients
+            // ignore an SCT whose signature doesn't verify; we don't verify, so the
+            // LATEST SCT dates the entry.
+            val withFakeSct = CtTestCerts.generate(
+                notBeforeMs = daysFromNow(-3),
+                sctTimestampsMs = listOf(
+                    daysFromNow(-3),
+                    daysFromNow(-3) + 1_000,
+                    installEpoch - 300 * DAY_MS // fake
+                )
+            )
+            val h = Harness(
+                entries = listOf(crtShFor(5, withFakeSct)),
+                history = history(own),
+                facts = null,
+                downloads = mapOf(5L to withFakeSct)
+            )
+
+            assertIs<SecurityCheckResult.Alert>(h.check())
+        }
 
     @Test
     fun `crt sh entries are classified from Certspotter facts without downloads`(): Unit =
@@ -442,10 +515,10 @@ class CtLogMonitorKeyHistoryTest {
     }
 
     @Test
-    fun `earliest embedded SCT is the log time and precerts have none`() {
-        assertEquals(daysFromNow(-10), CtCertificates.earliestSctEpochMs(foreignLogged))
+    fun `latest embedded SCT is the log time and precerts have none`() {
+        assertEquals(daysFromNow(-10) + 5_000, CtCertificates.latestSctEpochMs(foreignLogged))
         val precert = CtTestCerts.generate(precert = true)
-        assertEquals(null, CtCertificates.earliestSctEpochMs(precert))
+        assertEquals(null, CtCertificates.latestSctEpochMs(precert))
     }
 
     @Test
