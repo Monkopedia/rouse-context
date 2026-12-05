@@ -97,11 +97,13 @@ import com.rousecontext.notifications.audit.AuditDatabase
 import com.rousecontext.notifications.audit.PerCallObserver
 import com.rousecontext.notifications.audit.RoomAuditListener
 import com.rousecontext.notifications.create
+import com.rousecontext.tunnel.CertKeyHistory
 import com.rousecontext.tunnel.CertProvisioningFlow
 import com.rousecontext.tunnel.CertRenewalFlow
 import com.rousecontext.tunnel.CertificateStore
 import com.rousecontext.tunnel.CertspotterCtLogFetcher
 import com.rousecontext.tunnel.CompositeCtLogFetcher
+import com.rousecontext.tunnel.CrtShCertificateResolver
 import com.rousecontext.tunnel.CsrGenerator
 import com.rousecontext.tunnel.CtLogFetcher
 import com.rousecontext.tunnel.CtLogMonitor
@@ -154,6 +156,7 @@ import org.koin.core.module.dsl.singleOf
 import org.koin.core.module.dsl.viewModel
 import org.koin.core.qualifier.named
 import org.koin.dsl.bind
+import org.koin.dsl.binds
 import org.koin.dsl.module
 
 /**
@@ -234,7 +237,7 @@ val appModule = module {
     // --- Certificate store ---
     single {
         FileCertificateStore(androidContext())
-    } bind CertificateStore::class
+    } binds arrayOf(CertificateStore::class, CertKeyHistory::class)
 
     // --- Device identity key (Android Keystore, StrongBox/TEE) ---
     single<DeviceKeyManager> { AndroidKeystoreDeviceKeyManager(crashReporter = get()) }
@@ -579,7 +582,9 @@ val appModule = module {
             certificateStore = get(),
             ctLogFetcher = get(),
             expectedIssuers = EXPECTED_CERT_ISSUERS,
-            baseDomain = BuildConfig.BASE_DOMAIN
+            baseDomain = BuildConfig.BASE_DOMAIN,
+            keyHistory = get(),
+            certResolver = CrtShCertificateResolver()
         )
     }
     single { SelfCertVerifier(certificateStore = get()) }

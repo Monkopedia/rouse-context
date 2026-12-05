@@ -111,7 +111,9 @@ class CtLogMonitorCancellationTest {
             certificateStore = store,
             ctLogFetcher = fetcher,
             expectedIssuers = setOf("C=US, O=Google Trust Services, CN=WE1"),
-            baseDomain = "rousecontext.com"
+            baseDomain = "rousecontext.com",
+            keyHistory = InMemoryCertKeyHistory(),
+            certResolver = { error("no SPKI downloads expected") }
         )
 
     /** Store whose `getSubdomain` raises whatever the test hands it. */

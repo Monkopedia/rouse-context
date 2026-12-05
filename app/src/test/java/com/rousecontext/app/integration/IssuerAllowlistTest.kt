@@ -2,6 +2,7 @@ package com.rousecontext.app.integration
 
 import com.rousecontext.app.di.EXPECTED_CERT_ISSUERS
 import com.rousecontext.app.integration.harness.AppIntegrationTestHarness
+import com.rousecontext.tunnel.CertKeyHistory
 import com.rousecontext.tunnel.CertificateStore
 import com.rousecontext.tunnel.CtLogFetcher
 import com.rousecontext.tunnel.CtLogMonitor
@@ -104,7 +105,9 @@ class IssuerAllowlistTest {
             certificateStore = certStore,
             ctLogFetcher = fetcher,
             expectedIssuers = setOf(issuerDn),
-            baseDomain = baseDomain
+            baseDomain = baseDomain,
+            keyHistory = harness.koin.get<CertKeyHistory>(),
+            certResolver = { error("canned entry predates the install; no download expected") }
         )
 
         val result = monitor.check()

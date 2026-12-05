@@ -2,6 +2,8 @@ package com.rousecontext.app.cert
 
 import android.content.Context
 import android.util.Log
+import com.rousecontext.tunnel.CertKeyHistory
+import com.rousecontext.tunnel.CertKeyRecord
 import com.rousecontext.tunnel.CertificateStore
 import java.io.File
 import java.io.FileOutputStream
@@ -15,6 +17,8 @@ import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Base64
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -32,7 +36,9 @@ import kotlinx.serialization.json.jsonPrimitive
  * fingerprints. The historical PEM-key hooks on [CertificateStore] inherit
  * deprecated no-op / null defaults.
  */
-class FileCertificateStore(private val context: Context) : CertificateStore {
+class FileCertificateStore(private val context: Context) :
+    CertificateStore,
+    CertKeyHistory {
 
     private val filesDir get() = context.filesDir
     private val certFile get() = File(filesDir, CERT_PEM_FILE)
@@ -43,6 +49,10 @@ class FileCertificateStore(private val context: Context) : CertificateStore {
     private val fingerprintsFile get() = File(filesDir, FINGERPRINTS_FILE)
     private val fingerprintBootstrapMarkerFile get() =
         File(filesDir, FINGERPRINT_BOOTSTRAP_MARKER_FILE)
+    private val keyHistoryFile get() = File(filesDir, CERT_KEY_HISTORY_FILE)
+
+    /** Serialises read-modify-write of [keyHistoryFile] (store + CT monitor both record). */
+    private val keyHistoryLock = Mutex()
 
     override suspend fun storeCertificate(pemChain: String) {
         certFile.writeText(pemChain)
@@ -53,6 +63,49 @@ class FileCertificateStore(private val context: Context) : CertificateStore {
         val leaf = parsePemCertificates(pemChain).firstOrNull()
         if (leaf != null) {
             storeFingerprint(sha256Fingerprint(leaf.encoded))
+            // Issue #754: issuance and renewal both land here, so this is where a
+            // newly certified key joins the history the CT check matches against.
+            record(
+                CertKeyHistory.spkiSha256(leaf),
+                minOf(System.currentTimeMillis(), leaf.notBefore.time)
+            )
+        }
+    }
+
+    // --- CertKeyHistory (issue #754) ---
+    //
+    // One line per key: "<lowercase hex SPKI SHA-256> <first-seen epoch ms>".
+    // Fingerprints only -- never key or certificate material. Bounded by
+    // CertKeyHistory.MAX_ENTRIES. Deliberately NOT removed by clear() or
+    // clearCertificates(): a key that was certified for this hostname stays
+    // expected for as long as its certificates can show up in CT logs.
+
+    override suspend fun record(spkiSha256: String, firstSeenEpochMs: Long) {
+        keyHistoryLock.withLock {
+            val current = readKeyHistory()
+            val updated = CertKeyHistory.merge(current, spkiSha256, firstSeenEpochMs)
+            if (updated != current) {
+                atomicWrite(
+                    keyHistoryFile,
+                    updated.joinToString("") { "${it.spkiSha256} ${it.firstSeenEpochMs}\n" }
+                )
+            }
+        }
+    }
+
+    override suspend fun entries(): List<CertKeyRecord> =
+        keyHistoryLock.withLock { readKeyHistory() }
+
+    private fun readKeyHistory(): List<CertKeyRecord> {
+        if (!keyHistoryFile.exists()) return emptyList()
+        return keyHistoryFile.readLines().mapNotNull { line ->
+            val parts = line.trim().split(' ')
+            val epoch = parts.getOrNull(1)?.toLongOrNull()
+            if (parts.size == 2 && epoch != null && SPKI_HEX.matches(parts[0])) {
+                CertKeyRecord(parts[0], epoch)
+            } else {
+                null
+            }
         }
     }
 
@@ -386,6 +439,8 @@ class FileCertificateStore(private val context: Context) : CertificateStore {
         private const val LEGACY_SECRET_PREFIX_FILE = "rouse_secret_prefix.txt"
         private const val FINGERPRINTS_FILE = "rouse_fingerprints.txt"
         private const val FINGERPRINT_BOOTSTRAP_MARKER_FILE = "rouse_fingerprint_bootstrapped"
+        private const val CERT_KEY_HISTORY_FILE = "rouse_cert_key_history.txt"
+        private val SPKI_HEX = Regex("[0-9a-f]{64}")
         private const val KEY_ALIAS = "rouse_device_key"
         private const val ENCRYPTION_KEY_ALIAS = "rouse_key_encryption_key"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"

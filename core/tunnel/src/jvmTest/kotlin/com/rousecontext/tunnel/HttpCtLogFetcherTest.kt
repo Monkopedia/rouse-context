@@ -325,7 +325,9 @@ class HttpCtLogFetcherTest {
             certificateStore = store,
             ctLogFetcher = fetcher,
             expectedIssuers = setOf("C=US, O=Let's Encrypt, CN=R3"),
-            baseDomain = "rousecontext.com"
+            baseDomain = "rousecontext.com",
+            keyHistory = InMemoryCertKeyHistory(),
+            certResolver = { error("no SPKI downloads expected") }
         )
 
         val result = monitor.check()

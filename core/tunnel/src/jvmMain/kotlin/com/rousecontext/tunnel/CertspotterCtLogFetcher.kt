@@ -17,7 +17,8 @@ import kotlinx.serialization.json.Json
  * 502/503 for minutes at a time, outlasting [HttpCtLogFetcher]'s retry window,
  * which would otherwise surface a false "Could not reach CT log service" warning.
  *
- * Certspotter returns a JSON array of issuance objects, each with a nested
+ * Certspotter returns a JSON array of issuance objects, each with `pubkey_sha256`
+ * (the SPKI digest [CtLogMonitor] matches against the key history) and a nested
  * `issuer.name` DN string. VERIFIED against live data: that string is
  * byte-identical to crt.sh's `issuer_name` (same `C=US, O=..., CN=...` DN order
  * and comma-space separators), so no normalization is needed -- we map each
@@ -47,14 +48,30 @@ class CertspotterCtLogFetcher(
             throw IOException("certspotter returned HTTP ${response.status.value}")
         }
         val issuances = json.decodeFromString<List<CertspotterIssuance>>(response.bodyAsText())
-        // Map each issuance's issuer.name straight into a crt.sh-shaped entry.
-        // The monitor only reads issuer_name, so the other fields stay default.
-        val entries = issuances.map { CtLogEntry(issuerName = it.issuer.name) }
+        // Map each issuance into a crt.sh-shaped entry. Certspotter reports the
+        // key inline as `pubkey_sha256` (SHA-256 of the DER SPKI -- verified against
+        // an expanded live cert), so the monitor never downloads these (issue #754).
+        // `id` stays 0 on purpose: a Certspotter id is not a crt.sh id and must never
+        // reach the crt.sh certificate download. Certspotter has no log timestamp, so
+        // `not_before` is what the monitor dates these entries by.
+        val entries = issuances.map {
+            CtLogEntry(
+                issuerName = it.issuer.name,
+                notBefore = it.notBefore,
+                notAfter = it.notAfter,
+                spkiSha256 = it.pubkeySha256
+            )
+        }
         return json.encodeToString(entries)
     }
 
     @Serializable
-    private data class CertspotterIssuance(val issuer: CertspotterIssuer = CertspotterIssuer())
+    private data class CertspotterIssuance(
+        val issuer: CertspotterIssuer = CertspotterIssuer(),
+        @SerialName("pubkey_sha256") val pubkeySha256: String? = null,
+        @SerialName("not_before") val notBefore: String = "",
+        @SerialName("not_after") val notAfter: String = ""
+    )
 
     @Serializable
     private data class CertspotterIssuer(@SerialName("name") val name: String = "")

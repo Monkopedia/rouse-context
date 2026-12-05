@@ -79,6 +79,42 @@ class CertspotterCtLogFetcherTest {
     }
 
     @Test
+    fun `fetch carries pubkey_sha256 and not_before for SPKI classification (issue 754)`(): Unit =
+        runBlocking {
+            // Live Certspotter issuances report `pubkey_sha256` (SHA-256 of the DER SPKI,
+            // verified against an expanded cert) by default, so no per-entry download is
+            // needed on this path.
+            val spki = "48613e13ccf2a48c01e2d4c4fd9abdc0cc9550a1f65d7beddfe9de083487a0ae"
+            val certspotterJson = """
+                [
+                  {
+                    "id": "17232708246",
+                    "pubkey_sha256": "$spki",
+                    "issuer": { "name": "C=US, O=Google Trust Services, CN=WR1" },
+                    "not_before": "2026-09-17T00:00:00Z",
+                    "not_after": "2026-12-13T21:47:42Z"
+                  }
+                ]
+            """.trimIndent()
+            val httpClient = mockClient(certspotterJson, HttpStatusCode.OK)
+            val fetcher = CertspotterCtLogFetcher(httpClient = httpClient)
+
+            val result = fetcher.fetch("abc123.rousecontext.com")
+
+            val entry = json.decodeFromString(ListSerializer(CtLogEntry.serializer()), result)
+                .single()
+            assertEquals(spki, entry.spkiSha256)
+            assertEquals("2026-09-17T00:00:00Z", entry.notBefore)
+            assertEquals(
+                0L,
+                entry.id,
+                "a Certspotter id must never reach the crt.sh certificate download"
+            )
+
+            httpClient.close()
+        }
+
+    @Test
     fun `fetch throws IOException on non-2xx`(): Unit = runBlocking {
         val httpClient = mockClient("upstream error", HttpStatusCode.BadGateway)
         val fetcher = CertspotterCtLogFetcher(httpClient = httpClient)
