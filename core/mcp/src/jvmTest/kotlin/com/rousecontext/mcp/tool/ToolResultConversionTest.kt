@@ -27,6 +27,14 @@ class ToolResultConversionTest {
     }
 
     @Test
+    fun `success extra content follows the primary block in order`() {
+        val r = ToolResult.Success("[]", extraContent = listOf("note one", "note two"))
+            .toCallToolResult()
+        val texts = r.content.map { (it as TextContent).text }
+        assertEquals(listOf("[]", "note one", "note two"), texts)
+    }
+
+    @Test
     fun `json serializes element into a text content block`() {
         val payload = buildJsonObject { put("ok", JsonPrimitive(true)) }
         val r = ToolResult.Json(payload).toCallToolResult()
