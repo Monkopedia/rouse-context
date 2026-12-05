@@ -80,7 +80,17 @@ class MyProviderService : McpProviderService() {
 
 If a session fails, it is logged and turned into EOF. It never crashes the provider.
 
-The library depends on the MCP Kotlin SDK (`kotlin-sdk-server`, the same version as the rest of the repo) and not on `:core:mcp`. Its Maven coordinates are `com.rousecontext:provider:1.0.0`, and the major version tracks the protocol version. The POM metadata is set up, so `publishToMavenLocal` works. Publishing to Maven Central is #853.
+The library depends on the MCP Kotlin SDK (`kotlin-sdk-server`, the same version as the rest of the repo) and not on `:core:mcp`. Its Maven coordinates are `com.rousecontext:provider:1.0.0`, and the major version tracks the protocol version. `publishToMavenLocal` works with no secrets; it builds unsigned.
+
+### Releasing the provider library
+
+`:provider` is the only module this repo publishes. It goes to Maven Central under `com.rousecontext`, through the Central Portal, by `.github/workflows/provider-publish.yml` (#853).
+
+- **Version.** Set `version` in `provider/build.gradle.kts`. The major version tracks `McpProviderContract.PROTOCOL_VERSION`: a protocol bump is a new major, and anything else is a minor or a patch within it.
+- **Tag.** Push `provider-v<version>` (for example `provider-v1.0.0`) on the commit to release. This tag name is separate from the app's `v*` release tags, and neither workflow fires on the other's. A manual run (`workflow_dispatch`) must also select a `provider-v*` tag. On a branch it refuses.
+- **Gates.** The workflow refuses to publish unless the tag's version equals the Gradle `version`. It then runs the release unit tests and the debug-pin check on the artifacts it is about to upload, and only after that signs them and uploads them with automatic release.
+- **Secrets.** `OSSRH_USERNAME` and `OSSRH_TOKEN` hold the Central Portal user token. `OSSRH_GPG_SECRET_KEY` holds the ASCII-armored signing key, and `OSSRH_GPG_SECRET_KEY_PASSWORD` its passphrase. They reach Gradle only as `ORG_GRADLE_PROJECT_*` environment variables (`mavenCentralUsername`, `mavenCentralPassword`, `signingInMemoryKey`, `signingInMemoryKeyPassword`), with `RELEASE_SIGNING_ENABLED=true`.
+- **A publish can't be undone.** Maven Central never deletes or replaces a released version. A bad release can only be followed by a new version, so check the version and the tagged commit before pushing the tag. If the run fails after the upload starts, look at the deployment in the Central Portal before re-running.
 
 ## Who may bind: the permission, and install order
 
