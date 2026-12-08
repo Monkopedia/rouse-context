@@ -6,6 +6,8 @@ import com.rousecontext.integrations.external.ExternalProviderManager
 import com.rousecontext.integrations.external.ExternalProviderRecord
 import com.rousecontext.integrations.external.PauseReason
 import com.rousecontext.integrations.external.SigningIdentity
+import com.rousecontext.integrations.external.ToolLimits
+import com.rousecontext.mcp.core.ToolCallCaps
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -184,7 +186,7 @@ class ExternalProviderDirectory(
             app = appFor(packageName, provider.displayName),
             description = provider.description,
             signingCerts = identity.currentSigners.sorted(),
-            responseLimitBytes = (limits.declared.values + limits.defaultLimit).max(),
+            responseLimitBytes = responseLimit(limits),
             condition = availability(provider, identity)
         )
     }
@@ -239,9 +241,14 @@ class ExternalProviderDirectory(
             app = appFor(record.packageName, found?.displayName ?: record.displayName),
             condition = condition,
             shareClientName = record.shareClientName,
-            settingsActivity = found?.settingsActivity
+            settingsActivity = found?.settingsActivity,
+            responseLimitBytes = found?.let { responseLimit(it.toolLimits) }
+                ?: ToolCallCaps.MAX_RESPONSE_BYTES
         )
     }
+
+    private fun responseLimit(limits: ToolLimits): Int =
+        (limits.declared.values + limits.defaultLimit).max()
 
     private suspend fun availability(
         provider: DiscoveredProvider,

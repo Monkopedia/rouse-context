@@ -14,6 +14,94 @@ Newest entries on top.
 
 ---
 
+## 2026-12-05 — Integration health: "Misbehaving" badge, details on Manage, hard caps for every call
+
+**Decision:** every integration, built-in and third-party, is measured over its
+last 20 calls on the phone. Going over a soft budget shows a "Misbehaving" badge
+(with a one-word reason) on its Home card and a details section at the top of
+its existing Manage page: which budget, the window's numbers against each
+budget, and the last errors. The badge clears on its own when the integration
+is back under every budget. Every `tools/call` now runs under hard caps of 30 s
+and 4 MB; a call over one is answered with a tool error and its audit row shows
+a "Cut off" mark. Debug builds get Settings > Developer > Integration health,
+listing every integration's numbers. A text search of notification history stops
+after 20 s and returns what it found, marked `truncated`, rather than hitting the
+30 s cap.
+
+**Approved by:** Jason, in session. Mockups approved 2026-11-30 (#845, details on
+the existing Manage page, built-ins included). Thresholds approved 2026-12-05
+("Sure"): hard caps 30 s and 4 MB; soft budgets p95 latency > 5 s, average
+response > 1 MB, errors or timeouts > 20%, all over the last 20 calls; the
+latency budget applies only once at least 10 calls are in the window. Surface
+approved 2026-12-05: badge only, no notification ("Badge only for now").
+
+**Deferred by owner to backlog** (Jason, in session, 2026-12-05): a
+Notifications "Can't save notification history on this device" badge reason
+for when capture keeps failing to encrypt (#847/#840 follow-up on #844). It was
+not in the approved #845 mockups and is not part of this change.
+
+**Delegated decisions (made in implementation, overridable):**
+- **Auto-pause not implemented; out of scope.** An over-budget integration is
+  only badged; nothing is paused or disabled automatically. Not an owner
+  decision.
+- **In memory only.** The numbers live in the app process and start empty
+  after a restart. Nothing is persisted, aggregated or sent anywhere. Persisting
+  the window would keep the badge across restarts; deferred as not needed yet.
+- **Details only while misbehaving.** The Manage page shows the section only
+  when a budget is over (the only state the mockups define); healthy pages are
+  unchanged. The debug screen shows numbers for every integration.
+- **p95 is nearest-rank**, so with 20 calls it is the 19th slowest, which is
+  what the approved headline "Slow: 1 in 20 calls takes X or longer" reads.
+- **The error-rate budget also needs 10 calls** (coordinator's decision): the
+  same minimum as the approved latency one, so one bad-argument error in a fresh
+  window does not badge an integration. The size budget judges whatever is in
+  the window.
+- **Each integration's own response cap is shown.** A third-party provider's
+  "Largest response" row and cut-off errors show its declared limit (for
+  example 2 MB); built-ins show 4 MB. The audit row's "Cut off" mark says
+  "response too large" without a size, since an audit row does not carry the
+  provider's limit.
+- **Last-error times are relative:** time only for today, "Yesterday" plus
+  time, else the short date plus time. The time uses the app's existing clock
+  format (`DisplayDateFormat.clockTime`, 24-hour, as on audit rows), not the
+  mockup's "10:41 AM".
+- **Notification text search deadline: 20 s.** Below the 30 s cap so a slow
+  scan returns partial matches with the existing `truncated` notice (#890/#898)
+  instead of a cut-off error.
+- **Debug screen route exists only in debug builds**, not just its Settings
+  entry.
+- **The "Latency (p50 / max)" row is shown for built-ins too** (the 06c mockup
+  omitted it for space only).
+- **"App crashes"** (third-party only) is the larger of calls cut short by the
+  provider stopping and binder deaths in the window, so a death mid-call counts
+  once.
+- **Built-in caps are enforced in the routing layer**; the third-party proxy
+  keeps enforcing its own (#856, so it can cancel the provider) and reports hits
+  the same way. Both use the same constants and the same error sentences.
+
+**Context:** #844 (owner direction 2026-11-30): measure every integration's
+latency, sizes and errors, and warn when one misbehaves, holding the built-ins
+to the same rules as third-party providers (#843). Before this, a built-in tool
+that hung had no timeout at all: the HTTP transport's 30 s wait never applied
+because the SDK runs the handler inline.
+
+**Alternatives considered:**
+- A notification the first time a budget trips: declined for now (badge only).
+- Auto-pausing a persistently over-budget provider: not implemented, out of
+  scope for #844.
+- A 24-hour window instead of the last 20 calls: the owner chose 20 calls.
+- Deriving the numbers from the audit log (persisted for free): would add size
+  columns to the audit table and tie health to audit retention; not needed for
+  an in-memory badge.
+
+**Trade-off accepted:** the badge does not survive a process restart, and an
+integration with fewer than 10 calls is never badged for latency or errors.
+
+**Relevant:** #844, #845 (mockups), #843, #856 (provider caps), #847/#840
+(notification key), #851.
+
+---
+
 ## 2026-12-05 — CT check matches the device's own keys; unreadable keys read "Unable to verify"
 
 **Decision:** the Trust card's CT log row reads "Verification failed" (Alert) for

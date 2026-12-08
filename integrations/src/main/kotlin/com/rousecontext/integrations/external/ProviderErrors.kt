@@ -1,5 +1,6 @@
 package com.rousecontext.integrations.external
 
+import com.rousecontext.mcp.core.ToolCallCaps
 import java.io.IOException
 import java.security.MessageDigest
 
@@ -70,18 +71,11 @@ sealed class ProviderException(message: String, cause: Throwable? = null) :
 
     /** The call hit Rouse's per-call timeout; a cancel was sent to the provider. */
     class TimedOut(providerName: String, timeoutMs: Long, cause: Throwable? = null) :
-        ProviderException(
-            "$providerName didn't respond within ${timeoutMs / MILLIS_PER_SECOND} seconds, " +
-                "so Rouse Context cancelled the request.",
-            cause
-        )
+        ProviderException(ToolCallCaps.timeoutMessage(providerName, timeoutMs), cause)
 
     /** The response was over the tool's limit; it was discarded and a cancel sent. */
     class ResponseTooLarge(providerName: String, tool: String, size: Int, limit: Int) :
-        ProviderException(
-            "$providerName returned $size bytes for $tool, over its $limit-byte limit, " +
-                "so Rouse Context discarded the response."
-        )
+        ProviderException(ToolCallCaps.responseTooLargeMessage(providerName, tool, size, limit))
 
     /**
      * The provider sent one message over [ExternalProviderPolicy.HOST_MAX_MESSAGE_BYTES].
@@ -104,8 +98,4 @@ sealed class ProviderException(message: String, cause: Throwable? = null) :
         ProviderException(
             "$providerName sent an invalid response ($detail)."
         )
-
-    private companion object {
-        const val MILLIS_PER_SECOND = 1000L
-    }
 }

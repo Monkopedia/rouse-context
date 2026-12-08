@@ -60,6 +60,8 @@ class ExternalProviderConnection(
     private val connectTimeoutMs: Long = ExternalProviderPolicy.CONNECT_TIMEOUT_MS,
     private val maxMessageBytes: Int = ExternalProviderPolicy.HOST_MAX_MESSAGE_BYTES,
     private val maxToolListBytes: Int = ExternalProviderPolicy.MAX_TOOL_LIST_BYTES,
+    /** The provider's process died (`linkToDeath`): counted for integration health (#844). */
+    private val onProcessDeath: () -> Unit = {},
     private val log: (String) -> Unit = {}
 ) {
     private class Active(val link: ProviderLink, val client: ProviderMcpClient, val job: Job)
@@ -262,6 +264,7 @@ class ExternalProviderConnection(
             client.start()
             connected.link.onDeath {
                 log("$providerName: process died")
+                onProcessDeath()
                 sessionScope.launch { client.close() }
             }
             // Bounded inside: every write and the wait for the reply.

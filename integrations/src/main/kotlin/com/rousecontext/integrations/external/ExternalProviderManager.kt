@@ -38,6 +38,8 @@ class ExternalProviderManager(
     private val clientVersion: String,
     private val blocklist: ProviderBlocklistCheck = ProviderBlocklistCheck.None,
     private val onRemoved: (integrationId: String) -> Unit = {},
+    /** A provider's process died (`linkToDeath`), for integration health (#844). */
+    private val onBinderDeath: (integrationId: String) -> Unit = {},
     private val log: (String) -> Unit = {},
     private val connectionFactory: (
         ExternalProviderRecord,
@@ -52,6 +54,7 @@ class ExternalProviderManager(
             clientVersion = clientVersion,
             toolLimits = { environment.find(record.packageName)?.toolLimits ?: ToolLimits.DEFAULT },
             preCheck = preCheck,
+            onProcessDeath = { onBinderDeath(record.integrationId) },
             log = log
         )
     }

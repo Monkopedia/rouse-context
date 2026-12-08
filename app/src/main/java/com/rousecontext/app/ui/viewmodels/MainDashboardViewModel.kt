@@ -8,6 +8,7 @@ import com.rousecontext.api.McpIntegration
 import com.rousecontext.api.deriveIntegrationState
 import com.rousecontext.app.McpUrlProvider
 import com.rousecontext.app.delivery.DeliveryActivation
+import com.rousecontext.app.health.IntegrationHealthState
 import com.rousecontext.app.thirdparty.ThirdPartyDirectory
 import com.rousecontext.app.thirdparty.auditLabel
 import com.rousecontext.app.ui.screens.BatteryOptimizationBanner
@@ -115,7 +116,9 @@ class MainDashboardViewModel(
      */
     cutoffTicker: Flow<Long> = defaultCutoffTicker(),
     /** Third-party providers (#851): their cards follow the built-ins. */
-    private val thirdParty: ThirdPartyDirectory = ThirdPartyDirectory.None
+    private val thirdParty: ThirdPartyDirectory = ThirdPartyDirectory.None,
+    /** Integration health by id (#844): the "Misbehaving" badge. */
+    integrationHealth: Flow<Map<String, IntegrationHealthState>> = flowOf(emptyMap())
 ) : ViewModel() {
 
     private val tunnelStateFlow = tunnelClient.state
@@ -150,8 +153,13 @@ class MainDashboardViewModel(
         spuriousWakesFlowStarted,
         deliveryActivationStarted,
         batteryExemptStarted,
-        combine(thirdParty.changes.onStart { emit(Unit) }, secureTlsAvailable) { _, tls -> tls }
-    ) { inputs, spurious, deliveryState, batteryExempt, secureTlsAvailable ->
+        combine(
+            thirdParty.changes.onStart { emit(Unit) },
+            secureTlsAvailable,
+            integrationHealth.onStart { emit(emptyMap()) }
+        ) { _, tls, health -> tls to health }
+    ) { inputs, spurious, deliveryState, batteryExempt, tlsAndHealth ->
+        val (secureTlsAvailable, health) = tlsAndHealth
         val tunnelState = inputs.tunnelState
         val recentEntries = inputs.recentEntries
         val certBanner = inputs.certBanner
@@ -177,7 +185,8 @@ class MainDashboardViewModel(
                     } else {
                         IntegrationStatus.PENDING
                     },
-                    url = urlProvider.buildUrl(integration.id) ?: ""
+                    url = urlProvider.buildUrl(integration.id) ?: "",
+                    health = health[integration.id]
                 )
             } else {
                 null
@@ -195,7 +204,8 @@ class MainDashboardViewModel(
                 },
                 url = urlProvider.buildUrl(provider.integrationId) ?: "",
                 thirdParty = provider.app,
-                condition = provider.condition
+                condition = provider.condition,
+                health = health[provider.integrationId]
             )
         }
 

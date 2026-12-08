@@ -53,7 +53,8 @@ class RoomAuditListener(
                 errorMessage = fieldEncryptor?.encrypt(null),
                 argumentsJson = fieldEncryptor?.encrypt(argsJson) ?: argsJson,
                 resultJson = fieldEncryptor?.encrypt(resultJson) ?: resultJson,
-                clientLabel = event.clientLabel
+                clientLabel = event.clientLabel,
+                capHit = event.capHit?.name
             )
         )
         perCallObserver?.onToolCallRecorded(event)

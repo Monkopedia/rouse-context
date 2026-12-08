@@ -226,6 +226,8 @@ Every failure is a tool error (`isError: true`) for that integration only, worde
 | Blocked / signing changed / not installed | As described under "Discovery and enabling" |
 | Client cancels | "<App>: the request was cancelled." The cancel is forwarded to the provider. |
 
+**Same caps as built-ins.** The 30 s and 4 MiB values are `ToolCallCaps` in `:core:mcp`; built-in tools run under them in the routing layer, with the same error sentences. The proxy declares `enforcesCallCaps`, so the routing layer does not wrap its calls a second time, and it reports a timeout or oversize hit (and a provider stopping mid-call) through the `ToolCallObservation` coroutine-context element. That marks the audit row "Cut off" and feeds the integration-health numbers, which also count binder deaths (`onProcessDeath`). See #844 and the 2026-12-05 entry in `docs/ux-decisions.md`.
+
 **Progress** notifications from a provider reach Rouse, but they are not forwarded to the AI client. Rouse's HTTP transport answers each request with a single JSON-RPC response and has no stream to carry them. The 30 s hard cap applies regardless of progress.
 
 ### Caller info

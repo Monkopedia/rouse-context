@@ -1,8 +1,11 @@
 package com.rousecontext.integrations.external
 
+import com.rousecontext.mcp.core.AuditListener
+import com.rousecontext.mcp.core.CapHit
 import com.rousecontext.mcp.core.DeviceCodeManager
 import com.rousecontext.mcp.core.InMemoryProviderRegistry
 import com.rousecontext.mcp.core.InMemoryTokenStore
+import com.rousecontext.mcp.core.ToolCallEvent
 import com.rousecontext.mcp.core.configureMcpRouting
 import io.ktor.client.HttpClient
 import io.ktor.client.request.header
@@ -12,6 +15,8 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -59,7 +64,9 @@ class ExternalProviderRoutingTest {
         val client: HttpClient,
         val token: String,
         val sessionId: String,
-        val proxy: ExternalProviderProxy
+        val proxy: ExternalProviderProxy,
+        val events: List<ToolCallEvent>,
+        val processDeaths: AtomicInteger
     ) {
         suspend fun post(body: String) = client.post("/mcp") {
             header("Authorization", "Bearer $token")
@@ -73,15 +80,20 @@ class ExternalProviderRoutingTest {
         provider: FakeProvider,
         shareName: Boolean = false,
         callTimeoutMs: Long = 5_000,
+        toolLimits: ToolLimits = ToolLimits.DEFAULT,
         block: suspend (Session) -> Unit
     ) = testApplication {
+        val processDeaths = AtomicInteger()
         val connection = ExternalProviderConnection(
             providerName = "Fake",
             linkFactory = provider,
             scope = providerScope,
             clientVersion = "test",
-            callTimeoutMs = callTimeoutMs
+            toolLimits = { toolLimits },
+            callTimeoutMs = callTimeoutMs,
+            onProcessDeath = { processDeaths.incrementAndGet() }
         )
+        val events = Collections.synchronizedList(mutableListOf<ToolCallEvent>())
         val proxy = ExternalProviderProxy(
             id = integrationId,
             displayName = "Fake",
@@ -100,7 +112,12 @@ class ExternalProviderRoutingTest {
                 deviceCodeManager = DeviceCodeManager(tokenStore = tokenStore),
                 hostname = "test.rousecontext.com",
                 integration = integrationId,
-                serverVersion = "test"
+                serverVersion = "test",
+                auditListener = object : AuditListener {
+                    override suspend fun onToolCall(event: ToolCallEvent) {
+                        events += event
+                    }
+                }
             )
         }
         val init = client.post("/mcp") {
@@ -108,7 +125,9 @@ class ExternalProviderRoutingTest {
             contentType(ContentType.Application.Json)
             setBody(rpc("initialize", initializeParams, id = 1))
         }
-        block(Session(client, token, init.headers["Mcp-Session-Id"]!!, proxy))
+        block(
+            Session(client, token, init.headers["Mcp-Session-Id"]!!, proxy, events, processDeaths)
+        )
         connection.disconnect()
     }
 
@@ -197,4 +216,47 @@ class ExternalProviderRoutingTest {
             assertTrue(call, call.contains("\"isError\":true"))
         }
     }
+
+    // --- #844: the proxy enforces the hard caps itself and reports hits ---
+
+    @Test
+    fun `the proxy enforces the hard caps itself`() = routed(FakeProvider(providerScope)) {
+        assertTrue(it.proxy.enforcesCallCaps)
+    }
+
+    @Test
+    fun `a provider timeout is marked as a cap hit in the audit event`() =
+        routed(FakeProvider(providerScope), callTimeoutMs = 500) {
+            val body = it.post(rpc("tools/call", """{"name":"hang","arguments":{}}""", 2))
+            assertTrue(body, body.contains("didn't respond"))
+            assertEquals(CapHit.TIMEOUT, it.events.single().capHit)
+        }
+
+    @Test
+    fun `a provider response over its limit is marked as a cap hit in the audit event`() =
+        routed(FakeProvider(providerScope), toolLimits = ToolLimits.parse(listOf("big=1000"))) {
+            val body = it.post(rpc("tools/call", """{"name":"big","arguments":{"size":2000}}""", 2))
+            assertTrue(body, body.contains("\"isError\":true"))
+            assertEquals(CapHit.RESPONSE_TOO_LARGE, it.events.single().capHit)
+        }
+
+    @Test
+    fun `a crash mid-call is recorded as a provider stop and a process death`() =
+        routed(FakeProvider(providerScope)) {
+            it.post(rpc("tools/call", """{"name":"crash","arguments":{}}""", 2))
+            val event = it.events.single()
+            assertTrue(event.providerStopped)
+            assertNull(event.capHit)
+            assertEquals(1, it.processDeaths.get())
+        }
+
+    @Test
+    fun `an ordinary tool error is neither a cap hit nor a stop`() =
+        routed(FakeProvider(providerScope)) {
+            it.post(rpc("tools/call", """{"name":"fail","arguments":{}}""", 2))
+            val event = it.events.single()
+            assertNull(event.capHit)
+            assertFalse(event.providerStopped)
+            assertTrue(event.result.isError == true)
+        }
 }

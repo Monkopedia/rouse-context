@@ -5,6 +5,8 @@ import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.api.McpIntegration
 import com.rousecontext.app.McpUrlProvider
 import com.rousecontext.app.delivery.DeliveryActivation
+import com.rousecontext.app.health.HealthWarning
+import com.rousecontext.app.health.IntegrationHealthState
 import com.rousecontext.app.testing.MainDispatcherRule
 import com.rousecontext.app.thirdparty.FakeThirdPartyDirectory
 import com.rousecontext.app.thirdparty.ThirdPartyLabel
@@ -174,6 +176,50 @@ class MainDashboardViewModelTest {
             assertEquals(IntegrationStatus.ACTIVE, state.integrations[0].status)
         }
     }
+
+    @Test
+    fun `misbehaving badge follows the integration health and clears (#844)`() =
+        runTest(testDispatcher) {
+            val stateStore = mockk<IntegrationStateStore> {
+                coEvery { isUserEnabled("health") } returns true
+                coEvery { wasEverEnabled("health") } returns true
+                every { observeUserEnabled(any()) } returns flowOf(true)
+                every { observeChanges() } returns flowOf(Unit)
+            }
+            val tokenStore = mockk<TokenStore> {
+                every { hasTokens("health") } returns true
+                every { listTokens(any()) } returns emptyList()
+            }
+            val auditDao = mockk<AuditDao> {
+                every { observeRecent(any(), any(), any()) } returns flowOf(emptyList())
+            }
+            val health = MutableStateFlow<Map<String, IntegrationHealthState>>(emptyMap())
+
+            val vm = MainDashboardViewModel(
+                integrations = listOf(fakeIntegration()),
+                stateStore = stateStore,
+                tokenStore = tokenStore,
+                auditDao = auditDao,
+                urlProvider = fakeUrlProvider,
+                tunnelClient = fakeTunnelClient,
+                integrationHealth = health
+            )
+
+            vm.state.test {
+                awaitItem() // initial
+                assertFalse(awaitItem().integrations.single().isMisbehaving)
+
+                health.value = mapOf(
+                    "health" to IntegrationHealthState(listOf(HealthWarning.LARGE_RESPONSES))
+                )
+                val tripped = awaitItem().integrations.single()
+                assertTrue(tripped.isMisbehaving)
+                assertEquals(listOf(HealthWarning.LARGE_RESPONSES), tripped.health?.warnings)
+
+                health.value = mapOf("health" to IntegrationHealthState(emptyList()))
+                assertFalse(awaitItem().integrations.single().isMisbehaving)
+            }
+        }
 
     @Test
     fun `unavailable integration does not appear in dashboard`() = runTest(testDispatcher) {

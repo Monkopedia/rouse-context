@@ -20,6 +20,7 @@ import com.rousecontext.app.cert.FileCtKeyFactCache
 import com.rousecontext.app.cert.FileMtlsCertSource
 import com.rousecontext.app.cert.LazyWebSocketFactory
 import com.rousecontext.app.delivery.BackgroundDelivery
+import com.rousecontext.app.health.IntegrationHealthRepository
 import com.rousecontext.app.receivers.AuthApprovalReceiver
 import com.rousecontext.app.registry.ExternalProviderPackageMonitor
 import com.rousecontext.app.registry.HealthConnectIntegration
@@ -87,6 +88,8 @@ import com.rousecontext.mcp.core.McpSession
 import com.rousecontext.mcp.core.ProviderRegistry
 import com.rousecontext.mcp.core.TokenStore
 import com.rousecontext.mcp.core.UnknownClientLabeler
+import com.rousecontext.mcp.health.HealthRecordingAuditListener
+import com.rousecontext.mcp.health.IntegrationHealthMonitor
 import com.rousecontext.notifications.AndroidSecurityCheckNotifier
 import com.rousecontext.notifications.AuthRequestNotifier
 import com.rousecontext.notifications.FieldEncryptor
@@ -222,6 +225,11 @@ val appModule = module {
     single { FieldEncryptor(androidContext()) }
     // Notification identity HMAC (#830); its own AndroidKeyStore alias.
     single { NotificationKeyHasher() }
+
+    // --- Integration health (#844) ---
+    // Last-20-call numbers per integration, in memory and on the phone only.
+    single { IntegrationHealthMonitor() }
+    single { IntegrationHealthRepository(monitor = get()) }
 
     // --- Notification permission refresher ---
     single { NotificationPermissionRefresher() }
@@ -437,6 +445,7 @@ val appModule = module {
     }
     single(createdAtStart = true) {
         val tokenStore: TokenStore = get()
+        val healthMonitor: IntegrationHealthMonitor = get()
         val appScope: CoroutineScope = get(named("appScope"))
         // Off the main thread: package-manager reads, token revocation (Room)
         // and the provider connections' timers. Still a child of appScope.
@@ -453,6 +462,10 @@ val appModule = module {
                 tokenStore.listTokens(integrationId).forEach {
                     tokenStore.revokeByClientId(integrationId, it.clientId)
                 }
+                healthMonitor.forget(integrationId)
+            },
+            onBinderDeath = { integrationId ->
+                healthMonitor.recordBinderDeath(integrationId, System.currentTimeMillis())
             },
             log = { Log.i("ExternalProviders", it) }
         ).also { it.start() }
@@ -533,15 +546,19 @@ val appModule = module {
     // --- Audit listener ---
     // Wrap the Room-backed listener so each tools/call also promotes the current
     // wake cycle to "substantive" for the adaptive idle timeout.
+    // Outermost: every tools/call also feeds the integration-health numbers (#844).
     single<AuditListener> {
-        SessionActivityAuditListener(
-            delegate = RoomAuditListener(
-                dao = get(),
-                fieldEncryptor = get(),
-                perCallObserver = get(),
-                mcpRequestDao = get()
+        HealthRecordingAuditListener(
+            delegate = SessionActivityAuditListener(
+                delegate = RoomAuditListener(
+                    dao = get(),
+                    fieldEncryptor = get(),
+                    perCallObserver = get(),
+                    mcpRequestDao = get()
+                ),
+                tracker = get()
             ),
-            tracker = get()
+            monitor = get()
         )
     }
 
@@ -853,12 +870,22 @@ val appModule = module {
             secureTlsAvailable = get<TlsStack>().let { stack ->
                 // The first read loads Conscrypt's native library; keep it off main.
                 flow { emit(stack.isAvailable) }.flowOn(Dispatchers.IO)
-            }
+            },
+            integrationHealth = get<IntegrationHealthRepository>().states
         )
     }
     viewModel { AddIntegrationViewModel(get(), get(), get(), thirdParty = get()) }
     viewModel {
-        IntegrationManageViewModel(get(), get(), get(), get(), get(), get(), thirdParty = get())
+        IntegrationManageViewModel(
+            get(),
+            get(),
+            get(),
+            get(),
+            get(),
+            get(),
+            thirdParty = get(),
+            integrationHealth = get<IntegrationHealthRepository>().states
+        )
     }
     viewModel { AuditHistoryViewModel(get(), get(), get(), get(), thirdParty = get()) }
     viewModel { ThirdPartyEnableViewModel(directory = get()) }

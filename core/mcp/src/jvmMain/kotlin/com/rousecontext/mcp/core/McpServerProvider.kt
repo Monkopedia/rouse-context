@@ -37,4 +37,14 @@ interface McpServerProvider {
      * calls, instead of registering a fixed set in [register].
      */
     fun configureSession(session: ServerSession) {}
+
+    /**
+     * True when this provider enforces the hard per-call caps
+     * ([ToolCallCaps]) itself and reports hits through [ToolCallObservation].
+     * The routing layer then does not wrap its calls. Only the third-party
+     * proxy does this: it must also send the provider a cancel, and it frames
+     * the error around the provider's name (#856). Default: false, so the
+     * routing layer enforces the caps.
+     */
+    val enforcesCallCaps: Boolean get() = false
 }

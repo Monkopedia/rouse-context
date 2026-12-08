@@ -1,5 +1,6 @@
 package com.rousecontext.integrations.external
 
+import com.rousecontext.mcp.core.ToolCallCaps
 import com.rousecontext.provider.McpProviderContract
 
 /**
@@ -12,8 +13,11 @@ object ExternalProviderPolicy {
     /** Provider protocol versions this build of Rouse speaks. */
     val SUPPORTED_PROTOCOL_VERSIONS: IntRange = 1..McpProviderContract.PROTOCOL_VERSION
 
-    /** Hard per-call timeout (#844). On expiry Rouse sends `notifications/cancelled`. */
-    const val CALL_TIMEOUT_MS: Long = 30_000L
+    /**
+     * Hard per-call timeout (#844), the same cap built-ins run under. On expiry
+     * Rouse sends `notifications/cancelled`.
+     */
+    const val CALL_TIMEOUT_MS: Long = ToolCallCaps.TIMEOUT_MS
 
     /**
      * Upper bound on any single framed message from a provider. Lower than the

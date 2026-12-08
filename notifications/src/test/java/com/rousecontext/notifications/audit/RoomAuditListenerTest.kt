@@ -1,5 +1,6 @@
 package com.rousecontext.notifications.audit
 
+import com.rousecontext.mcp.core.CapHit
 import com.rousecontext.mcp.core.McpRequestEvent
 import com.rousecontext.mcp.core.ToolCallEvent
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
@@ -15,6 +16,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -118,6 +120,22 @@ class RoomAuditListenerTest {
 
         assertEquals(1, dao.entries.size)
         assertEquals("Claude Desktop", dao.entries.first().clientLabel)
+    }
+
+    @Test
+    fun `onToolCall marks an entry that hit a hard cap (#844)`() = runBlocking {
+        val dao = FakeAuditDao()
+        val listener = RoomAuditListener(dao = dao)
+
+        listener.onToolCall(makeEvent("health", "get_steps").copy(capHit = CapHit.TIMEOUT))
+        listener.onToolCall(
+            makeEvent("health", "get_steps").copy(capHit = CapHit.RESPONSE_TOO_LARGE)
+        )
+        listener.onToolCall(makeEvent("health", "get_steps"))
+
+        assertEquals(CapHit.TIMEOUT, dao.entries[0].capHitOrNull)
+        assertEquals(CapHit.RESPONSE_TOO_LARGE, dao.entries[1].capHitOrNull)
+        assertNull(dao.entries[2].capHit)
     }
 
     @Test

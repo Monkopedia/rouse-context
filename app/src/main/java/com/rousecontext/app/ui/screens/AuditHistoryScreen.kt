@@ -59,6 +59,7 @@ import com.rousecontext.app.ui.components.appBarColors
 import com.rousecontext.app.ui.components.navBarContainerColor
 import com.rousecontext.app.ui.components.navBarItemColors
 import com.rousecontext.app.ui.theme.RouseContextTheme
+import com.rousecontext.mcp.core.CapHit
 
 /**
  * Audit-history provider filter. Either "all providers" (no filter) or a
@@ -136,7 +137,9 @@ data class AuditHistoryEntry(
      * [ThirdPartyLabel.Removed] when the name is gone: the row then says
      * "Removed app" (#875).
      */
-    val thirdPartyApp: ThirdPartyLabel? = null
+    val thirdPartyApp: ThirdPartyLabel? = null,
+    /** Set when the call hit a hard cap and the AI got a tool error (#844): "Cut off". */
+    val capHit: CapHit? = null
 )
 
 /**
