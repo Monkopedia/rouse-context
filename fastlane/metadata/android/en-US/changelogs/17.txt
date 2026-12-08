@@ -1,0 +1,9 @@
+Other apps can add tools; you pick which.
+
+Post-quantum encryption when the AI app supports it.
+
+- Notification search finds text in saved history.
+- Slow or failing integrations get a Misbehaving badge; tool calls are capped in time and size.
+- Certificate checks match this phone's own keys.
+- Unnamed AI clients show as "Unknown (#N)", each removable alone.
+- Fixed: duplicate notification rows, crashes on some vivo, OPPO and Android 7-9 devices, renewal ignoring the relay wait time.
