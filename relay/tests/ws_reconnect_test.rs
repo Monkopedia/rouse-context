@@ -10,6 +10,7 @@ use rouse_relay::api::ws::DeviceIdentity;
 use rouse_relay::api::{self, AppState};
 use rouse_relay::firestore::DeviceRecord;
 use rouse_relay::mux::frame::{Frame, FrameType};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use test_helpers::*;
@@ -56,7 +57,7 @@ async fn serve(subdomain: &str) -> (String, Arc<AppState>) {
 }
 
 async fn wait_for(what: &str, cond: impl Fn() -> bool) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while !cond() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -74,8 +75,17 @@ async fn reconnect_leaves_new_session_registered() {
 
     // Second session while the first socket is still open.
     let (mut new_ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    // Give the evicted session time to run its cleanup.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Wait until the evicted session's loop has ended. It bumps
+    // `total_sessions_served` and then runs its registry cleanup in the same
+    // poll, with no await between; this test's current-thread runtime only
+    // resumes after that poll, so the cleanup has run once we see the count.
+    let sessions_served = || {
+        state
+            .relay_state
+            .total_sessions_served
+            .load(Ordering::Relaxed)
+    };
+    wait_for("evicted session cleanup", || sessions_served() >= 1).await;
 
     assert!(
         state.session_registry.contains("dev"),
