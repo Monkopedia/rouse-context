@@ -353,11 +353,13 @@ impl MuxHandle {
 /// an error occurs.
 ///
 /// `incoming_rx` is the channel receiving decoded frames from the WebSocket
-/// read task.
+/// read task. `mux_session_id` is the id `register_mux_connection` returned
+/// for this session.
 pub async fn run_mux_read_loop(
     session: &mut MuxSession,
     mut incoming_rx: mpsc::Receiver<Frame>,
     relay_state: &Arc<RelayState>,
+    mux_session_id: u64,
 ) {
     info!(subdomain = %session.subdomain, "Mux read loop started");
 
@@ -372,7 +374,7 @@ pub async fn run_mux_read_loop(
         "Mux WebSocket closed, cleaning up"
     );
     session.close_all_streams().await;
-    relay_state.remove_mux_connection(&session.subdomain);
+    relay_state.remove_mux_connection(&session.subdomain, mux_session_id);
     relay_state
         .total_sessions_served
         .fetch_add(1, Ordering::Relaxed);

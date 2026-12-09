@@ -100,9 +100,9 @@ async fn status_empty_state() {
 #[tokio::test]
 async fn status_after_mux_disconnect() {
     let relay_state = Arc::new(RelayState::new());
-    relay_state.register_mux_connection("device-a");
+    let device_a = relay_state.register_mux_connection("device-a");
     relay_state.register_mux_connection("device-b");
-    relay_state.remove_mux_connection("device-a");
+    relay_state.remove_mux_connection("device-a", device_a);
 
     let app = make_app(relay_state);
 
