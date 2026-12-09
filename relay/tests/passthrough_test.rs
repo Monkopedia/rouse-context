@@ -1158,13 +1158,13 @@ async fn fcm_refires_after_register_disconnect_within_cooldown() {
     let (open_tx, _open_rx) = mpsc::channel::<OpenStreamRequest>(16);
     let (kill_tx, _kill_rx) = mpsc::channel::<()>(1);
     let (frame_tx, _frame_rx) = mpsc::channel::<Frame>(16);
-    registry.insert("flap-dev", open_tx, kill_tx, frame_tx);
-    relay_state.register_mux_connection("flap-dev");
+    let registry_id = registry.insert("flap-dev", open_tx, kill_tx, frame_tx);
+    let mux_id = relay_state.register_mux_connection("flap-dev");
     throttle.clear("flap-dev");
 
     // Step 3: device disconnects.
-    registry.remove("flap-dev");
-    relay_state.remove_mux_connection("flap-dev");
+    registry.remove("flap-dev", registry_id);
+    relay_state.remove_mux_connection("flap-dev", mux_id);
 
     // Step 4: client B arrives inside the cooldown window. With the fix the
     // throttle entry was cleared in step 2, so FCM fires again. Without it

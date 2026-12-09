@@ -221,8 +221,11 @@ async fn handle_mux_session(socket: WebSocket, params: SessionParams) {
     // `/test/open-stream`) can inject synthetic frames without a real AI
     // client — see issue #266.
     let registry_frame_tx = session.handle().frame_tx.clone();
-    session_registry.insert(&subdomain, open_stream_tx, kill_tx, registry_frame_tx);
-    relay_state.register_mux_connection(&subdomain);
+    // Both return ids for this registration: cleanup below removes by id, so a
+    // reconnect that has since replaced these entries is left alone (#809).
+    let registry_id =
+        session_registry.insert(&subdomain, open_stream_tx, kill_tx, registry_frame_tx);
+    let mux_id = relay_state.register_mux_connection(&subdomain);
 
     // The wake's job is done: drop the throttle entry so any subsequent
     // disconnect+reconnect cycle (e.g. OOM kill, swipe-away, network blip)
@@ -374,8 +377,8 @@ async fn handle_mux_session(socket: WebSocket, params: SessionParams) {
     }
 
     // Clean up
-    session_registry.remove(&subdomain);
-    relay_state.remove_mux_connection(&subdomain);
+    session_registry.remove(&subdomain, registry_id);
+    relay_state.remove_mux_connection(&subdomain, mux_id);
 
     // Wait for read/write tasks to finish (abort() causes them to return Err)
     let _ = read_task.await;
@@ -562,8 +565,9 @@ async fn run_session_loop(
                         let _ = open_req.reply.send(result);
                     }
                     None => {
-                        // Registry dropped, shouldn't normally happen while session is alive
-                        debug!(subdomain = %session.subdomain, "Open-stream channel closed");
+                        // A reconnect replaced this session's registry entry
+                        // (#809). Exit; cleanup leaves the new entry alone.
+                        info!(subdomain = %session.subdomain, "Mux session replaced by a newer one");
                         break;
                     }
                 }
@@ -572,7 +576,6 @@ async fn run_session_loop(
     }
 
     session.close_all_streams().await;
-    relay_state.remove_mux_connection(&session.subdomain);
     relay_state
         .total_sessions_served
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -6,7 +6,7 @@
 use dashmap::DashMap;
 use lru::LruCache;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 use tokio::sync::broadcast;
@@ -31,6 +31,8 @@ pub struct RelayState {
     pub started_at: Instant,
     /// Active mux connections keyed by subdomain.
     pub mux_connections: DashMap<String, MuxConnectionInfo>,
+    /// Source of [`MuxConnectionInfo::session_id`].
+    next_mux_session_id: AtomicU64,
     /// Broadcast channels for device-connect events, keyed by subdomain.
     /// Wake handlers subscribe to wait for a device to connect.
     pub connect_signals: DashMap<String, broadcast::Sender<()>>,
@@ -58,6 +60,9 @@ pub struct RelayState {
 /// Info about an active mux connection for a device.
 #[derive(Debug, Clone)]
 pub struct MuxConnectionInfo {
+    /// Identifies this registration, so a session's cleanup removes only its
+    /// own entry and not one a reconnect has since put in its place (#809).
+    pub session_id: u64,
     pub subdomain: String,
     pub active_streams: u32,
     pub connected_at: Instant,
@@ -80,6 +85,7 @@ impl RelayState {
         Self {
             started_at: Instant::now(),
             mux_connections: DashMap::new(),
+            next_mux_session_id: AtomicU64::new(0),
             connect_signals: DashMap::new(),
             total_sessions_served: AtomicU64::new(0),
             pending_fcm_wakeups: AtomicU32::new(0),
@@ -148,9 +154,12 @@ impl RelayState {
         self.mux_connections.contains_key(subdomain)
     }
 
-    /// Register a device mux connection.
-    pub fn register_mux_connection(&self, subdomain: &str) {
+    /// Register a device mux connection, replacing any existing one.
+    /// Returns the id to pass to [`Self::remove_mux_connection`].
+    pub fn register_mux_connection(&self, subdomain: &str) -> u64 {
+        let session_id = self.next_mux_session_id.fetch_add(1, Ordering::Relaxed);
         let info = MuxConnectionInfo {
+            session_id,
             subdomain: subdomain.to_string(),
             active_streams: 0,
             connected_at: Instant::now(),
@@ -161,11 +170,14 @@ impl RelayState {
         if let Some(sender) = self.connect_signals.get(subdomain) {
             let _ = sender.send(());
         }
+        session_id
     }
 
-    /// Remove a device mux connection.
-    pub fn remove_mux_connection(&self, subdomain: &str) {
-        self.mux_connections.remove(subdomain);
+    /// Remove the mux connection registered as `session_id`. A no-op if a
+    /// newer connection has since replaced it for the same subdomain.
+    pub fn remove_mux_connection(&self, subdomain: &str, session_id: u64) {
+        self.mux_connections
+            .remove_if(subdomain, |_, info| info.session_id == session_id);
     }
 
     /// Get a broadcast receiver to wait for a device to connect.

@@ -21,7 +21,7 @@ use crate::state::RelayState;
 use crate::unifiedpush::UnifiedPushClient;
 use dashmap::DashMap;
 use std::net::IpAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -98,6 +98,9 @@ pub enum EmitFrameError {
 /// Entry in the session registry for a device.
 /// Contains a channel sender for requesting stream opens from the session owner.
 pub struct SessionEntry {
+    /// Identifies this registration, so a session's cleanup removes only its
+    /// own entry and not one a reconnect has since put in its place (#809).
+    pub session_id: u64,
     pub open_stream_tx: mpsc::Sender<OpenStreamRequest>,
     /// Signals the ws mux task to abort immediately without sending a close
     /// frame. Used by the test-mode admin endpoint `POST /test/kill-ws` to
@@ -133,6 +136,8 @@ pub struct SessionRegistry {
     /// for the flake this replaced (a hardcoded 500ms sleep in the tunnel
     /// integration tests was racing with `insert` under CI load).
     registration_signals: DashMap<String, Arc<Notify>>,
+    /// Source of [`SessionEntry::session_id`].
+    next_session_id: AtomicU64,
 }
 
 impl SessionRegistry {
@@ -140,20 +145,24 @@ impl SessionRegistry {
         Self {
             sessions: DashMap::new(),
             registration_signals: DashMap::new(),
+            next_session_id: AtomicU64::new(0),
         }
     }
 
-    /// Register a mux session for a subdomain.
+    /// Register a mux session for a subdomain, replacing any existing one.
+    /// Returns the session id to pass to [`Self::remove`].
     pub fn insert(
         &self,
         subdomain: &str,
         open_stream_tx: mpsc::Sender<OpenStreamRequest>,
         kill_tx: mpsc::Sender<()>,
         frame_tx: mpsc::Sender<Frame>,
-    ) {
+    ) -> u64 {
+        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         self.sessions.insert(
             subdomain.to_string(),
             SessionEntry {
+                session_id,
                 open_stream_tx,
                 kill_tx,
                 frame_tx,
@@ -163,6 +172,7 @@ impl SessionRegistry {
         if let Some(notify) = self.registration_signals.get(subdomain) {
             notify.notify_waiters();
         }
+        session_id
     }
 
     /// Return whether a mux session is currently registered for `subdomain`.
@@ -237,9 +247,11 @@ impl SessionRegistry {
         }
     }
 
-    /// Remove a mux session.
-    pub fn remove(&self, subdomain: &str) {
-        self.sessions.remove(subdomain);
+    /// Remove the mux session registered as `session_id`. A no-op if a newer
+    /// session has since replaced it for the same subdomain.
+    pub fn remove(&self, subdomain: &str, session_id: u64) {
+        self.sessions
+            .remove_if(subdomain, |_, entry| entry.session_id == session_id);
     }
 
     /// Try to open a stream on the device's mux session.

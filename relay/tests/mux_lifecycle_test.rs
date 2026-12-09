@@ -184,7 +184,7 @@ async fn close_all_streams_sends_close_to_all() {
 #[tokio::test]
 async fn websocket_drop_cleans_up_via_read_loop() {
     let relay_state = Arc::new(RelayState::new());
-    relay_state.register_mux_connection("dev");
+    let mux_id = relay_state.register_mux_connection("dev");
 
     let mut session = MuxSession::new("dev".to_string(), 8);
     let mut s1 = session.open_stream().unwrap();
@@ -196,7 +196,7 @@ async fn websocket_drop_cleans_up_via_read_loop() {
     // Run the read loop in background
     let rs = relay_state.clone();
     let loop_handle = tokio::spawn(async move {
-        run_mux_read_loop(&mut session, ws_rx, &rs).await;
+        run_mux_read_loop(&mut session, ws_rx, &rs, mux_id).await;
     });
 
     // Send some data through
@@ -322,7 +322,7 @@ async fn pong_frame_is_noop_on_relay() {
 #[tokio::test]
 async fn full_lifecycle_open_data_close() {
     let relay_state = Arc::new(RelayState::new());
-    relay_state.register_mux_connection("dev");
+    let mux_id = relay_state.register_mux_connection("dev");
 
     let mut session = MuxSession::new("dev".to_string(), 8);
     let mut frame_rx = session.take_frame_rx().unwrap();
@@ -350,7 +350,7 @@ async fn full_lifecycle_open_data_close() {
     let (ws_tx, ws_rx) = mpsc::channel::<Frame>(16);
     let rs = relay_state.clone();
     let loop_handle = tokio::spawn(async move {
-        run_mux_read_loop(&mut session, ws_rx, &rs).await;
+        run_mux_read_loop(&mut session, ws_rx, &rs, mux_id).await;
     });
 
     ws_tx
