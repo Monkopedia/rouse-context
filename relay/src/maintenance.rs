@@ -69,14 +69,21 @@ pub struct MaintenanceReport {
     pub reservation_sweep_errors: u32,
 }
 
+/// False for a record that finished round-1 `/register` but not
+/// `/register/certs`: it has no key bound and `cert_expires` is still the
+/// `UNIX_EPOCH` placeholder, which must not read as a long-expired cert (#815).
+fn has_issued_cert(record: &DeviceRecord) -> bool {
+    !record.awaits_first_key() && record.cert_expires != SystemTime::UNIX_EPOCH
+}
+
 /// Check if a device's cert is expiring soon and hasn't been nudged.
 pub fn needs_renewal_nudge(
     record: &DeviceRecord,
     now: SystemTime,
     nudge_threshold: Duration,
 ) -> bool {
-    // Already nudged
-    if record.renewal_nudge_sent.is_some() {
+    // Already nudged, or no cert issued yet to renew
+    if record.renewal_nudge_sent.is_some() || !has_issued_cert(record) {
         return false;
     }
     // Check if cert expires within the threshold
@@ -87,7 +94,13 @@ pub fn needs_renewal_nudge(
 }
 
 /// Check if a device's cert has been expired long enough for subdomain reclamation.
+///
+/// A record that never got a cert is never reclaimable; an abandoned one is
+/// left to the `registered_at`-based stale sweep ([`is_stale_device`]).
 pub fn is_reclaimable(record: &DeviceRecord, now: SystemTime, reclaim_threshold: Duration) -> bool {
+    if !has_issued_cert(record) {
+        return false;
+    }
     match now.duration_since(record.cert_expires) {
         Ok(expired_for) => expired_for >= reclaim_threshold,
         Err(_) => false, // Not yet expired

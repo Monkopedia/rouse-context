@@ -3,10 +3,12 @@
 //! Covers:
 //! - Cert expiry nudge predicate logic
 //! - Subdomain reclamation predicate logic
+//! - Round-1-only records (no cert yet) are left to the stale sweep (#815)
 //! - Maintenance loop respects shutdown
 
 use rouse_relay::firestore::DeviceRecord;
-use rouse_relay::maintenance::{is_reclaimable, needs_renewal_nudge};
+use rouse_relay::firestore::KeyBinding;
+use rouse_relay::maintenance::{is_reclaimable, is_stale_device, needs_renewal_nudge};
 use std::time::{Duration, SystemTime};
 
 fn make_device_record(cert_expires: SystemTime) -> DeviceRecord {
@@ -125,4 +127,74 @@ fn reclaim_at_exact_threshold_boundary() {
 
     // At exactly the boundary, expired_for == threshold, so >= is true
     assert!(is_reclaimable(&record, now, threshold));
+}
+
+/// What round-1 `/register` writes for a brand-new identity: no key yet and
+/// the `UNIX_EPOCH` placeholder expiry until `/register/certs` sets a real one.
+fn round_one_record(registered_at: SystemTime) -> DeviceRecord {
+    let mut record = make_device_record(SystemTime::UNIX_EPOCH);
+    record.key_binding = KeyBinding::AwaitingFirstKey;
+    record.public_key = String::new();
+    record.registered_at = registered_at;
+    record
+}
+
+const DAYS_180: Duration = Duration::from_secs(180 * 86400);
+
+#[test]
+fn round_one_record_is_not_reclaimable() {
+    // #815: the epoch placeholder read as ~56 years expired, so a device whose
+    // `/register/certs` failed was deleted at the next maintenance pass.
+    let now = SystemTime::now();
+    let record = round_one_record(now);
+
+    assert!(!is_reclaimable(&record, now, DAYS_180));
+}
+
+#[test]
+fn epoch_placeholder_expiry_is_not_reclaimable_even_if_bound() {
+    let now = SystemTime::now();
+    let record = make_device_record(SystemTime::UNIX_EPOCH);
+
+    assert!(!is_reclaimable(&record, now, DAYS_180));
+}
+
+#[test]
+fn round_one_record_is_not_nudged_for_renewal() {
+    let now = SystemTime::now();
+    let record = round_one_record(now);
+
+    assert!(!needs_renewal_nudge(
+        &record,
+        now,
+        Duration::from_secs(7 * 86400)
+    ));
+}
+
+#[test]
+fn abandoned_round_one_record_is_left_to_stale_sweep() {
+    let now = SystemTime::now();
+    let record = round_one_record(now - Duration::from_secs(200 * 86400));
+
+    assert!(!is_reclaimable(&record, now, DAYS_180));
+    assert!(is_stale_device(&record, now, DAYS_180));
+}
+
+#[test]
+fn fresh_round_one_record_is_not_stale() {
+    let now = SystemTime::now();
+    let record = round_one_record(now - Duration::from_secs(86400));
+
+    assert!(!is_stale_device(&record, now, DAYS_180));
+}
+
+#[test]
+fn record_awaiting_first_key_is_not_reclaimable_even_with_expired_cert() {
+    // Covers the `awaits_first_key()` half of the guard independently of the
+    // epoch placeholder: no key bound means no cert of ours to reclaim on.
+    let now = SystemTime::now();
+    let mut record = round_one_record(now);
+    record.cert_expires = now - Duration::from_secs(200 * 86400);
+
+    assert!(!is_reclaimable(&record, now, DAYS_180));
 }
