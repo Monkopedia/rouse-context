@@ -52,13 +52,20 @@ jobs:
           restore-keys: |
             robolectric-${{ runner.os }}-${{ steps.robolectric-key.outputs.version }}-
             robolectric-${{ runner.os }}-
-      - name: Cache Gradle
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ hashFiles('**/*.gradle.kts', 'gradle/libs.versions.toml') }}
+      # Gradle User Home cache (#894). This used to be an `actions/cache` step
+      # with an exact key over every `*.gradle.kts` and the catalog, and no
+      # restore-keys: any build-file change on a PR started from an empty
+      # cache and fetched every plugin and dependency from Maven Central. All
+      # three roborazzi "Plugin ... was not found" failures (runs 47242472923,
+      # 47284898376, 47531909609) logged "Cache not found" on attempt 1, and
+      # Central was answering GitHub runners with 429. setup-gradle (as ci.yml
+      # already uses) restores the newest entry main wrote even when the
+      # build files differ, writes only from the default branch, and is
+      # read-only on PRs, so PR runs stop competing with main for the 10 GB
+      # repo cache quota. A stale entry cannot pin an old plugin version:
+      # modules-2 is keyed by coordinates, so a catalog bump is simply a miss
+      # for that one artifact.
+      - uses: gradle/actions/setup-gradle@v4
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo (relay integration-test binary)
