@@ -60,6 +60,11 @@ const ALLOWLISTED_FIELDS: &[(&str, &str)] = &[
 /// issue size if a device sends a pathologically long trace.
 const MAX_STACK_TRACE_CHARS: usize = 16_000;
 
+/// Label the relay puts on every crash issue it files. Dedup search only trusts
+/// issues carrying it: the repo is public, so anyone can open an issue quoting
+/// a fingerprint marker, but only triage-level accounts can apply labels.
+const CRASH_LABEL: &str = "crash";
+
 /// Bound on the open-issue search done on a dedup miss. It runs on the `/crash`
 /// request path, and on timeout we just open a new issue as before.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -455,6 +460,7 @@ pub struct RealGitHubIssueFiler {
     api_base: String,
     repo: String,
     token: String,
+    search_timeout: Duration,
 }
 
 impl RealGitHubIssueFiler {
@@ -464,7 +470,14 @@ impl RealGitHubIssueFiler {
             api_base: api_base.trim_end_matches('/').to_string(),
             repo,
             token,
+            search_timeout: SEARCH_TIMEOUT,
         }
+    }
+
+    /// Override the open-issue search timeout (tests use a short one).
+    pub fn with_search_timeout(mut self, timeout: Duration) -> Self {
+        self.search_timeout = timeout;
+        self
     }
 }
 
@@ -534,7 +547,7 @@ impl GitHubIssueFiler for RealGitHubIssueFiler {
     async fn find_open_issue(&self, fingerprint: &str) -> Result<Option<u64>, GitHubError> {
         let marker = fingerprint_marker(fingerprint);
         let query = format!(
-            "repo:{} is:issue is:open \"crash-fingerprint: {fingerprint}\" in:body",
+            "repo:{} is:issue is:open label:{CRASH_LABEL} \"crash-fingerprint: {fingerprint}\" in:body",
             self.repo
         );
         let resp = self
@@ -545,7 +558,7 @@ impl GitHubIssueFiler for RealGitHubIssueFiler {
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "rouse-relay")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .timeout(SEARCH_TIMEOUT)
+            .timeout(self.search_timeout)
             .send()
             .await
             .map_err(|e| GitHubError::Http(e.to_string()))?;
@@ -557,13 +570,23 @@ impl GitHubIssueFiler for RealGitHubIssueFiler {
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| GitHubError::Http(e.to_string()))?;
         // Search matches the phrase loosely and also returns PRs; only an issue
-        // carrying the exact marker counts.
+        // carrying the exact marker and the crash label counts. The label is
+        // re-checked here as well as in `q` (defence in depth).
         Ok(parsed
             .get("items")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter(|item| item.get("pull_request").is_none())
+            .filter(|item| {
+                item.get("labels")
+                    .and_then(Value::as_array)
+                    .is_some_and(|labels| {
+                        labels
+                            .iter()
+                            .any(|l| l.get("name").and_then(Value::as_str) == Some(CRASH_LABEL))
+                    })
+            })
             .filter(|item| {
                 item.get("body")
                     .and_then(Value::as_str)
@@ -681,6 +704,8 @@ impl CrashService {
                 warn!(fingerprint = %report.fingerprint, "crash global new-issue cap reached");
                 CrashIngestOutcome::DroppedCapped
             }
+            // Search only here, behind both caps: that bounds searches to
+            // `global_max_new_issues` per window however `/crash` is flooded.
             CrashDecision::CreateIssue => match self.find_open_issue(&report).await {
                 Some(number) => {
                     self.dedup.record_issue_number(&report.fingerprint, number);
@@ -696,6 +721,11 @@ impl CrashService {
     /// fingerprint (before a restart, or after its entry was swept). Any
     /// search failure falls back to opening a new issue. A just-filed issue may
     /// not be indexed yet; the in-memory map covers that window.
+    ///
+    /// Concurrent same-fingerprint reports can each get `CreateIssue` until the
+    /// first records its issue number, so up to the spike cap may search and
+    /// create in parallel. That race predates the search; the search only
+    /// widens its window (by up to the search timeout). Caps still bound it.
     async fn find_open_issue(&self, report: &SanitizedReport) -> Option<u64> {
         let filer = self.filer.as_ref()?;
         match filer.find_open_issue(&report.fingerprint).await {
@@ -717,7 +747,7 @@ impl CrashService {
             return CrashIngestOutcome::NoSink;
         };
         match filer
-            .create_issue(&report.title, &report.body, &["crash"])
+            .create_issue(&report.title, &report.body, &[CRASH_LABEL])
             .await
         {
             Ok(number) => {
@@ -1208,6 +1238,15 @@ mod tests {
         status: u16,
         response: Value,
     ) -> (String, Arc<Mutex<Vec<HashMap<String, String>>>>) {
+        spawn_mock_search_delayed(status, response, Duration::ZERO).await
+    }
+
+    /// Like [`spawn_mock_search`], but the handler waits `delay` before answering.
+    async fn spawn_mock_search_delayed(
+        status: u16,
+        response: Value,
+        delay: Duration,
+    ) -> (String, Arc<Mutex<Vec<HashMap<String, String>>>>) {
         use axum::extract::Query;
         use axum::http::StatusCode;
         use axum::routing::get;
@@ -1220,6 +1259,7 @@ mod tests {
                 let response = response.clone();
                 async move {
                     seen.lock().unwrap().push(params);
+                    tokio::time::sleep(delay).await;
                     (StatusCode::from_u16(status).unwrap(), axum::Json(response))
                 }
             }),
@@ -1245,10 +1285,18 @@ mod tests {
                 "total_count": 3,
                 "items": [
                     // A PR quoting the marker is not a crash issue.
-                    { "number": 7, "body": marker_body(fp), "pull_request": {} },
+                    { "number": 7, "body": marker_body(fp), "pull_request": {},
+                      "labels": [{ "name": "crash" }] },
                     // Phrase search is fuzzy; require the exact marker.
-                    { "number": 8, "body": marker_body("8a3389db6af0de3") },
-                    { "number": 904, "body": marker_body(fp) },
+                    { "number": 8, "body": marker_body("8a3389db6af0de3"),
+                      "labels": [{ "name": "crash" }] },
+                    // Anyone can open an issue quoting the exact marker; without
+                    // the `crash` label it must not capture the dedup.
+                    { "number": 9, "body": marker_body(fp),
+                      "labels": [{ "name": "bug" }] },
+                    { "number": 10, "body": marker_body(fp) },
+                    { "number": 904, "body": marker_body(fp),
+                      "labels": [{ "name": "bug" }, { "name": "crash" }] },
                 ],
             }),
         )
@@ -1260,7 +1308,7 @@ mod tests {
         assert_eq!(
             seen[0].get("q").map(String::as_str),
             Some(
-                "repo:Owner/repo is:issue is:open \"crash-fingerprint: 8a3389db6af0de39\" in:body"
+                "repo:Owner/repo is:issue is:open label:crash \"crash-fingerprint: 8a3389db6af0de39\" in:body"
             )
         );
         assert_eq!(seen[0].get("sort").map(String::as_str), Some("created"));
@@ -1287,6 +1335,99 @@ mod tests {
             filer.find_open_issue("abcd").await,
             Err(GitHubError::Api(403, _))
         ));
+    }
+
+    #[tokio::test]
+    async fn real_filer_search_times_out() {
+        let (base, seen) = spawn_mock_search_delayed(
+            200,
+            serde_json::json!({
+                "total_count": 1,
+                "items": [{ "number": 904, "body": marker_body("abcd"),
+                            "labels": [{ "name": "crash" }] }],
+            }),
+            Duration::from_secs(3),
+        )
+        .await;
+        let filer = RealGitHubIssueFiler::new(base, "Owner/repo".into(), "t".into())
+            .with_search_timeout(Duration::from_millis(200));
+        let started = Instant::now();
+        let result = filer.find_open_issue("abcd").await;
+        assert!(
+            matches!(result, Err(GitHubError::Http(_))),
+            "slow search must time out, got {result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// A report whose fingerprint is unique per `i`.
+    fn distinct_report(i: u32) -> Value {
+        serde_json::json!({
+            "STACK_TRACE": format!(
+                "java.lang.Flood{i}Exception: x\n\tat com.rousecontext.app.Foo.bar(Foo.kt:1)"
+            ),
+            "APP_VERSION_NAME": "1.0.3",
+        })
+    }
+
+    /// The search sits behind both caps, so an unauthenticated `/crash` flood
+    /// can't drive GitHub searches past `global_max_new_issues` per window.
+    #[tokio::test]
+    async fn no_search_once_global_cap_reached() {
+        let filer = Arc::new(FakeFiler::new());
+        let svc = CrashService::new(
+            Some(filer.clone()),
+            default_ip_rate_config(),
+            CrashLimitsConfig {
+                global_max_new_issues: 3,
+                ..CrashLimitsConfig::default()
+            },
+        );
+        for i in 0..3 {
+            assert!(matches!(
+                svc.process(&distinct_report(i)).await,
+                CrashIngestOutcome::Filed(_)
+            ));
+        }
+        assert_eq!(filer.searches.lock().unwrap().len(), 3);
+        for i in 3..10 {
+            assert_eq!(
+                svc.process(&distinct_report(i)).await,
+                CrashIngestOutcome::DroppedCapped
+            );
+        }
+        assert_eq!(filer.searches.lock().unwrap().len(), 3);
+    }
+
+    /// Same bound for the per-fingerprint spike cap. Creates fail here, so the
+    /// fingerprint never gets an issue number and each report up to the cap is
+    /// a fresh `CreateIssue` (and search); past the cap there must be none.
+    #[tokio::test]
+    async fn no_search_once_spike_cap_reached() {
+        let filer = Arc::new(FakeFiler::failing());
+        let svc = CrashService::new(
+            Some(filer.clone()),
+            default_ip_rate_config(),
+            CrashLimitsConfig {
+                per_fingerprint_max_reports: 3,
+                ..CrashLimitsConfig::default()
+            },
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                svc.process(&sample_report()).await,
+                CrashIngestOutcome::FilingFailed
+            );
+        }
+        assert_eq!(filer.searches.lock().unwrap().len(), 3);
+        for _ in 0..7 {
+            assert_eq!(
+                svc.process(&sample_report()).await,
+                CrashIngestOutcome::DroppedDuplicate
+            );
+        }
+        assert_eq!(filer.searches.lock().unwrap().len(), 3);
     }
 
     #[test]
