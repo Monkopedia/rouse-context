@@ -42,6 +42,9 @@ impl GitHubIssueFiler for RecordingFiler {
     async fn comment_issue(&self, _number: u64, _body: &str) -> Result<(), GitHubError> {
         Ok(())
     }
+    async fn find_open_issue(&self, _fingerprint: &str) -> Result<Option<u64>, GitHubError> {
+        Ok(None)
+    }
 }
 
 fn make_app(crash: Arc<CrashService>) -> axum::Router {

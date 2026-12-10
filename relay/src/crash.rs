@@ -60,6 +60,10 @@ const ALLOWLISTED_FIELDS: &[(&str, &str)] = &[
 /// issue size if a device sends a pathologically long trace.
 const MAX_STACK_TRACE_CHARS: usize = 16_000;
 
+/// Bound on the open-issue search done on a dedup miss. It runs on the `/crash`
+/// request path, and on timeout we just open a new issue as before.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
+
 // ---------------------------------------------------------------------------
 // Sanitization
 // ---------------------------------------------------------------------------
@@ -241,15 +245,20 @@ pub fn build_sanitized_report(raw: &Value) -> Option<SanitizedReport> {
     body.push_str("\n```\n");
     body.push_str(&stack);
     body.push_str("\n```\n\n");
-    // Machine-readable marker so dedup can survive a relay restart via a GitHub
-    // search if we ever want it (not required for the in-memory fast path).
-    body.push_str(&format!("<!-- crash-fingerprint: {fp} -->\n"));
+    // Machine-readable marker: on an in-memory miss, dedup searches open issues
+    // for it so a restart or evicted entry doesn't open a duplicate (#914).
+    body.push_str(&fingerprint_marker(&fp));
+    body.push('\n');
 
     Some(SanitizedReport {
         fingerprint: fp,
         title,
         body,
     })
+}
+
+fn fingerprint_marker(fp: &str) -> String {
+    format!("<!-- crash-fingerprint: {fp} -->")
 }
 
 fn build_title(stack: &str, fp: &str) -> String {
@@ -522,8 +531,45 @@ impl GitHubIssueFiler for RealGitHubIssueFiler {
         Ok(())
     }
 
-    async fn find_open_issue(&self, _fingerprint: &str) -> Result<Option<u64>, GitHubError> {
-        Ok(None)
+    async fn find_open_issue(&self, fingerprint: &str) -> Result<Option<u64>, GitHubError> {
+        let marker = fingerprint_marker(fingerprint);
+        let query = format!(
+            "repo:{} is:issue is:open \"crash-fingerprint: {fingerprint}\" in:body",
+            self.repo
+        );
+        let resp = self
+            .http
+            .get(format!("{}/search/issues", self.api_base))
+            .query(&[("q", query.as_str()), ("sort", "created"), ("order", "asc")])
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "rouse-relay")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .timeout(SEARCH_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| GitHubError::Http(e.to_string()))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(GitHubError::Api(status.as_u16(), text));
+        }
+        let parsed: Value =
+            serde_json::from_str(&text).map_err(|e| GitHubError::Http(e.to_string()))?;
+        // Search matches the phrase loosely and also returns PRs; only an issue
+        // carrying the exact marker counts.
+        Ok(parsed
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| item.get("pull_request").is_none())
+            .filter(|item| {
+                item.get("body")
+                    .and_then(Value::as_str)
+                    .is_some_and(|body| body.contains(&marker))
+            })
+            .find_map(|item| item.get("number").and_then(Value::as_u64)))
     }
 }
 
@@ -635,8 +681,29 @@ impl CrashService {
                 warn!(fingerprint = %report.fingerprint, "crash global new-issue cap reached");
                 CrashIngestOutcome::DroppedCapped
             }
-            CrashDecision::CreateIssue => self.create(&report).await,
+            CrashDecision::CreateIssue => match self.find_open_issue(&report).await {
+                Some(number) => {
+                    self.dedup.record_issue_number(&report.fingerprint, number);
+                    self.append(&report, number).await
+                }
+                None => self.create(&report).await,
+            },
             CrashDecision::AppendToIssue(number) => self.append(&report, number).await,
+        }
+    }
+
+    /// On an in-memory miss, look for an open issue already filed for this
+    /// fingerprint (before a restart, or after its entry was swept). Any
+    /// search failure falls back to opening a new issue. A just-filed issue may
+    /// not be indexed yet; the in-memory map covers that window.
+    async fn find_open_issue(&self, report: &SanitizedReport) -> Option<u64> {
+        let filer = self.filer.as_ref()?;
+        match filer.find_open_issue(&report.fingerprint).await {
+            Ok(found) => found,
+            Err(e) => {
+                warn!(fingerprint = %report.fingerprint, error = %e, "crash issue search failed; opening a new issue");
+                None
+            }
         }
     }
 
@@ -1082,7 +1149,9 @@ mod tests {
     async fn process_appends_to_open_issue_found_by_search() {
         let filer = Arc::new(FakeFiler::with_search_result(Ok(Some(42))));
         let svc = CrashService::with_filer(Some(filer.clone()));
-        let fp = build_sanitized_report(&sample_report()).unwrap().fingerprint;
+        let fp = build_sanitized_report(&sample_report())
+            .unwrap()
+            .fingerprint;
         assert_eq!(
             svc.process(&sample_report()).await,
             CrashIngestOutcome::Appended(42)
@@ -1151,10 +1220,7 @@ mod tests {
                 let response = response.clone();
                 async move {
                     seen.lock().unwrap().push(params);
-                    (
-                        StatusCode::from_u16(status).unwrap(),
-                        axum::Json(response),
-                    )
+                    (StatusCode::from_u16(status).unwrap(), axum::Json(response))
                 }
             }),
         );
@@ -1193,7 +1259,9 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(
             seen[0].get("q").map(String::as_str),
-            Some("repo:Owner/repo is:issue is:open \"crash-fingerprint: 8a3389db6af0de39\" in:body")
+            Some(
+                "repo:Owner/repo is:issue is:open \"crash-fingerprint: 8a3389db6af0de39\" in:body"
+            )
         );
         assert_eq!(seen[0].get("sort").map(String::as_str), Some("created"));
         assert_eq!(seen[0].get("order").map(String::as_str), Some("asc"));
