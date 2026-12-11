@@ -1,5 +1,6 @@
 package com.rousecontext.app.ui.navigation.destinations
 
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -9,6 +10,7 @@ import androidx.navigation.NavController
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavType
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.navArgument
 import com.rousecontext.app.R
 import com.rousecontext.app.ui.navigation.ConfigureNavBar
@@ -46,12 +48,11 @@ fun NavGraphBuilder.integrationSetupDestination(navController: NavController) {
         val state by viewModel.state.collectAsState()
         when (state) {
             is IntegrationSetupState.Complete -> {
-                LaunchedEffect(Unit) {
-                    navController.advanceToIntegrationEnabled(
-                        setupEntry = backStackEntry,
-                        integrationId = integrationId
-                    )
-                }
+                AdvanceToIntegrationEnabledEffect(
+                    navController = navController,
+                    setupEntry = backStackEntry,
+                    integrationId = integrationId
+                )
             }
             is IntegrationSetupState.Provisioning -> {
                 SettingUpContent(
@@ -117,6 +118,34 @@ fun NavGraphBuilder.integrationSetupDestination(navController: NavController) {
             is IntegrationSetupState.Idle -> {
                 // Waiting for setup to begin
             }
+        }
+    }
+}
+
+/**
+ * Runs [advanceToIntegrationEnabled] for a setup entry in the Complete state.
+ *
+ * Keyed on whether [setupEntry] is the current back stack entry, so it
+ * re-launches when the entry becomes current. A setup that completes while
+ * covered (e.g. by a notification-tap navigate) is first composed for a
+ * predictive-back preview while still not current; the advance no-ops then
+ * and must fire again once the gesture commits, or the user is left on the
+ * blank Complete setup screen.
+ */
+@Composable
+internal fun AdvanceToIntegrationEnabledEffect(
+    navController: NavController,
+    setupEntry: NavBackStackEntry,
+    integrationId: String
+) {
+    val currentEntry by navController.currentBackStackEntryAsState()
+    val isCurrent = currentEntry?.id == setupEntry.id
+    LaunchedEffect(isCurrent) {
+        if (isCurrent) {
+            navController.advanceToIntegrationEnabled(
+                setupEntry = setupEntry,
+                integrationId = integrationId
+            )
         }
     }
 }

@@ -3,7 +3,7 @@ package com.rousecontext.app.ui.navigation.destinations
 import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.Text
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
@@ -30,13 +30,14 @@ import org.robolectric.annotation.GraphicsMode
  * beneath IntegrationEnabled. A system back gesture from IntegrationEnabled
  * makes NavHost's predictive-back handler compose that setup entry for the
  * preview; its Complete-state LaunchedEffect re-fires and pushes a SECOND
- * IntegrationEnabled entry. When the gesture commits, NavHost pops the
- * entry it captured at gesture start, which is no longer on top -> crash.
+ * IntegrationEnabled entry. On device, NavHost then pops the entry it
+ * captured at gesture start, which is no longer on top -> crash. These
+ * tests pin the precondition (the duplicate entry), not the throw itself:
+ * Robolectric's commit path pops the extra entry without throwing.
  *
- * The setup destination is stubbed here to model a ViewModel already in
- * the Complete state: every time it enters composition it runs the real
- * [advanceToIntegrationEnabled] helper, exactly like the production
- * LaunchedEffect does.
+ * The setup destination is stubbed with [setupComplete] modelling the
+ * setup ViewModel's state; once Complete it runs the production
+ * [AdvanceToIntegrationEnabledEffect].
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -52,6 +53,9 @@ class IntegrationSetupCompleteNavigationTest {
 
     private lateinit var navController: NavHostController
 
+    /** Models the setup ViewModel's state: true once it reaches Complete. */
+    private val setupComplete = mutableStateOf(true)
+
     private fun setUpNavHost() {
         composeRule.setContent {
             val controller = rememberNavController()
@@ -62,8 +66,9 @@ class IntegrationSetupCompleteNavigationTest {
                 composable(Routes.HEALTH_CONNECT_SETUP) { Text("hc setup") }
                 composable(Routes.INTEGRATION_SETUP) { entry ->
                     Text("setting up")
-                    LaunchedEffect(Unit) {
-                        navController.advanceToIntegrationEnabled(
+                    if (setupComplete.value) {
+                        AdvanceToIntegrationEnabledEffect(
+                            navController = controller,
                             setupEntry = entry,
                             integrationId = INTEGRATION_ID
                         )
@@ -135,7 +140,7 @@ class IntegrationSetupCompleteNavigationTest {
     }
 
     @Test
-    fun `predictive back from enabled after permission-step setup does not crash`() {
+    fun `predictive back from enabled after permission-step setup pushes no duplicate enabled`() {
         setUpNavHost()
         enterViaPermissionStep()
 
@@ -148,24 +153,48 @@ class IntegrationSetupCompleteNavigationTest {
     }
 
     @Test
-    fun `completion from an entry that is no longer on top does not navigate`() {
+    fun `completion of a covered setup entry does not navigate`() {
+        setupComplete.value = false
         setUpNavHost()
         navigate { navigate(Routes.ADD_INTEGRATION) }
         navigate { navigate(Routes.integrationSetup(INTEGRATION_ID)) }
+        // e.g. a notification tap (onNewIntent -> navigate) covers setup.
         navigate { navigate(Routes.AUTH_APPROVAL) }
         val before = routes()
-        // A Complete-state effect firing from an entry that is not the
-        // current destination (e.g. composed only for a back preview or an
-        // exit transition) must be a no-op, not a second push.
+        val setupEntry = navController.previousBackStackEntry!!
+        assertEquals(Routes.INTEGRATION_SETUP, setupEntry.destination.route)
+
         composeRule.runOnUiThread {
             navController.advanceToIntegrationEnabled(
-                setupEntry = navController.previousBackStackEntry!!,
+                setupEntry = setupEntry,
                 integrationId = INTEGRATION_ID
             )
         }
         composeRule.waitForIdle()
 
         assertEquals(before, routes())
+    }
+
+    /**
+     * Review of #919: setup reaches Complete while covered, then a
+     * predictive back reveals it. The effect first runs during the preview
+     * (setup not yet current, so it must no-op) and MUST run again once the
+     * gesture commits and setup becomes current. Otherwise the user is left
+     * on the blank Complete setup screen.
+     */
+    @Test
+    fun `covered setup that completes advances after predictive back reveals it`() {
+        setupComplete.value = false
+        setUpNavHost()
+        navigate { navigate(Routes.ADD_INTEGRATION) }
+        navigate { navigate(Routes.integrationSetup(INTEGRATION_ID)) }
+        navigate { navigate(Routes.AUTH_APPROVAL) }
+        composeRule.runOnUiThread { setupComplete.value = true }
+        composeRule.waitForIdle()
+
+        predictiveBack()
+
+        assertEquals(listOf(Routes.HOME, Routes.INTEGRATION_ENABLED), routes())
     }
 
     private companion object {
