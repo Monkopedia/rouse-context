@@ -324,3 +324,33 @@ async fn mixed_devices_processed_correctly() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].1.message_type, "renew");
 }
+
+/// #620: a pending cert whose record could not be deleted will be issued
+/// again next pass, so it must count as an error, not as processed.
+#[tokio::test]
+async fn pending_cert_cleanup_failure_counted_as_error() {
+    let retry_in_past = SystemTime::now() - Duration::from_secs(3600);
+    let firestore = Arc::new(MockFirestore::new().with_failing_delete_pending_cert());
+    firestore
+        .pending_certs
+        .lock()
+        .unwrap()
+        .insert("pending-sub".to_string(), make_pending_cert(retry_in_past));
+
+    let fcm = Arc::new(MockFcm::new());
+    let acme = Arc::new(MockAcme::new("issued-cert-pem"));
+
+    let report = run_maintenance_once(
+        &test_config(),
+        &(firestore.clone() as Arc<dyn rouse_relay::firestore::FirestoreClient>),
+        &(fcm as Arc<dyn rouse_relay::fcm::FcmClient>),
+        &stub_unifiedpush(),
+        &(acme as Arc<dyn rouse_relay::acme::AcmeClient>),
+        &stub_dns(),
+    )
+    .await;
+
+    assert_eq!(report.pending_certs_processed, 0);
+    assert_eq!(report.pending_cert_errors, 1);
+    assert_eq!(firestore.pending_certs.lock().unwrap().len(), 1);
+}
