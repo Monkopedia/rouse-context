@@ -72,6 +72,12 @@ class TunnelForegroundServiceLifecycleTest {
     /** FGS type the service is bound to start as (#826 tests flip it to specialUse). */
     private var fgsType: Int = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
 
+    /** Battery-optimization exemption the service reads at each start (#921). */
+    private var batteryExempt: Boolean = false
+
+    /** Per-cycle substantiveness signal, shared as in production (#921). */
+    private val activityTracker = SessionActivityTracker()
+
     /** Persisted budget record; a test pre-loads it to put the budget near its end. */
     private val budgetStore = InMemoryBudgetStore()
     private lateinit var budget: DataSyncBudget
@@ -99,7 +105,8 @@ class TunnelForegroundServiceLifecycleTest {
         }
         idleTimeoutManager = IdleTimeoutManager(
             timeoutProvider = { _ -> Long.MAX_VALUE },
-            onTimeout = { /* no-op for tests */ }
+            onTimeout = { /* no-op for tests */ },
+            activityTracker = activityTracker
         )
 
         // Mock notification objects to avoid resource resolution failures.
@@ -161,6 +168,8 @@ class TunnelForegroundServiceLifecycleTest {
                     // Rouse's own dataSync budget (#826), in-memory so each
                     // test controls how much of it is already spent.
                     single { budget }
+                    single<BatteryExemptionProbe> { BatteryExemptionProbe { batteryExempt } }
+                    single { activityTracker }
                 }
             )
         }
@@ -697,6 +706,191 @@ class TunnelForegroundServiceLifecycleTest {
         }
     }
 
+    // -- #921: quick wakes run as shortService when battery-exempt --
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `exempt wake starts as shortService and opens no budget session`() {
+        batteryExempt = true
+        val service = startConnectedService()
+
+        assertEquals(SHORT, service.foregroundServiceType)
+        assertEquals(
+            "a short wake must not count against the dataSync budget",
+            null,
+            budgetStore.record.openSegmentStartUptimeMs
+        )
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `non-exempt wake keeps starting as dataSync`() {
+        batteryExempt = false
+        val service = startConnectedService()
+
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, service.foregroundServiceType)
+        assertNotNull("dataSync session counted", budgetStore.record.openSegmentStartUptimeMs)
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.UPSIDE_DOWN_CAKE])
+    fun `exempt wake on Android 14 keeps dataSync, which has no limit there`() {
+        batteryExempt = true
+        val service = startConnectedService()
+
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, service.foregroundServiceType)
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `exempt wake with the foss specialUse opt-in keeps specialUse`() {
+        batteryExempt = true
+        fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        val service = startConnectedService()
+
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE, service.foregroundServiceType)
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `exemption is re-read on every start`() {
+        batteryExempt = true
+        val first = startConnectedService()
+        assertEquals(SHORT, first.foregroundServiceType)
+
+        batteryExempt = false
+        val second = startConnectedService()
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, second.foregroundServiceType)
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `a tools call upgrades a short wake to dataSync and starts counting the budget`() {
+        batteryExempt = true
+        val service = startConnectedService()
+        fakeTunnelClient.stateFlow.value = TunnelState.ACTIVE
+        drainMain()
+
+        activityTracker.recordToolCall()
+        drainMain()
+
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, service.foregroundServiceType)
+        assertNotNull("counted from the upgrade", budgetStore.record.openSegmentStartUptimeMs)
+        assertTrue("still running", !shadowOf(service).isStoppedBySelf)
+
+        // Past the shortService window: an upgraded session is not stopped by it.
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMinutes(5))
+        assertTrue("upgraded session outlives 3 minutes", !shadowOf(service).isStoppedBySelf)
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `an upgrade with the budget spent stays short and stops before the window ends`() {
+        batteryExempt = true
+        budgetStore.record = budgetStore.record.copy(totalRuntimeMs = BUDGET_LIMIT_MS)
+        mockkObject(FgsLimitNotifier)
+        every { FgsLimitNotifier.postLimitReachedNotification(any()) } returns Unit
+        try {
+            val service = startConnectedService()
+            activityTracker.recordToolCall()
+            drainMain()
+
+            assertEquals("no upgrade without budget", SHORT, service.foregroundServiceType)
+            assertTrue("quick work still served", !shadowOf(service).isStoppedBySelf)
+
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(SHORT_STOP_S))
+            assertTrue("stopped inside the 3-minute window", shadowOf(service).isStoppedBySelf)
+            assertTrue("foreground removed", shadowOf(service).isForegroundStopped)
+            assertTrue("no reconnect", service.intentionalDisconnect)
+            verify(exactly = 1) { FgsLimitNotifier.postLimitReachedNotification(any()) }
+        } finally {
+            unmockkObject(FgsLimitNotifier)
+        }
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `an upgrade Android refuses leaves the short wake running without crashing`() {
+        batteryExempt = true
+        val service = startConnectedService()
+        shadowOf(service).setThrowInStartForeground(
+            ForegroundServiceStartNotAllowedException(
+                "Service.startForeground() not allowed (Called on SHORT_SERVICE)"
+            )
+        )
+
+        activityTracker.recordToolCall()
+        drainMain()
+
+        assertEquals(SHORT, service.foregroundServiceType)
+        assertTrue("refusal is not fatal", !shadowOf(service).isStoppedBySelf)
+        assertEquals("nothing counted", null, budgetStore.record.openSegmentStartUptimeMs)
+
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(SHORT_STOP_S))
+        assertTrue("stopped inside the 3-minute window", shadowOf(service).isStoppedBySelf)
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `a short wake still running near the window end upgrades instead of being cut`() {
+        batteryExempt = true
+        val service = startConnectedService()
+        fakeTunnelClient.stateFlow.value = TunnelState.ACTIVE
+        drainMain()
+
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMinutes(2))
+        assertEquals("no upgrade yet", SHORT, service.foregroundServiceType)
+
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(45))
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, service.foregroundServiceType)
+        assertTrue("session not cut", !shadowOf(service).isStoppedBySelf)
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `onTimeout for shortService stops at once without the daily-limit surface`() {
+        batteryExempt = true
+        mockkObject(FgsLimitNotifier)
+        every { FgsLimitNotifier.postLimitReachedNotification(any()) } returns Unit
+        try {
+            val service = startConnectedService()
+
+            service.onTimeout(1, SHORT)
+
+            // Synchronously, before any queued main-thread work: the two calls
+            // that cancel the platform's ANR timer.
+            assertTrue("foreground removed", shadowOf(service).isForegroundStopped)
+            assertTrue("stopped", shadowOf(service).isStoppedBySelf)
+            assertTrue("no reconnect", service.intentionalDisconnect)
+            drainMain()
+            verify(exactly = 0) { FgsLimitNotifier.postLimitReachedNotification(any()) }
+            assertEquals(
+                "a short timeout is not a dataSync timeout",
+                null,
+                budget.lastOnTimeout()
+            )
+            assertTrue("no platform timeout recorded", !budgetStore.record.platformTimedOut)
+        } finally {
+            unmockkObject(FgsLimitNotifier)
+        }
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `a quick short wake that idles out costs no budget`() {
+        batteryExempt = true
+        val service = startConnectedService()
+
+        setTimeoutFired(idleTimeoutManager, true)
+        fakeTunnelClient.stateFlow.value = TunnelState.DISCONNECTED
+        drainMain()
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMinutes(5))
+
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertEquals(0L, budgetStore.record.totalRuntimeMs)
+        assertEquals(null, budgetStore.record.sessionStartElapsedMs)
+    }
+
     private fun startConnectedService(): TunnelForegroundService {
         fakeTunnelClient.stateFlow.value = TunnelState.DISCONNECTED
         val controller = Robolectric.buildService(TunnelForegroundService::class.java)
@@ -858,5 +1052,9 @@ class TunnelForegroundServiceLifecycleTest {
         const val BUDGET_LIMIT_MS = 6 * 60 * 60_000L
         const val BUDGET_MARGIN_MS = 5 * 60_000L
         const val BUDGET_CHECKPOINT_MS = 60_000L
+        const val SHORT = ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE
+
+        /** Comfortably past our own short-wake stop point, still inside 3 minutes. */
+        const val SHORT_STOP_S = 170L
     }
 }
