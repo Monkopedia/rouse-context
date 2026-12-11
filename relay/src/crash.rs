@@ -60,6 +60,15 @@ const ALLOWLISTED_FIELDS: &[(&str, &str)] = &[
 /// issue size if a device sends a pathologically long trace.
 const MAX_STACK_TRACE_CHARS: usize = 16_000;
 
+/// Label the relay puts on every crash issue it files. Dedup search only trusts
+/// issues carrying it: the repo is public, so anyone can open an issue quoting
+/// a fingerprint marker, but only triage-level accounts can apply labels.
+const CRASH_LABEL: &str = "crash";
+
+/// Bound on the open-issue search done on a dedup miss. It runs on the `/crash`
+/// request path, and on timeout we just open a new issue as before.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
+
 // ---------------------------------------------------------------------------
 // Sanitization
 // ---------------------------------------------------------------------------
@@ -241,15 +250,20 @@ pub fn build_sanitized_report(raw: &Value) -> Option<SanitizedReport> {
     body.push_str("\n```\n");
     body.push_str(&stack);
     body.push_str("\n```\n\n");
-    // Machine-readable marker so dedup can survive a relay restart via a GitHub
-    // search if we ever want it (not required for the in-memory fast path).
-    body.push_str(&format!("<!-- crash-fingerprint: {fp} -->\n"));
+    // Machine-readable marker: on an in-memory miss, dedup searches open issues
+    // for it so a restart or evicted entry doesn't open a duplicate (#914).
+    body.push_str(&fingerprint_marker(&fp));
+    body.push('\n');
 
     Some(SanitizedReport {
         fingerprint: fp,
         title,
         body,
     })
+}
+
+fn fingerprint_marker(fp: &str) -> String {
+    format!("<!-- crash-fingerprint: {fp} -->")
 }
 
 fn build_title(stack: &str, fp: &str) -> String {
@@ -435,6 +449,9 @@ pub trait GitHubIssueFiler: Send + Sync {
         labels: &[&str],
     ) -> Result<u64, GitHubError>;
     async fn comment_issue(&self, number: u64, body: &str) -> Result<(), GitHubError>;
+    /// The oldest OPEN issue whose body carries this fingerprint's marker, if
+    /// any. Lets dedup survive a relay restart or an evicted map entry (#914).
+    async fn find_open_issue(&self, fingerprint: &str) -> Result<Option<u64>, GitHubError>;
 }
 
 /// Real filer talking to the GitHub REST API.
@@ -443,6 +460,7 @@ pub struct RealGitHubIssueFiler {
     api_base: String,
     repo: String,
     token: String,
+    search_timeout: Duration,
 }
 
 impl RealGitHubIssueFiler {
@@ -452,7 +470,14 @@ impl RealGitHubIssueFiler {
             api_base: api_base.trim_end_matches('/').to_string(),
             repo,
             token,
+            search_timeout: SEARCH_TIMEOUT,
         }
+    }
+
+    /// Override the open-issue search timeout (tests use a short one).
+    pub fn with_search_timeout(mut self, timeout: Duration) -> Self {
+        self.search_timeout = timeout;
+        self
     }
 }
 
@@ -517,6 +542,57 @@ impl GitHubIssueFiler for RealGitHubIssueFiler {
             return Err(GitHubError::Api(status.as_u16(), text));
         }
         Ok(())
+    }
+
+    async fn find_open_issue(&self, fingerprint: &str) -> Result<Option<u64>, GitHubError> {
+        let marker = fingerprint_marker(fingerprint);
+        let query = format!(
+            "repo:{} is:issue is:open label:{CRASH_LABEL} \"crash-fingerprint: {fingerprint}\" in:body",
+            self.repo
+        );
+        let resp = self
+            .http
+            .get(format!("{}/search/issues", self.api_base))
+            .query(&[("q", query.as_str()), ("sort", "created"), ("order", "asc")])
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "rouse-relay")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .timeout(self.search_timeout)
+            .send()
+            .await
+            .map_err(|e| GitHubError::Http(e.to_string()))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(GitHubError::Api(status.as_u16(), text));
+        }
+        let parsed: Value =
+            serde_json::from_str(&text).map_err(|e| GitHubError::Http(e.to_string()))?;
+        // Search matches the phrase loosely and also returns PRs; only an issue
+        // carrying the exact marker and the crash label counts. The label is
+        // re-checked here as well as in `q` (defence in depth).
+        Ok(parsed
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| item.get("pull_request").is_none())
+            .filter(|item| {
+                item.get("labels")
+                    .and_then(Value::as_array)
+                    .is_some_and(|labels| {
+                        labels
+                            .iter()
+                            .any(|l| l.get("name").and_then(Value::as_str) == Some(CRASH_LABEL))
+                    })
+            })
+            .filter(|item| {
+                item.get("body")
+                    .and_then(Value::as_str)
+                    .is_some_and(|body| body.contains(&marker))
+            })
+            .find_map(|item| item.get("number").and_then(Value::as_u64)))
     }
 }
 
@@ -628,8 +704,36 @@ impl CrashService {
                 warn!(fingerprint = %report.fingerprint, "crash global new-issue cap reached");
                 CrashIngestOutcome::DroppedCapped
             }
-            CrashDecision::CreateIssue => self.create(&report).await,
+            // Search only here, behind both caps: that bounds searches to
+            // `global_max_new_issues` per window however `/crash` is flooded.
+            CrashDecision::CreateIssue => match self.find_open_issue(&report).await {
+                Some(number) => {
+                    self.dedup.record_issue_number(&report.fingerprint, number);
+                    self.append(&report, number).await
+                }
+                None => self.create(&report).await,
+            },
             CrashDecision::AppendToIssue(number) => self.append(&report, number).await,
+        }
+    }
+
+    /// On an in-memory miss, look for an open issue already filed for this
+    /// fingerprint (before a restart, or after its entry was swept). Any
+    /// search failure falls back to opening a new issue. A just-filed issue may
+    /// not be indexed yet; the in-memory map covers that window.
+    ///
+    /// Concurrent same-fingerprint reports can each get `CreateIssue` until the
+    /// first records its issue number, so up to the spike cap may search and
+    /// create in parallel. That race predates the search; the search only
+    /// widens its window (by up to the search timeout). Caps still bound it.
+    async fn find_open_issue(&self, report: &SanitizedReport) -> Option<u64> {
+        let filer = self.filer.as_ref()?;
+        match filer.find_open_issue(&report.fingerprint).await {
+            Ok(found) => found,
+            Err(e) => {
+                warn!(fingerprint = %report.fingerprint, error = %e, "crash issue search failed; opening a new issue");
+                None
+            }
         }
     }
 
@@ -643,7 +747,7 @@ impl CrashService {
             return CrashIngestOutcome::NoSink;
         };
         match filer
-            .create_issue(&report.title, &report.body, &["crash"])
+            .create_issue(&report.title, &report.body, &[CRASH_LABEL])
             .await
         {
             Ok(number) => {
@@ -960,6 +1064,9 @@ mod tests {
         comments: Mutex<Vec<(u64, String)>>,
         next_number: Mutex<u64>,
         fail: bool,
+        /// What `find_open_issue` returns; `Err` simulates a search failure.
+        search_result: Result<Option<u64>, ()>,
+        searches: Mutex<Vec<String>>,
     }
 
     impl FakeFiler {
@@ -969,6 +1076,14 @@ mod tests {
                 comments: Mutex::new(Vec::new()),
                 next_number: Mutex::new(100),
                 fail: false,
+                search_result: Ok(None),
+                searches: Mutex::new(Vec::new()),
+            }
+        }
+        fn with_search_result(search_result: Result<Option<u64>, ()>) -> Self {
+            Self {
+                search_result,
+                ..Self::new()
             }
         }
         fn failing() -> Self {
@@ -1008,6 +1123,11 @@ mod tests {
                 .unwrap()
                 .push((number, body.to_string()));
             Ok(())
+        }
+        async fn find_open_issue(&self, fingerprint: &str) -> Result<Option<u64>, GitHubError> {
+            self.searches.lock().unwrap().push(fingerprint.to_string());
+            self.search_result
+                .map_err(|()| GitHubError::Api(403, "rate limited".into()))
         }
     }
 
@@ -1053,6 +1173,261 @@ mod tests {
             svc.process(&sample_report()).await,
             CrashIngestOutcome::FilingFailed
         );
+    }
+
+    #[tokio::test]
+    async fn process_appends_to_open_issue_found_by_search() {
+        let filer = Arc::new(FakeFiler::with_search_result(Ok(Some(42))));
+        let svc = CrashService::with_filer(Some(filer.clone()));
+        let fp = build_sanitized_report(&sample_report())
+            .unwrap()
+            .fingerprint;
+        assert_eq!(
+            svc.process(&sample_report()).await,
+            CrashIngestOutcome::Appended(42)
+        );
+        assert_eq!(*filer.searches.lock().unwrap(), vec![fp]);
+        assert!(filer.creates.lock().unwrap().is_empty());
+        let comments = filer.comments.lock().unwrap();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].0, 42);
+    }
+
+    #[tokio::test]
+    async fn process_creates_issue_when_search_finds_nothing() {
+        let filer = Arc::new(FakeFiler::with_search_result(Ok(None)));
+        let svc = CrashService::with_filer(Some(filer.clone()));
+        assert_eq!(
+            svc.process(&sample_report()).await,
+            CrashIngestOutcome::Filed(100)
+        );
+        assert_eq!(filer.searches.lock().unwrap().len(), 1);
+        assert_eq!(filer.creates.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn process_creates_issue_when_search_fails() {
+        let filer = Arc::new(FakeFiler::with_search_result(Err(())));
+        let svc = CrashService::with_filer(Some(filer.clone()));
+        assert_eq!(
+            svc.process(&sample_report()).await,
+            CrashIngestOutcome::Filed(100)
+        );
+        assert_eq!(filer.searches.lock().unwrap().len(), 1);
+        assert_eq!(filer.creates.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn process_caches_search_hit() {
+        let filer = Arc::new(FakeFiler::with_search_result(Ok(Some(42))));
+        let svc = CrashService::with_filer(Some(filer.clone()));
+        svc.process(&sample_report()).await;
+        assert_eq!(
+            svc.process(&sample_report()).await,
+            CrashIngestOutcome::Appended(42)
+        );
+        assert_eq!(filer.searches.lock().unwrap().len(), 1);
+        assert_eq!(filer.comments.lock().unwrap().len(), 2);
+    }
+
+    // --- RealGitHubIssueFiler::find_open_issue against a mock search API ---
+
+    /// Spawn a mock `GET /search/issues` that records the `q` it receives and
+    /// answers with `status` + `response`. Returns (base URL, recorded queries).
+    async fn spawn_mock_search(
+        status: u16,
+        response: Value,
+    ) -> (String, Arc<Mutex<Vec<HashMap<String, String>>>>) {
+        spawn_mock_search_delayed(status, response, Duration::ZERO).await
+    }
+
+    /// Like [`spawn_mock_search`], but the handler waits `delay` before answering.
+    async fn spawn_mock_search_delayed(
+        status: u16,
+        response: Value,
+        delay: Duration,
+    ) -> (String, Arc<Mutex<Vec<HashMap<String, String>>>>) {
+        use axum::extract::Query;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        let seen: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::default();
+        let seen_handler = seen.clone();
+        let app = axum::Router::new().route(
+            "/search/issues",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let seen = seen_handler.clone();
+                let response = response.clone();
+                async move {
+                    seen.lock().unwrap().push(params);
+                    tokio::time::sleep(delay).await;
+                    (StatusCode::from_u16(status).unwrap(), axum::Json(response))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn marker_body(fp: &str) -> String {
+        format!("trace\n\n<!-- crash-fingerprint: {fp} -->\n")
+    }
+
+    #[tokio::test]
+    async fn real_filer_search_queries_open_issues_by_marker() {
+        let fp = "8a3389db6af0de39";
+        let (base, seen) = spawn_mock_search(
+            200,
+            serde_json::json!({
+                "total_count": 3,
+                "items": [
+                    // A PR quoting the marker is not a crash issue.
+                    { "number": 7, "body": marker_body(fp), "pull_request": {},
+                      "labels": [{ "name": "crash" }] },
+                    // Phrase search is fuzzy; require the exact marker.
+                    { "number": 8, "body": marker_body("8a3389db6af0de3"),
+                      "labels": [{ "name": "crash" }] },
+                    // Anyone can open an issue quoting the exact marker; without
+                    // the `crash` label it must not capture the dedup.
+                    { "number": 9, "body": marker_body(fp),
+                      "labels": [{ "name": "bug" }] },
+                    { "number": 10, "body": marker_body(fp) },
+                    { "number": 904, "body": marker_body(fp),
+                      "labels": [{ "name": "bug" }, { "name": "crash" }] },
+                ],
+            }),
+        )
+        .await;
+        let filer = RealGitHubIssueFiler::new(base, "Owner/repo".into(), "t".into());
+        assert_eq!(filer.find_open_issue(fp).await.unwrap(), Some(904));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].get("q").map(String::as_str),
+            Some(
+                "repo:Owner/repo is:issue is:open label:crash \"crash-fingerprint: 8a3389db6af0de39\" in:body"
+            )
+        );
+        assert_eq!(seen[0].get("sort").map(String::as_str), Some("created"));
+        assert_eq!(seen[0].get("order").map(String::as_str), Some("asc"));
+    }
+
+    #[tokio::test]
+    async fn real_filer_search_returns_none_without_match() {
+        let (base, _) =
+            spawn_mock_search(200, serde_json::json!({ "total_count": 0, "items": [] })).await;
+        let filer = RealGitHubIssueFiler::new(base, "Owner/repo".into(), "t".into());
+        assert_eq!(filer.find_open_issue("abcd").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn real_filer_search_error_status_is_err() {
+        let (base, _) = spawn_mock_search(
+            403,
+            serde_json::json!({ "message": "API rate limit exceeded" }),
+        )
+        .await;
+        let filer = RealGitHubIssueFiler::new(base, "Owner/repo".into(), "t".into());
+        assert!(matches!(
+            filer.find_open_issue("abcd").await,
+            Err(GitHubError::Api(403, _))
+        ));
+    }
+
+    #[tokio::test]
+    async fn real_filer_search_times_out() {
+        let (base, seen) = spawn_mock_search_delayed(
+            200,
+            serde_json::json!({
+                "total_count": 1,
+                "items": [{ "number": 904, "body": marker_body("abcd"),
+                            "labels": [{ "name": "crash" }] }],
+            }),
+            Duration::from_secs(3),
+        )
+        .await;
+        let filer = RealGitHubIssueFiler::new(base, "Owner/repo".into(), "t".into())
+            .with_search_timeout(Duration::from_millis(200));
+        let started = Instant::now();
+        let result = filer.find_open_issue("abcd").await;
+        assert!(
+            matches!(result, Err(GitHubError::Http(_))),
+            "slow search must time out, got {result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// A report whose fingerprint is unique per `i`.
+    fn distinct_report(i: u32) -> Value {
+        serde_json::json!({
+            "STACK_TRACE": format!(
+                "java.lang.Flood{i}Exception: x\n\tat com.rousecontext.app.Foo.bar(Foo.kt:1)"
+            ),
+            "APP_VERSION_NAME": "1.0.3",
+        })
+    }
+
+    /// The search sits behind both caps, so an unauthenticated `/crash` flood
+    /// can't drive GitHub searches past `global_max_new_issues` per window.
+    #[tokio::test]
+    async fn no_search_once_global_cap_reached() {
+        let filer = Arc::new(FakeFiler::new());
+        let svc = CrashService::new(
+            Some(filer.clone()),
+            default_ip_rate_config(),
+            CrashLimitsConfig {
+                global_max_new_issues: 3,
+                ..CrashLimitsConfig::default()
+            },
+        );
+        for i in 0..3 {
+            assert!(matches!(
+                svc.process(&distinct_report(i)).await,
+                CrashIngestOutcome::Filed(_)
+            ));
+        }
+        assert_eq!(filer.searches.lock().unwrap().len(), 3);
+        for i in 3..10 {
+            assert_eq!(
+                svc.process(&distinct_report(i)).await,
+                CrashIngestOutcome::DroppedCapped
+            );
+        }
+        assert_eq!(filer.searches.lock().unwrap().len(), 3);
+    }
+
+    /// Same bound for the per-fingerprint spike cap. Creates fail here, so the
+    /// fingerprint never gets an issue number and each report up to the cap is
+    /// a fresh `CreateIssue` (and search); past the cap there must be none.
+    #[tokio::test]
+    async fn no_search_once_spike_cap_reached() {
+        let filer = Arc::new(FakeFiler::failing());
+        let svc = CrashService::new(
+            Some(filer.clone()),
+            default_ip_rate_config(),
+            CrashLimitsConfig {
+                per_fingerprint_max_reports: 3,
+                ..CrashLimitsConfig::default()
+            },
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                svc.process(&sample_report()).await,
+                CrashIngestOutcome::FilingFailed
+            );
+        }
+        assert_eq!(filer.searches.lock().unwrap().len(), 3);
+        for _ in 0..7 {
+            assert_eq!(
+                svc.process(&sample_report()).await,
+                CrashIngestOutcome::DroppedDuplicate
+            );
+        }
+        assert_eq!(filer.searches.lock().unwrap().len(), 3);
     }
 
     #[test]
