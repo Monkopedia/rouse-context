@@ -218,17 +218,18 @@ class BackStackFlowTest {
             popTarget = Routes.ADD_INTEGRATION,
             inclusive = true
         )
-        // INTEGRATION_SETUP.Complete -> INTEGRATION_ENABLED (popUpTo ADD_INTEGRATION inclusive)
+        // INTEGRATION_SETUP.Complete -> INTEGRATION_ENABLED. ADD_INTEGRATION
+        // was already popped by the previous call, so #917 pops the setup
+        // entry itself (popUpTo INTEGRATION_SETUP inclusive). Leaving it
+        // behind let a back gesture re-fire setup's Complete navigation.
         stack.navigate(
             route = Routes.INTEGRATION_ENABLED,
-            popTarget = Routes.ADD_INTEGRATION,
+            popTarget = Routes.INTEGRATION_SETUP,
             inclusive = true
         )
 
-        // At this point the stack contains [HOME, INTEGRATION_SETUP, INTEGRATION_ENABLED]
-        // because ADD_INTEGRATION was already popped by the previous call.
         assertEquals(
-            listOf(Routes.HOME, Routes.INTEGRATION_SETUP, Routes.INTEGRATION_ENABLED),
+            listOf(Routes.HOME, Routes.INTEGRATION_ENABLED),
             stack.asList
         )
 
