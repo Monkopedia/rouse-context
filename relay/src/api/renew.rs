@@ -23,7 +23,7 @@ use p256::pkcs8::DecodePublicKey;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::api::{ApiError, AppState};
 
@@ -237,11 +237,17 @@ pub async fn handle_renew(
         }
     };
 
-    // Update cert_expires and clear renewal_nudge_sent
-    if let Ok(mut record) = state.firestore.get_device(&subdomain).await {
-        record.cert_expires = SystemTime::now() + Duration::from_secs(90 * 86400);
-        record.renewal_nudge_sent = None;
-        let _ = state.firestore.put_device(&subdomain, &record).await;
+    // Update cert_expires and clear renewal_nudge_sent. This write is what
+    // keeps the maintenance sweep from reclaiming the subdomain on the stale
+    // expiry, and what re-arms the renewal nudge, so it must not fail
+    // silently (#620): retry transient errors, then refuse to report success.
+    if let Err(e) = record_renewal(state.firestore.as_ref(), &subdomain).await {
+        error!(
+            subdomain = %subdomain,
+            error = %e,
+            "Renewed certs issued but device record update failed; returning 500 so the device retries"
+        );
+        return ApiError::internal("Failed to record renewal").into_response();
     }
     if let Err(e) = state
         .firestore
@@ -260,6 +266,41 @@ pub async fn handle_renew(
         }),
     )
         .into_response()
+}
+
+/// Attempts made at the post-issuance device-record update before `/renew`
+/// gives up and returns 500.
+const RECORD_RENEWAL_ATTEMPTS: u32 = 3;
+
+/// Base delay between record-update attempts; doubles each retry.
+const RECORD_RENEWAL_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Write the renewed `cert_expires` and clear `renewal_nudge_sent`, retrying
+/// transient Firestore failures. Each attempt re-reads the record so the
+/// whole-record write does not clobber fields changed during ACME issuance.
+async fn record_renewal(
+    firestore: &dyn crate::firestore::FirestoreClient,
+    subdomain: &str,
+) -> Result<(), crate::firestore::FirestoreError> {
+    let mut attempt = 1;
+    loop {
+        let result = async {
+            let mut record = firestore.get_device(subdomain).await?;
+            record.cert_expires = SystemTime::now() + Duration::from_secs(90 * 86400);
+            record.renewal_nudge_sent = None;
+            firestore.put_device(subdomain, &record).await
+        }
+        .await;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < RECORD_RENEWAL_ATTEMPTS => {
+                warn!(subdomain, attempt, error = %e, "Renewal record update failed; retrying");
+                tokio::time::sleep(RECORD_RENEWAL_BACKOFF * 2u32.pow(attempt - 1)).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Verify an ECDSA P-256 signature over the CSR bytes.

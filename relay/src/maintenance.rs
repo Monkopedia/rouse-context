@@ -23,7 +23,7 @@ use crate::shutdown::ShutdownController;
 use crate::unifiedpush::UnifiedPushClient;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Configuration for the maintenance job.
 #[derive(Debug, Clone)]
@@ -259,14 +259,27 @@ pub async fn run_maintenance_once(
                         {
                             warn!(subdomain, error = %e, "Failed to notify device of cert");
                         }
-                        // Clean up the pending record
-                        let _ = firestore.delete_pending_cert(subdomain).await;
-                        info!(
-                            subdomain,
-                            cert_len = bundle.cert_pem.len(),
-                            "Issued pending cert"
-                        );
-                        report.pending_certs_processed += 1;
+                        // Clean up the pending record. If that fails the
+                        // record survives and the next pass issues again, so
+                        // count it as an error rather than as processed (#620).
+                        match firestore.delete_pending_cert(subdomain).await {
+                            Ok(()) => {
+                                info!(
+                                    subdomain,
+                                    cert_len = bundle.cert_pem.len(),
+                                    "Issued pending cert"
+                                );
+                                report.pending_certs_processed += 1;
+                            }
+                            Err(e) => {
+                                error!(
+                                    subdomain,
+                                    error = %e,
+                                    "Issued pending cert but failed to delete pending record; it will be re-issued next pass"
+                                );
+                                report.pending_cert_errors += 1;
+                            }
+                        }
                     }
                     Err(crate::acme::AcmeError::RateLimited { retry_after_secs }) => {
                         info!(

@@ -680,3 +680,87 @@ async fn renew_acme_rate_limited_caps_absurd_ca_retry_after() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["retry_after_secs"], 365 * 86_400);
 }
+
+/// Send a Firebase-path renewal for `brave-falcon` signed by `signing_key`.
+async fn send_renew(app: axum::Router, signing_key: &SigningKey) -> axum::http::StatusCode {
+    let csr_b64 = generate_real_csr();
+    let csr_der = BASE64.decode(&csr_b64).unwrap();
+    let signature: Signature = signing_key.sign(&csr_der);
+    let sig_b64 = BASE64.encode(signature.to_der().as_bytes());
+
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/renew")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "subdomain": "brave-falcon",
+                "firebase_token": "valid-token",
+                "csr": csr_b64,
+                "signature": sig_b64
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    tower::ServiceExt::oneshot(app, req).await.unwrap().status()
+}
+
+/// #620: if the device record cannot be updated, `/renew` must not report
+/// success. A 200 here would leave the stale `cert_expires` in Firestore,
+/// arming subdomain reclamation on a device that holds a valid cert, and the
+/// still-set `renewal_nudge_sent` would suppress any further nudge.
+#[tokio::test]
+async fn renew_fails_when_device_record_write_keeps_failing() {
+    let (signing_key, mut record) = setup_device();
+    let nudged_at = SystemTime::now();
+    record.renewal_nudge_sent = Some(nudged_at);
+    let stale_expiry = record.cert_expires;
+    let firestore = Arc::new(
+        MockFirestore::new()
+            .with_device("brave-falcon", record)
+            .with_put_device_failures(u32::MAX),
+    );
+    let acme = MockAcme::new("renewed-cert");
+    let auth = MockFirebaseAuth::new().with_token("valid-token", "uid-456");
+    let app = make_app(firestore.clone(), acme, auth);
+
+    let status = send_renew(app, &signing_key).await;
+
+    assert!(
+        status.is_server_error(),
+        "renew must not return success when the record write fails, got {status}"
+    );
+    assert!(
+        *firestore.put_device_attempts.lock().unwrap() > 1,
+        "a transient write failure should be retried before giving up"
+    );
+    let devices = firestore.devices.lock().unwrap();
+    let stored = devices.get("brave-falcon").unwrap();
+    assert_eq!(stored.cert_expires, stale_expiry);
+    assert_eq!(stored.renewal_nudge_sent, Some(nudged_at));
+}
+
+/// #620: a single transient write failure is absorbed by the retry, so the
+/// device gets its certs and the record reflects the renewal.
+#[tokio::test]
+async fn renew_retries_transient_device_record_write_failure() {
+    let (signing_key, mut record) = setup_device();
+    record.renewal_nudge_sent = Some(SystemTime::now());
+    let firestore = Arc::new(
+        MockFirestore::new()
+            .with_device("brave-falcon", record)
+            .with_put_device_failures(1),
+    );
+    let acme = MockAcme::new("renewed-cert");
+    let auth = MockFirebaseAuth::new().with_token("valid-token", "uid-456");
+    let app = make_app(firestore.clone(), acme, auth);
+
+    let status = send_renew(app, &signing_key).await;
+
+    assert_eq!(status, 200);
+    assert_eq!(*firestore.put_device_attempts.lock().unwrap(), 2);
+    let devices = firestore.devices.lock().unwrap();
+    let stored = devices.get("brave-falcon").unwrap();
+    assert!(stored.renewal_nudge_sent.is_none());
+    assert!(stored.cert_expires > SystemTime::now() + Duration::from_secs(80 * 86400));
+}

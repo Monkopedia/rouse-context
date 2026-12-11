@@ -27,6 +27,13 @@ pub struct MockFirestore {
     pub reservations: Mutex<HashMap<String, SubdomainReservation>>,
     /// Every `set_device_last_seen` call, in order, as (subdomain, time).
     pub last_seen_writes: Mutex<Vec<(String, std::time::SystemTime)>>,
+    /// Number of upcoming `put_device` calls that fail with a simulated
+    /// HTTP error before writes succeed again (`u32::MAX` = fail forever).
+    pub put_device_failures: Mutex<u32>,
+    /// Total `put_device` calls, failed ones included.
+    pub put_device_attempts: Mutex<u32>,
+    /// When set, `delete_pending_cert` fails with a simulated HTTP error.
+    pub fail_delete_pending_cert: Mutex<bool>,
 }
 
 impl Default for MockFirestore {
@@ -43,7 +50,22 @@ impl MockFirestore {
             pending_certs: Mutex::new(HashMap::new()),
             reservations: Mutex::new(HashMap::new()),
             last_seen_writes: Mutex::new(Vec::new()),
+            put_device_failures: Mutex::new(0),
+            put_device_attempts: Mutex::new(0),
+            fail_delete_pending_cert: Mutex::new(false),
         }
+    }
+
+    /// Make the next `n` `put_device` calls fail (`u32::MAX` = always fail).
+    pub fn with_put_device_failures(self, n: u32) -> Self {
+        *self.put_device_failures.lock().unwrap() = n;
+        self
+    }
+
+    /// Make every `delete_pending_cert` call fail.
+    pub fn with_failing_delete_pending_cert(self) -> Self {
+        *self.fail_delete_pending_cert.lock().unwrap() = true;
+        self
     }
 
     pub fn with_device(self, subdomain: &str, record: DeviceRecord) -> Self {
@@ -120,6 +142,16 @@ impl FirestoreClient for MockFirestore {
         subdomain: &str,
         record: &DeviceRecord,
     ) -> Result<(), FirestoreError> {
+        *self.put_device_attempts.lock().unwrap() += 1;
+        {
+            let mut failures = self.put_device_failures.lock().unwrap();
+            if *failures > 0 {
+                if *failures != u32::MAX {
+                    *failures -= 1;
+                }
+                return Err(FirestoreError::Http("simulated 503".to_string()));
+            }
+        }
         // Like the real client, a whole-record write leaves `last_seen` as stored.
         let mut devices = self.devices.lock().unwrap();
         let mut record = record.clone();
@@ -172,6 +204,9 @@ impl FirestoreClient for MockFirestore {
     }
 
     async fn delete_pending_cert(&self, subdomain: &str) -> Result<(), FirestoreError> {
+        if *self.fail_delete_pending_cert.lock().unwrap() {
+            return Err(FirestoreError::Http("simulated 503".to_string()));
+        }
         self.pending_certs.lock().unwrap().remove(subdomain);
         Ok(())
     }
