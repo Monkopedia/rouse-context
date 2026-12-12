@@ -156,6 +156,12 @@ class DataSyncBudget(
         runningHere = true
     }
 
+    fun canUpgrade(): Boolean = canStart() // TDD stub (#921)
+
+    fun noteUpgradeStart() = noteStart() // TDD stub (#921)
+
+    fun isRealStartDue(): Boolean = false // TDD stub (#921)
+
     /** Persist proof the session is still alive, bounding the loss on process death. */
     @Synchronized
     fun checkpoint() {
@@ -323,6 +329,7 @@ data class DataSyncBudgetRecord(
     val earlyStopSuppressed: Boolean = false,
     /** Android called `onTimeout` since the last reset; the next app open resets. */
     val platformTimedOut: Boolean = false,
+    val realStartDue: Boolean = false,
     val lastOnTimeout: DataSyncBudget.OnTimeoutReport? = null
 )
 

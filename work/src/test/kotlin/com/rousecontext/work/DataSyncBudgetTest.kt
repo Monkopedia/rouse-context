@@ -323,6 +323,109 @@ class DataSyncBudgetTest {
         assertEquals(0L, b.usedMs())
     }
 
+    // -- #921: shortService wakes upgrade to dataSync. AOSP skips the reset
+    // branch on a SHORT_SERVICE -> dataSync change, but still re-anchors the
+    // 24h window there (maybeUpdateFgsTrackingLocked -> noteFgsFgsStart).
+
+    @Test
+    fun `an upgrade start applies no reset, as AOSP skips that branch`() {
+        val b = budget()
+        b.noteStart()
+        clock.advance(HOUR)
+        b.noteStop()
+        clock.advance(25 * HOUR)
+
+        assertTrue("a real start would reset here", b.canStart())
+        assertTrue(b.canUpgrade())
+        b.noteUpgradeStart()
+
+        assertEquals("the platform keeps the 1h, so must we", HOUR, b.usedMs())
+    }
+
+    @Test
+    fun `an upgrade refuses once the unreset total is spent, even after 24h`() {
+        val b = budget()
+        exhaust(b)
+        clock.advance(DAY)
+
+        assertTrue("a real start would reset", b.canStart())
+        assertFalse("an upgrade would not", b.canUpgrade())
+    }
+
+    @Test
+    fun `an upgrade re-anchors the 24h window like any time-limited start`() {
+        val b = budget()
+        b.noteStart()
+        clock.advance(HOUR)
+        b.noteStop()
+        clock.advance(23 * HOUR)
+        b.noteUpgradeStart()
+        clock.advance(10 * MINUTE)
+        b.noteStop()
+        clock.advance(2 * HOUR) // 26h after the real start, <3h after the upgrade
+
+        assertFalse(b.isRealStartDue())
+        b.noteStart()
+        assertEquals(HOUR + 10 * MINUTE, b.usedMs())
+    }
+
+    @Test
+    fun `a real start is due once the last session start is over 24h old`() {
+        val b = budget()
+        b.noteStart()
+        clock.advance(HOUR)
+        b.noteStop()
+        clock.advance(DAY - HOUR)
+        assertFalse("AOSP resets strictly after 24h", b.isRealStartDue())
+
+        clock.advance(1)
+        assertTrue(b.isRealStartDue())
+        b.noteStart()
+        assertEquals(0L, b.usedMs())
+        assertFalse(b.isRealStartDue())
+    }
+
+    @Test
+    fun `no real start is due when there is nothing to reset`() {
+        val b = budget()
+        clock.advance(2 * DAY)
+        assertFalse(b.isRealStartDue())
+    }
+
+    @Test
+    fun `app open after a platform timeout needs a real start before any upgrade`() {
+        val b = budget()
+        exhaust(b)
+        b.onAppForeground()
+        b.noteStart()
+        clock.advance(MARGIN)
+        b.noteOnTimeout()
+        b.noteStop()
+
+        b.onAppForeground()
+
+        assertTrue("the platform resets only at a real start", b.isRealStartDue())
+        assertFalse("an upgrade would hit the unreset platform total", b.canUpgrade())
+        b.noteStart()
+        assertFalse(b.isRealStartDue())
+        b.noteStop()
+        assertTrue(b.canUpgrade())
+    }
+
+    @Test
+    fun `the pending real start survives a restart`() {
+        val b = budget()
+        exhaust(b)
+        b.onAppForeground()
+        b.noteStart()
+        clock.advance(MARGIN)
+        b.noteOnTimeout()
+        b.noteStop()
+        b.onAppForeground()
+
+        assertTrue(budget().isRealStartDue())
+    }
+
     private class FakeClock : DataSyncBudgetClock {
         var uptime = 1_000_000L
         var elapsed = 5_000_000L

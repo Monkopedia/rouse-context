@@ -891,6 +891,91 @@ class TunnelForegroundServiceLifecycleTest {
         assertEquals(null, budgetStore.record.sessionStartElapsedMs)
     }
 
+    // -- #921 review: the platform total only resets at a real dataSync start --
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `an upgrade after a 24h gap does not zero our mirror`() {
+        // Short start just inside 24h; the upgrade lands just past it. AOSP
+        // skips its reset on a SHORT_SERVICE -> dataSync change.
+        batteryExempt = true
+        val now = android.os.SystemClock.elapsedRealtime()
+        budgetStore.record = budgetStore.record.copy(
+            totalRuntimeMs = 5 * 60 * 60_000L,
+            sessionStartElapsedMs = now - (24 * 60 * 60_000L - 60_000L)
+        )
+        val service = startConnectedService()
+        assertEquals(SHORT, service.foregroundServiceType)
+
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(90))
+        activityTracker.recordToolCall()
+        drainMain()
+
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, service.foregroundServiceType)
+        assertEquals(5 * 60 * 60_000L, budgetStore.record.totalRuntimeMs)
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `exempt wake takes a real dataSync start when a platform reset is due`() {
+        batteryExempt = true
+        val now = android.os.SystemClock.elapsedRealtime()
+        budgetStore.record = budgetStore.record.copy(
+            totalRuntimeMs = 5 * 60 * 60_000L,
+            sessionStartElapsedMs = now - 25 * 60 * 60_000L
+        )
+        val service = startConnectedService()
+
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, service.foregroundServiceType)
+        assertEquals("the real start resets, as on the platform", 0L, budgetStore.record.totalRuntimeMs)
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `exempt wake stays short after a 24h gap with nothing to reset`() {
+        batteryExempt = true
+        val now = android.os.SystemClock.elapsedRealtime()
+        budgetStore.record = budgetStore.record.copy(
+            totalRuntimeMs = 0L,
+            sessionStartElapsedMs = now - 25 * 60 * 60_000L
+        )
+        val service = startConnectedService()
+
+        assertEquals(SHORT, service.foregroundServiceType)
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `exempt wake after a platform timeout and an app open takes a real start`() {
+        batteryExempt = true
+        budgetStore.record = budgetStore.record.copy(
+            totalRuntimeMs = BUDGET_LIMIT_MS,
+            platformTimedOut = true
+        )
+        budget.onAppForeground()
+
+        val service = startConnectedService()
+
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, service.foregroundServiceType)
+        assertTrue("pending real start consumed", !budget.isRealStartDue())
+    }
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `a session already shutting down is not upgraded`() {
+        batteryExempt = true
+        val service = startConnectedService()
+
+        setTimeoutFired(idleTimeoutManager, true)
+        activityTracker.recordToolCall()
+        drainMain()
+        assertEquals("no upgrade during the idle shutdown", SHORT, service.foregroundServiceType)
+
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(SHORT_STOP_S))
+        assertEquals("nor at the window end", SHORT, service.foregroundServiceType)
+        assertEquals(null, budgetStore.record.openSegmentStartUptimeMs)
+    }
+
     private fun startConnectedService(): TunnelForegroundService {
         fakeTunnelClient.stateFlow.value = TunnelState.DISCONNECTED
         val controller = Robolectric.buildService(TunnelForegroundService::class.java)
@@ -962,6 +1047,7 @@ class TunnelForegroundServiceLifecycleTest {
         override suspend fun sendFcmToken(token: String) {
             // no-op
         }
+
 
         override suspend fun sendPushEndpoint(kind: String, value: String) {
             // no-op for tests

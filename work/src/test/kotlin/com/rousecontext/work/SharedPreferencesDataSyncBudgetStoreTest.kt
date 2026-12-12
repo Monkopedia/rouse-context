@@ -38,6 +38,7 @@ class SharedPreferencesDataSyncBudgetStoreTest {
             lastCheckpointUptimeMs = 6_500L,
             earlyStopSuppressed = true,
             platformTimedOut = true,
+            realStartDue = true,
             lastOnTimeout = DataSyncBudget.OnTimeoutReport(
                 elapsedRealtimeMs = 1L,
                 uptimeMs = 2L,
