@@ -1,2 +1,2 @@
 - Fixed a crash when swiping back right after setting up an integration.
-- Phones exempt from battery optimization no longer run out of Android's 6-hour background allowance after about a week of frequent wakes.
+- On phones exempt from battery optimization, brief wakes no longer count toward Android's 6-hour background limit, so it is reached much less often.
