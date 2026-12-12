@@ -10,8 +10,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -28,12 +26,19 @@ import kotlinx.coroutines.withTimeoutOrNull
  * issue #179). The counter lives here now so every open and every close —
  * local, peer, or error-driven — is accounted for in one place.
  *
- * Thread-safe: all access to the stream map is synchronized via a [Mutex].
+ * Thread-safe: the stream map and [activeStreamCount] are guarded by one plain
+ * monitor ([streamsLock]), and the count is always re-derived from the map's
+ * size inside that monitor, so the two cannot diverge. The count used to be a
+ * read-then-write on a [MutableStateFlow] from two dispatchers (OPEN on the
+ * inbound consumer, local close on the session handler), which could lose a
+ * decrement and pin the tunnel ACTIVE (issue #814). A monitor rather than a
+ * [kotlinx.coroutines.sync.Mutex] because [closeAllQuietly] is non-suspend and
+ * every critical section here is short and never suspends.
  */
 class MuxDemux(private val log: (LogLevel, String) -> Unit = { _, _ -> }) {
 
     private val streams = mutableMapOf<UInt, MuxStreamImpl>()
-    private val streamsMutex = Mutex()
+    private val streamsLock = Any()
     private val incomingChannel = Channel<MuxStreamImpl>(Channel.BUFFERED)
 
     private val _activeStreamCount = MutableStateFlow(0)
@@ -58,7 +63,6 @@ class MuxDemux(private val log: (LogLevel, String) -> Unit = { _, _ -> }) {
      * resolved by incoming PONG frames whose nonce matches.
      */
     private val pendingPings = mutableMapOf<ULong, CompletableDeferred<Unit>>()
-    private val pendingPingsMutex = Mutex()
 
     /**
      * Process an incoming frame from the wire.
@@ -85,22 +89,14 @@ class MuxDemux(private val log: (LogLevel, String) -> Unit = { _, _ -> }) {
         when (frame) {
             is MuxFrame.Open -> handleOpen(frame)
             is MuxFrame.Data -> {
-                val stream = streamsMutex.withLock { streams[frame.streamId] }
+                val stream = synchronized(streamsLock) { streams[frame.streamId] }
                 stream?.receiveData(frame.payload)
             }
             is MuxFrame.Close -> {
-                val removed = streamsMutex.withLock { streams.remove(frame.streamId) }
-                if (removed != null) {
-                    removed.receiveClose()
-                    decrementActive()
-                }
+                removeStream(frame.streamId)?.receiveClose()
             }
             is MuxFrame.Error -> {
-                val removed = streamsMutex.withLock { streams.remove(frame.streamId) }
-                if (removed != null) {
-                    removed.receiveError(frame.errorCode, frame.message)
-                    decrementActive()
-                }
+                removeStream(frame.streamId)?.receiveError(frame.errorCode, frame.message)
             }
             is MuxFrame.Ping -> handlePing(frame)
             is MuxFrame.Pong -> handlePong(frame)
@@ -108,22 +104,23 @@ class MuxDemux(private val log: (LogLevel, String) -> Unit = { _, _ -> }) {
     }
 
     private suspend fun handleOpen(frame: MuxFrame.Open) {
-        val stream = streamsMutex.withLock {
+        // The count is published inside the lock, BEFORE emitting, so callers
+        // observing activeStreamCount alongside incomingStreams never see a
+        // stream with count == 0.
+        val stream = synchronized(streamsLock) {
             if (streams.size >= maxStreams) {
                 null
             } else {
                 val s = MuxStreamImpl(
                     id = frame.streamId,
-                    onLocalClose = { decrementIfPresent(frame.streamId) }
+                    onLocalClose = { removeStream(frame.streamId) }
                 ) { outFrame -> onOutgoingFrame?.invoke(outFrame) }
                 streams[frame.streamId] = s
+                _activeStreamCount.value = streams.size
                 s
             }
         }
         if (stream != null) {
-            // Increment BEFORE emitting so callers observing activeStreamCount
-            // alongside incomingStreams never see a stream with count == 0.
-            _activeStreamCount.value = _activeStreamCount.value + 1
             incomingChannel.send(stream)
         } else {
             log(
@@ -148,7 +145,7 @@ class MuxDemux(private val log: (LogLevel, String) -> Unit = { _, _ -> }) {
     }
 
     private suspend fun handlePong(frame: MuxFrame.Pong) {
-        val waiter = pendingPingsMutex.withLock { pendingPings.remove(frame.nonce) }
+        val waiter = synchronized(pendingPings) { pendingPings.remove(frame.nonce) }
         waiter?.complete(Unit)
     }
 
@@ -175,7 +172,7 @@ class MuxDemux(private val log: (LogLevel, String) -> Unit = { _, _ -> }) {
     suspend fun sendPingAwaitPong(timeoutMillis: Long, nonce: ULong = randomNonce()): Boolean {
         val send = onOutgoingFrame ?: return false
         val waiter = CompletableDeferred<Unit>()
-        pendingPingsMutex.withLock { pendingPings[nonce] = waiter }
+        synchronized(pendingPings) { pendingPings[nonce] = waiter }
         return try {
             send(MuxFrame.Ping(nonce))
             withTimeoutOrNull(timeoutMillis) { waiter.await() } != null
@@ -192,35 +189,35 @@ class MuxDemux(private val log: (LogLevel, String) -> Unit = { _, _ -> }) {
         } catch (_: Exception) {
             false
         } finally {
-            pendingPingsMutex.withLock { pendingPings.remove(nonce) }
+            synchronized(pendingPings) { pendingPings.remove(nonce) }
         }
     }
 
-    private suspend fun decrementIfPresent(streamId: UInt) {
-        // Called when local close flows through MuxStreamImpl.close(). The
-        // stream map entry is removed here (not in MuxStreamImpl) so that the
-        // counter update stays under the demux mutex.
-        val wasPresent = streamsMutex.withLock { streams.remove(streamId) != null }
-        if (wasPresent) decrementActive()
+    /**
+     * Remove [streamId] from the map and re-derive [activeStreamCount] from the
+     * map's size, atomically. Used by peer CLOSE/ERROR and by local
+     * [MuxStreamImpl.close]; whichever path reaches the entry first accounts
+     * for it, and the others are no-ops.
+     */
+    private fun removeStream(streamId: UInt): MuxStreamImpl? = synchronized(streamsLock) {
+        streams.remove(streamId)?.also { _activeStreamCount.value = streams.size }
     }
 
-    private fun decrementActive() {
-        _activeStreamCount.value = (_activeStreamCount.value - 1).coerceAtLeast(0)
+    /** Empty the map and publish a zero count, atomically. */
+    private fun takeAllStreams(): List<MuxStreamImpl> = synchronized(streamsLock) {
+        val list = streams.values.toList()
+        streams.clear()
+        _activeStreamCount.value = 0
+        list
     }
 
     /**
      * Gracefully close all streams (sending CLOSE frames) and clean up resources.
      */
     suspend fun closeAll() {
-        val activeStreams = streamsMutex.withLock {
-            val list = streams.values.toList()
-            streams.clear()
-            list
-        }
-        for (stream in activeStreams) {
+        for (stream in takeAllStreams()) {
             stream.close()
         }
-        _activeStreamCount.value = 0
         incomingChannel.close()
         failAllPendingPings()
     }
@@ -230,34 +227,29 @@ class MuxDemux(private val log: (LogLevel, String) -> Unit = { _, _ -> }) {
      * Used during error cleanup when the transport is already broken.
      */
     fun closeAllQuietly() {
-        val activeStreams = synchronized(streams) {
-            val list = streams.values.toList()
-            streams.clear()
-            list
-        }
-        for (stream in activeStreams) {
+        for (stream in takeAllStreams()) {
             stream.closeQuietly()
         }
-        _activeStreamCount.value = 0
         incomingChannel.close()
         // Cancel pending ping waiters so any in-flight healthCheck() reports the
         // tunnel as dead rather than alive. Cancellation-only is deliberate: if
         // we also called complete(Unit), the completion would win and the waiter
-        // would observe a successful pong (see issue #230). pendingPings is
-        // accessed under its own Mutex on the send path, but closeAllQuietly is
-        // non-suspend; synchronized(pendingPings) is adequate for tearing the
-        // map down, and CompletableDeferred.cancel() is itself thread-safe.
-        synchronized(pendingPings) {
-            pendingPings.values.forEach { it.cancel() }
-            pendingPings.clear()
-        }
+        // would observe a successful pong (see issue #230).
+        failAllPendingPings()
     }
 
-    private suspend fun failAllPendingPings() {
-        pendingPingsMutex.withLock {
-            pendingPings.values.forEach { it.cancel() }
+    /**
+     * Cancel and drop every pending ping waiter. Every access to
+     * [pendingPings] uses the same monitor; it previously mixed a Mutex (send
+     * path) with `synchronized` (here), which do not exclude each other.
+     */
+    private fun failAllPendingPings() {
+        val waiters = synchronized(pendingPings) {
+            val list = pendingPings.values.toList()
             pendingPings.clear()
+            list
         }
+        waiters.forEach { it.cancel() }
     }
 
     /**

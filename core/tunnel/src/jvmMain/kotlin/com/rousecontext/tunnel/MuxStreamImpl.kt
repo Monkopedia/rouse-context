@@ -14,7 +14,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
  */
 class MuxStreamImpl(
     override val id: UInt,
-    private val onLocalClose: suspend () -> Unit = {},
+    private val onLocalClose: () -> Unit = {},
     private val sendFrame: suspend (MuxFrame) -> Unit
 ) : MuxStream {
 
@@ -38,12 +38,12 @@ class MuxStreamImpl(
             sendFrame(MuxFrame.Close(id))
         } catch (_: Exception) {
             // Best-effort: connection may already be broken
-        }
-        dataChannel.close()
-        try {
+        } finally {
+            // finally, not sequential: a Throwable that is not an Exception
+            // must still release the demux entry, or activeStreamCount stays
+            // pinned above 0 and the tunnel never leaves ACTIVE (#814).
+            dataChannel.close()
             onLocalClose()
-        } catch (_: Exception) {
-            // Best-effort cleanup; do not propagate failures from the demux.
         }
     }
 
