@@ -72,7 +72,7 @@ core/tunnel/src/jvmMain/kotlin/com/rousecontext/tunnel/CertRenewalFlow.kt	inspec
 core/tunnel/src/jvmMain/kotlin/com/rousecontext/tunnel/CertRenewalFlow.kt	renewExpired	1	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.
 core/tunnel/src/jvmMain/kotlin/com/rousecontext/tunnel/CertRenewalFlow.kt	renewWithFirebase	1	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.
 core/tunnel/src/jvmMain/kotlin/com/rousecontext/tunnel/CertRenewalFlow.kt	renewWithMtls	1	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.
-core/tunnel/src/jvmMain/kotlin/com/rousecontext/tunnel/MuxStreamImpl.kt	close	2	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.
+core/tunnel/src/jvmMain/kotlin/com/rousecontext/tunnel/MuxStreamImpl.kt	close	1	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.
 core/tunnel/src/jvmMain/kotlin/com/rousecontext/tunnel/RelayApiClient.kt	executeRequest	1	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.
 core/tunnel/src/jvmMain/kotlin/com/rousecontext/tunnel/TlsAcceptor.kt	close	1	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.
 integrations/src/main/java/com/rousecontext/integrations/health/query/SleepQueries.kt	summary	1	Pre-existing when the #674 gate landed; unaudited. Tracked by #722.
