@@ -30,6 +30,13 @@ import android.provider.Settings
  *   keep accumulating indefinitely. We mirror the 24h rule exactly and do NOT
  *   mirror the TOP resets: under-counting is the dangerous direction, and our
  *   early stops never record a platform timeout for the third rule to key off.
+ * - **shortService wakes (#921):** a `shortService` start, and a change from
+ *   `shortService` to `dataSync`, skip the branch that applies those resets,
+ *   though the change still counts as a session start for the 24h anchor
+ *   (`maybeUpdateFgsTrackingLocked` → `noteFgsFgsStart`). Hence
+ *   [noteUpgradeStart]/[canUpgrade] apply no reset, and [isRealStartDue] tells
+ *   the service when a wake must be a real `dataSync` start so the platform
+ *   can reset at all.
  * - **Reboot:** the platform's record lives in system_server memory, so a
  *   reboot clears it. We detect a reboot from `Settings.Global.BOOT_COUNT`, or
  *   from `elapsedRealtime` going backwards where the count is unavailable.
@@ -119,7 +126,10 @@ class DataSyncBudget(
                         clock.uptimeMs()
                     },
                     earlyStopSuppressed = false,
-                    platformTimedOut = false
+                    platformTimedOut = false,
+                    // The platform applies this reset at its next real
+                    // time-limited start only (#921): see isRealStartDue.
+                    realStartDue = true
                 )
             )
             !record.earlyStopSuppressed && !isUnspent(record) && !isDueForReset(record) ->
@@ -134,7 +144,41 @@ class DataSyncBudget(
         return limitMs - record.totalRuntimeMs - live - marginMs > 0
     }
 
-    /** Call right after a successful `startForeground` with a time-limited type. */
+    /**
+     * Whether a `shortService` wake may change to `dataSync` (#921). Unlike
+     * [canStart], no reset applies: AOSP evaluates its reset rules only in the
+     * time-limited branch of `setServiceForegroundInnerLocked`, which a
+     * SHORT_SERVICE -> dataSync change skips. Refused while a reset is owed to
+     * a real start ([isRealStartDue] after a timeout), since our total already
+     * assumed it.
+     */
+    @Synchronized
+    fun canUpgrade(): Boolean {
+        val record = effectiveRecord()
+        if (record.realStartDue) return false
+        return record.earlyStopSuppressed || isUnspent(record)
+    }
+
+    /**
+     * Whether the next start must be a real `dataSync` start, not a
+     * `shortService` one (#921), because only a real start lets the platform
+     * reset its total: either the 24h rule applies and there is runtime to
+     * reset, or the app was opened after a platform timeout.
+     *
+     * The 24h anchor is the latest time-limited session start, upgrades
+     * included: AOSP's `maybeUpdateFgsTrackingLocked` calls `noteFgsFgsStart`
+     * for a SHORT_SERVICE -> dataSync change too, which re-sets
+     * `mFirstFgsStartRealtime`. Our anchor is read just after `startForeground`
+     * returns, so it is never earlier than the platform's: when we see more
+     * than 24h, the platform does as well.
+     */
+    @Synchronized
+    fun isRealStartDue(): Boolean {
+        val record = effectiveRecord()
+        return record.realStartDue || (isDueForReset(record) && record.totalRuntimeMs > 0)
+    }
+
+    /** Call right after a successful real `startForeground` with a time-limited type. */
     @Synchronized
     fun noteStart() {
         var record = closeOpenSegment(effectiveRecord(), clock.uptimeMs())
@@ -145,6 +189,20 @@ class DataSyncBudget(
                 platformTimedOut = false
             )
         }
+        openSession(record.copy(realStartDue = false))
+    }
+
+    /**
+     * Call right after a `shortService` wake changed to a time-limited type
+     * (#921). Counts from here and re-anchors the 24h window, as AOSP does,
+     * but applies no reset: the platform skips its reset rules on that change.
+     */
+    @Synchronized
+    fun noteUpgradeStart() {
+        openSession(closeOpenSegment(effectiveRecord(), clock.uptimeMs()))
+    }
+
+    private fun openSession(record: DataSyncBudgetRecord) {
         val now = clock.uptimeMs()
         save(
             record.copy(
@@ -155,12 +213,6 @@ class DataSyncBudget(
         )
         runningHere = true
     }
-
-    fun canUpgrade(): Boolean = canStart() // TDD stub (#921)
-
-    fun noteUpgradeStart() = noteStart() // TDD stub (#921)
-
-    fun isRealStartDue(): Boolean = false // TDD stub (#921)
 
     /** Persist proof the session is still alive, bounding the loss on process death. */
     @Synchronized
@@ -329,6 +381,11 @@ data class DataSyncBudgetRecord(
     val earlyStopSuppressed: Boolean = false,
     /** Android called `onTimeout` since the last reset; the next app open resets. */
     val platformTimedOut: Boolean = false,
+    /**
+     * The app was opened after a platform timeout and [totalRuntimeMs] was
+     * already reset for it, but Android resets only at its next real
+     * time-limited start (#921). Until then no `shortService` start or upgrade.
+     */
     val realStartDue: Boolean = false,
     val lastOnTimeout: DataSyncBudget.OnTimeoutReport? = null
 )
@@ -386,6 +443,7 @@ class SharedPreferencesDataSyncBudgetStore(private val prefs: SharedPreferences)
             lastCheckpointUptimeMs = prefs.longOrNull(KEY_CHECKPOINT),
             earlyStopSuppressed = prefs.getBoolean(KEY_OVERRIDE, false),
             platformTimedOut = prefs.getBoolean(KEY_TIMED_OUT, false),
+            realStartDue = prefs.getBoolean(KEY_REAL_START_DUE, false),
             lastOnTimeout = timeoutUsed?.let {
                 DataSyncBudget.OnTimeoutReport(
                     elapsedRealtimeMs = prefs.getLong(KEY_TIMEOUT_ELAPSED, 0L),
@@ -411,6 +469,7 @@ class SharedPreferencesDataSyncBudgetStore(private val prefs: SharedPreferences)
         editor.putLongOrRemove(KEY_CHECKPOINT, record.lastCheckpointUptimeMs)
         editor.putBoolean(KEY_OVERRIDE, record.earlyStopSuppressed)
         editor.putBoolean(KEY_TIMED_OUT, record.platformTimedOut)
+        editor.putBoolean(KEY_REAL_START_DUE, record.realStartDue)
         val timeout = record.lastOnTimeout
         editor.putLongOrRemove(KEY_TIMEOUT_ELAPSED, timeout?.elapsedRealtimeMs)
         editor.putLongOrRemove(KEY_TIMEOUT_UPTIME, timeout?.uptimeMs)
@@ -435,6 +494,7 @@ class SharedPreferencesDataSyncBudgetStore(private val prefs: SharedPreferences)
         const val KEY_CHECKPOINT = "last_checkpoint_uptime_ms"
         const val KEY_OVERRIDE = "early_stop_suppressed"
         const val KEY_TIMED_OUT = "platform_timed_out"
+        const val KEY_REAL_START_DUE = "real_start_due"
         const val KEY_TIMEOUT_ELAPSED = "last_on_timeout_elapsed_ms"
         const val KEY_TIMEOUT_UPTIME = "last_on_timeout_uptime_ms"
         const val KEY_TIMEOUT_USED = "last_on_timeout_used_ms"

@@ -927,7 +927,11 @@ class TunnelForegroundServiceLifecycleTest {
         val service = startConnectedService()
 
         assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, service.foregroundServiceType)
-        assertEquals("the real start resets, as on the platform", 0L, budgetStore.record.totalRuntimeMs)
+        assertEquals(
+            "the real start resets, as on the platform",
+            0L,
+            budgetStore.record.totalRuntimeMs
+        )
     }
 
     @Test
@@ -1047,7 +1051,6 @@ class TunnelForegroundServiceLifecycleTest {
         override suspend fun sendFcmToken(token: String) {
             // no-op
         }
-
 
         override suspend fun sendPushEndpoint(kind: String, value: String) {
             // no-op for tests

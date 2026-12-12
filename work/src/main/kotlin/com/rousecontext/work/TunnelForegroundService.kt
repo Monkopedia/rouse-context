@@ -157,14 +157,14 @@ class TunnelForegroundService : LifecycleService() {
      * `apply()` would be flushed on Main by the framework's service-stop
      * handling anyway.
      */
-    private fun beginBudgetTracking() {
+    private fun beginBudgetTracking(upgrade: Boolean = false) {
         val fgsType = startedFgsType ?: return
         if (!DataSyncBudget.isTimeLimited(fgsType, Build.VERSION.SDK_INT)) return
         dataSyncBudget.lastOnTimeout()?.let { crashReporter.log("previous ${it.toBreadcrumb()}") }
-        dataSyncBudget.noteStart()
+        if (upgrade) dataSyncBudget.noteUpgradeStart() else dataSyncBudget.noteStart()
         budgetTracked = true
         crashReporter.log(
-            "fgs_budget_start usedMs=${dataSyncBudget.usedMs()} " +
+            "fgs_budget_start upgrade=$upgrade usedMs=${dataSyncBudget.usedMs()} " +
                 "limitMs=${dataSyncBudget.limitMs} marginMs=${dataSyncBudget.marginMs}"
         )
     }
@@ -223,18 +223,21 @@ class TunnelForegroundService : LifecycleService() {
      */
     private suspend fun endShortWindow() {
         delay(SHORT_WAKE_WINDOW_MS)
-        if (intentionalDisconnect && tunnelClient.state.value == TunnelState.DISCONNECTED) {
-            // Already stopping (idle timeout or no integrations): nothing to keep.
-            return
-        }
         when (upgradeFromShort("window end")) {
-            UpgradeResult.UPGRADED, UpgradeResult.NOT_SHORT -> Unit
+            UpgradeResult.UPGRADED, UpgradeResult.NOT_SHORT, UpgradeResult.STOPPING -> Unit
             UpgradeResult.BUDGET_SPENT -> stopShortWake(budgetSpent = true)
             UpgradeResult.REFUSED -> stopShortWake(budgetSpent = false)
         }
     }
 
-    private enum class UpgradeResult { UPGRADED, NOT_SHORT, BUDGET_SPENT, REFUSED }
+    private enum class UpgradeResult { UPGRADED, NOT_SHORT, STOPPING, BUDGET_SPENT, REFUSED }
+
+    /**
+     * The idle timeout already fired (its graceful shutdown is in flight) or we
+     * stopped for a limit. Keyed on those flags rather than
+     * [intentionalDisconnect], which a wake's reconnect refresh also sets.
+     */
+    private fun isShuttingDown(): Boolean = stoppedForTimeLimit || idleTimeoutManager.timeoutFired
 
     /**
      * Move a `shortService` wake to the long-run type (#921). Gated on our own
@@ -247,12 +250,19 @@ class TunnelForegroundService : LifecycleService() {
         val longType = longFgsType
         val blocked = when {
             !WakeFgsType.isShort(startedFgsType) -> UpgradeResult.NOT_SHORT
+            isShuttingDown() -> UpgradeResult.STOPPING
             longType == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S ->
                 UpgradeResult.REFUSED
             DataSyncBudget.isTimeLimited(longType, Build.VERSION.SDK_INT) &&
-                !dataSyncBudget.canStart() -> {
-                Log.w(TAG, "Not upgrading short wake ($reason): dataSync budget spent")
-                UpgradeResult.BUDGET_SPENT
+                !dataSyncBudget.canUpgrade() -> {
+                Log.w(TAG, "Not upgrading short wake ($reason): budget spent or reset pending")
+                // A reset owed to a real start is not a spent budget: stop
+                // quietly, the next wake is a real start.
+                if (dataSyncBudget.isRealStartDue()) {
+                    UpgradeResult.REFUSED
+                } else {
+                    UpgradeResult.BUDGET_SPENT
+                }
             }
             !startForegroundAs(longType) -> {
                 crashReporter.log("fgs_short_upgrade_refused reason=$reason")
@@ -265,7 +275,7 @@ class TunnelForegroundService : LifecycleService() {
         startedFgsType = longType
         shortWindowJob?.cancel()
         shortWindowJob = null
-        beginBudgetTracking()
+        beginBudgetTracking(upgrade = true)
         if (budgetTracked) lifecycleScope.launch { enforceBudget() }
         return UpgradeResult.UPGRADED
     }
@@ -307,7 +317,13 @@ class TunnelForegroundService : LifecycleService() {
         longFgsType = longType
         // Re-read on every start: the user can grant or revoke it any time.
         val exempt = runCatching { batteryExemptionProbe.isExempt() }.getOrDefault(false)
-        val fgsType = WakeFgsType.startType(longType, Build.VERSION.SDK_INT, exempt)
+        // Only a real dataSync start lets Android reset its total; take one
+        // when a reset is due rather than a shortService start (#921 review).
+        val realStartDue = exempt &&
+            DataSyncBudget.isTimeLimited(longType, Build.VERSION.SDK_INT) &&
+            dataSyncBudget.isRealStartDue()
+        val fgsType =
+            WakeFgsType.startType(longType, Build.VERSION.SDK_INT, exempt, realStartDue)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             return startForegroundApi31OrHigher(notification, fgsType)
         }

@@ -25,13 +25,21 @@ object WakeFgsType {
      * @param longType the type [FgsTypeSelector] picks for a long session.
      * @param batteryExempt whether the app currently holds the
      *   battery-optimization exemption (read at each start).
+     * @param realStartDue [DataSyncBudget.isRealStartDue]: Android resets its
+     *   `dataSync` total only inside a real time-limited `startForeground`,
+     *   never for a `shortService` start or a short-to-dataSync change, so a
+     *   due reset needs this start to be the long type.
      */
-    fun startType(longType: Int, sdkInt: Int, batteryExempt: Boolean): Int =
-        if (batteryExempt && DataSyncBudget.isTimeLimited(longType, sdkInt)) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE
-        } else {
-            longType
-        }
+    fun startType(
+        longType: Int,
+        sdkInt: Int,
+        batteryExempt: Boolean,
+        realStartDue: Boolean = false
+    ): Int = if (batteryExempt && !realStartDue && DataSyncBudget.isTimeLimited(longType, sdkInt)) {
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE
+    } else {
+        longType
+    }
 
     fun isShort(fgsType: Int?): Boolean =
         fgsType == ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE

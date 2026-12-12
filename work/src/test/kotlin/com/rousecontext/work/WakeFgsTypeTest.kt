@@ -46,6 +46,11 @@ class WakeFgsTypeTest {
     }
 
     @Test
+    fun `a due platform reset makes an exempt wake a real dataSync start`() {
+        assertEquals(dataSync, WakeFgsType.startType(dataSync, 35, true, realStartDue = true))
+    }
+
+    @Test
     fun `isShort recognises only the shortService type`() {
         assertEquals(true, WakeFgsType.isShort(short))
         assertEquals(false, WakeFgsType.isShort(dataSync))
