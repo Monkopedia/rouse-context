@@ -37,11 +37,13 @@
             may enter the foreground as `specialUse` in addition to `dataSync`.
             The actual type used at runtime is chosen by FgsTypeSelector based on
             the "Ignore daily time limit" setting; dataSync stays the default.
-            tools:replace overrides the :work manifest's dataSync-only value.
+            shortService is kept from the :work declaration: battery-exempt
+            quick wakes start as shortService and upgrade (#921).
+            tools:replace overrides the :work manifest's dataSync|shortService.
         -->
         <service
             android:name="com.rousecontext.work.TunnelForegroundService"
-            android:foregroundServiceType="dataSync|specialUse"
+            android:foregroundServiceType="dataSync|specialUse|shortService"
             tools:replace="android:foregroundServiceType">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"

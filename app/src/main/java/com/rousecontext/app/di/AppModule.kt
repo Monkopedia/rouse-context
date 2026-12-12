@@ -126,6 +126,7 @@ import com.rousecontext.tunnel.TunnelClientImpl
 import com.rousecontext.tunnel.createMtlsRelayHttpClient
 import com.rousecontext.work.AndroidDataSyncBudgetClock
 import com.rousecontext.work.AndroidKeystoreSigner
+import com.rousecontext.work.BatteryExemptionProbe
 import com.rousecontext.work.CertRenewalFlowRenewer
 import com.rousecontext.work.CertRenewalPreferences
 import com.rousecontext.work.CertRenewalWorker
@@ -542,6 +543,14 @@ val appModule = module {
     // pick the long idle vs short quick-disconnect timeout). See issue: adaptive
     // idle timeout for the Android 15 dataSync budget.
     single { SessionActivityTracker() }
+
+    // Read at every tunnel-service start (#921): a battery-exempt app runs quick
+    // wakes as shortService, since only the exemption guarantees the later
+    // upgrade to dataSync is allowed from the background.
+    single<BatteryExemptionProbe> {
+        val context = androidContext()
+        BatteryExemptionProbe { BatteryOptimization.isExempt(context) }
+    }
 
     // --- Audit listener ---
     // Wrap the Room-backed listener so each tools/call also promotes the current
