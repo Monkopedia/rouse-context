@@ -119,28 +119,51 @@ class IntegrationSetupCompleteNavigationTest {
         return midGesture
     }
 
-    /** Starts a predictive back gesture and drags it halfway, without finishing. */
-    private fun startPredictiveBack() {
+    /**
+     * Starts a predictive back gesture without finishing it. With
+     * [withProgress] it is dragged halfway; without, no progress event is
+     * sent, which NavHost handles differently (see the #920 review).
+     */
+    private fun startPredictiveBack(withProgress: Boolean = true) {
         val dispatcher = composeRule.activity.onBackPressedDispatcher
         composeRule.runOnUiThread {
             dispatcher.dispatchOnBackStarted(backEvent(0f))
         }
         composeRule.waitForIdle()
+        if (withProgress) {
+            composeRule.runOnUiThread {
+                dispatcher.dispatchOnBackProgressed(backEvent(HALF))
+            }
+            composeRule.waitForIdle()
+        }
+    }
+
+    private fun cancelPredictiveBack() {
         composeRule.runOnUiThread {
-            dispatcher.dispatchOnBackProgressed(backEvent(HALF))
+            composeRule.activity.onBackPressedDispatcher.dispatchOnBackCancelled()
         }
         composeRule.waitForIdle()
     }
 
-    /** Setup is on top and still provisioning; a back gesture starts, then setup completes. */
-    private fun completeSetupMidGesture(): List<String?> {
+    /** Setup is on top and still provisioning. */
+    private fun enterProvisioningSetup() {
         setupComplete.value = false
         setUpNavHost()
         navigate { navigate(Routes.ADD_INTEGRATION) }
         navigate { navigate(Routes.integrationSetup(INTEGRATION_ID)) }
-        startPredictiveBack()
+    }
+
+    private fun completeSetup() {
         composeRule.runOnUiThread { setupComplete.value = true }
+        composeRule.mainClock.advanceTimeBy(SETTLE_MS)
         composeRule.waitForIdle()
+    }
+
+    /** Setup is on top and still provisioning; a back gesture starts, then setup completes. */
+    private fun completeSetupMidGesture(withProgress: Boolean = true): List<String?> {
+        enterProvisioningSetup()
+        startPredictiveBack(withProgress)
+        completeSetup()
         return routes()
     }
 
@@ -243,12 +266,55 @@ class IntegrationSetupCompleteNavigationTest {
     fun `setup completing mid back gesture advances once the gesture is cancelled`() {
         completeSetupMidGesture()
 
-        composeRule.runOnUiThread {
-            composeRule.activity.onBackPressedDispatcher.dispatchOnBackCancelled()
-        }
+        cancelPredictiveBack()
+
+        assertEquals(listOf(Routes.HOME, Routes.INTEGRATION_ENABLED), routes())
+    }
+
+    /**
+     * #920 review, scenario a: a back gesture that is cancelled before any
+     * progress event leaves NavHost's entry capped at STARTED (it only
+     * restores RESUMED on the progress path). A later Complete must still
+     * advance, or the user is stranded on the blank Complete screen.
+     */
+    @Test
+    fun `setup completing after a zero-progress cancelled back gesture advances`() {
+        enterProvisioningSetup()
+        startPredictiveBack(withProgress = false)
+        cancelPredictiveBack()
+
+        completeSetup()
+
+        assertEquals(listOf(Routes.HOME, Routes.INTEGRATION_ENABLED), routes())
+    }
+
+    /** #920 review, scenario b: Complete arrives during a zero-progress gesture. */
+    @Test
+    fun `setup completing mid zero-progress back gesture advances only after the cancel`() {
+        val midGesture = completeSetupMidGesture(withProgress = false)
+        assertEquals(
+            listOf(Routes.HOME, Routes.ADD_INTEGRATION, Routes.INTEGRATION_SETUP),
+            midGesture
+        )
+
+        cancelPredictiveBack()
+        composeRule.mainClock.advanceTimeBy(SETTLE_MS)
         composeRule.waitForIdle()
 
         assertEquals(listOf(Routes.HOME, Routes.INTEGRATION_ENABLED), routes())
+    }
+
+    @Test
+    fun `setup completing mid zero-progress back gesture does not advance once it commits`() {
+        completeSetupMidGesture(withProgress = false)
+
+        composeRule.runOnUiThread {
+            composeRule.activity.onBackPressedDispatcher.onBackPressed()
+        }
+        composeRule.mainClock.advanceTimeBy(SETTLE_MS)
+        composeRule.waitForIdle()
+
+        assertEquals(listOf(Routes.HOME, Routes.ADD_INTEGRATION), routes())
     }
 
     @Test
@@ -266,5 +332,6 @@ class IntegrationSetupCompleteNavigationTest {
     private companion object {
         const val INTEGRATION_ID = "health"
         const val HALF = 0.5f
+        const val SETTLE_MS = 5_000L
     }
 }
