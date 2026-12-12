@@ -50,8 +50,9 @@ fun NavGraphBuilder.integrationEnabledDestination(navController: NavController) 
         val integrationName = integration?.displayName
             ?: thirdParty.appName(integrationId)
             ?: integrationId
-        // Back from IntegrationEnabled MUST land on IntegrationManage
-        // with the intermediate setup screens popped. A naive
+        // The toolbar back and "Finish Later" land on IntegrationManage
+        // with the intermediate setup screens popped. System back is
+        // not intercepted: it pops to Home, which is intended (#920). A naive
         // popBackStack() would reveal IntegrationSetup (whose state
         // has already transitioned to Complete) or an abandoned
         // permission-setup screen, either flashing blank or looping

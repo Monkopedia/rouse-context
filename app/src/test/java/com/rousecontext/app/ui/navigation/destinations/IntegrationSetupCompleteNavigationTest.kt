@@ -119,6 +119,31 @@ class IntegrationSetupCompleteNavigationTest {
         return midGesture
     }
 
+    /** Starts a predictive back gesture and drags it halfway, without finishing. */
+    private fun startPredictiveBack() {
+        val dispatcher = composeRule.activity.onBackPressedDispatcher
+        composeRule.runOnUiThread {
+            dispatcher.dispatchOnBackStarted(backEvent(0f))
+        }
+        composeRule.waitForIdle()
+        composeRule.runOnUiThread {
+            dispatcher.dispatchOnBackProgressed(backEvent(HALF))
+        }
+        composeRule.waitForIdle()
+    }
+
+    /** Setup is on top and still provisioning; a back gesture starts, then setup completes. */
+    private fun completeSetupMidGesture(): List<String?> {
+        setupComplete.value = false
+        setUpNavHost()
+        navigate { navigate(Routes.ADD_INTEGRATION) }
+        navigate { navigate(Routes.integrationSetup(INTEGRATION_ID)) }
+        startPredictiveBack()
+        composeRule.runOnUiThread { setupComplete.value = true }
+        composeRule.waitForIdle()
+        return routes()
+    }
+
     private fun backEvent(progress: Float) =
         BackEventCompat(0f, 0f, progress, BackEventCompat.EDGE_LEFT)
 
@@ -195,6 +220,47 @@ class IntegrationSetupCompleteNavigationTest {
         predictiveBack()
 
         assertEquals(listOf(Routes.HOME, Routes.INTEGRATION_ENABLED), routes())
+    }
+
+    /**
+     * #920: setup reaches Complete while a predictive back gesture on it is
+     * in progress. Advancing then would replace the entry the gesture is
+     * about to pop (the #917 crash class), so the advance must wait.
+     * Robolectric does not throw on the stale pop, so pin the precondition:
+     * the stack must not change mid-gesture.
+     */
+    @Test
+    fun `setup completing mid back gesture does not advance until the gesture ends`() {
+        val midGesture = completeSetupMidGesture()
+
+        assertEquals(
+            listOf(Routes.HOME, Routes.ADD_INTEGRATION, Routes.INTEGRATION_SETUP),
+            midGesture
+        )
+    }
+
+    @Test
+    fun `setup completing mid back gesture advances once the gesture is cancelled`() {
+        completeSetupMidGesture()
+
+        composeRule.runOnUiThread {
+            composeRule.activity.onBackPressedDispatcher.dispatchOnBackCancelled()
+        }
+        composeRule.waitForIdle()
+
+        assertEquals(listOf(Routes.HOME, Routes.INTEGRATION_ENABLED), routes())
+    }
+
+    @Test
+    fun `setup completing mid back gesture does not advance once the gesture commits`() {
+        completeSetupMidGesture()
+
+        composeRule.runOnUiThread {
+            composeRule.activity.onBackPressedDispatcher.onBackPressed()
+        }
+        composeRule.waitForIdle()
+
+        assertEquals(listOf(Routes.HOME, Routes.ADD_INTEGRATION), routes())
     }
 
     private companion object {

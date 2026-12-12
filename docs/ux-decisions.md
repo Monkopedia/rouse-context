@@ -14,6 +14,38 @@ Newest entries on top.
 
 ---
 
+## 2026-12-11 — System back from IntegrationEnabled goes to Home
+
+**Decision:** After setup completes, system back (gesture or button) from
+IntegrationEnabled returns to Home. The toolbar back button and "Finish later"
+keep going to IntegrationManage. This is the shipped behavior; no code change.
+
+**Approved by:** Jason, in-session 2026-12-11 ("920 - I think to home").
+
+**Context:** #62 made the toolbar back and "Finish later" navigate to
+IntegrationManage with `popUpTo(HOME)`, and test wording said back from
+IntegrationEnabled "must land on IntegrationManage". System back was never
+intercepted, and since #917/#919 setup completion leaves `[HOME,
+IntegrationEnabled]`, so system back pops to Home. #920 asked which was
+intended.
+
+**Alternatives considered:**
+- **Intercept system back to go to Manage** — matches the toolbar arrow, but
+  overrides the platform back stack and its predictive-back preview, which would
+  show Home while landing on Manage.
+
+**Trade-off accepted:** System back and the toolbar arrow on this screen go to
+different places. Accepted because system back follows the real back stack
+(Home is what the predictive-back preview shows), while the in-app buttons are
+an explicit "go see this integration" action.
+
+**Relevant:**
+- #920 (decision; part 2 fixes a related back-gesture race during setup)
+- #62 (toolbar back / "Finish later" to Manage), #917, #919
+- `BackStackFlowTest` wording updated to match.
+
+---
+
 ## 2026-12-05 — Integration health: "Misbehaving" badge, details on Manage, hard caps for every call
 
 **Decision:** every integration, built-in and third-party, is measured over its

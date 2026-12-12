@@ -5,6 +5,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.Lifecycle
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
 import androidx.navigation.NavGraphBuilder
@@ -20,6 +21,7 @@ import com.rousecontext.app.ui.screens.SettingUpState
 import com.rousecontext.app.ui.screens.SettingUpVariant
 import com.rousecontext.app.ui.viewmodels.IntegrationSetupState
 import com.rousecontext.app.ui.viewmodels.IntegrationSetupViewModel
+import kotlinx.coroutines.flow.first
 import org.koin.androidx.compose.koinViewModel
 
 @Suppress("LongMethod")
@@ -131,6 +133,13 @@ fun NavGraphBuilder.integrationSetupDestination(navController: NavController) {
  * predictive-back preview while still not current; the advance no-ops then
  * and must fire again once the gesture commits, or the user is left on the
  * blank Complete setup screen.
+ *
+ * Also waits for [setupEntry] to be RESUMED (#920). NavHost caps the entry at
+ * STARTED while a predictive back gesture on it is in progress (and during
+ * its enter transition). Advancing then would replace the entry the gesture
+ * captured and is about to pop, the #917 crash class. If the gesture is
+ * cancelled the entry is resumed and the advance runs; if it commits the
+ * entry leaves composition and this effect is cancelled.
  */
 @Composable
 internal fun AdvanceToIntegrationEnabledEffect(
@@ -142,6 +151,9 @@ internal fun AdvanceToIntegrationEnabledEffect(
     val isCurrent = currentEntry?.id == setupEntry.id
     LaunchedEffect(isCurrent) {
         if (isCurrent) {
+            setupEntry.lifecycle.currentStateFlow.first {
+                it.isAtLeast(Lifecycle.State.RESUMED)
+            }
             navController.advanceToIntegrationEnabled(
                 setupEntry = setupEntry,
                 integrationId = integrationId
