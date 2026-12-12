@@ -244,19 +244,23 @@ class TunnelForegroundService : LifecycleService() {
      * it; a refusal anyway (exemption revoked mid-session) leaves the wake short.
      */
     private fun upgradeFromShort(reason: String): UpgradeResult {
-        if (!WakeFgsType.isShort(startedFgsType)) return UpgradeResult.NOT_SHORT
-        val longType = longFgsType ?: return UpgradeResult.REFUSED
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return UpgradeResult.REFUSED
-        if (DataSyncBudget.isTimeLimited(longType, Build.VERSION.SDK_INT) &&
-            !dataSyncBudget.canStart()
-        ) {
-            Log.w(TAG, "Not upgrading short wake ($reason): dataSync budget spent")
-            return UpgradeResult.BUDGET_SPENT
+        val longType = longFgsType
+        val blocked = when {
+            !WakeFgsType.isShort(startedFgsType) -> UpgradeResult.NOT_SHORT
+            longType == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S ->
+                UpgradeResult.REFUSED
+            DataSyncBudget.isTimeLimited(longType, Build.VERSION.SDK_INT) &&
+                !dataSyncBudget.canStart() -> {
+                Log.w(TAG, "Not upgrading short wake ($reason): dataSync budget spent")
+                UpgradeResult.BUDGET_SPENT
+            }
+            !startForegroundAs(longType) -> {
+                crashReporter.log("fgs_short_upgrade_refused reason=$reason")
+                UpgradeResult.REFUSED
+            }
+            else -> null
         }
-        if (!startForegroundAs(longType)) {
-            crashReporter.log("fgs_short_upgrade_refused reason=$reason")
-            return UpgradeResult.REFUSED
-        }
+        if (blocked != null) return blocked
         Log.i(TAG, "Short wake upgraded to type $longType ($reason)")
         startedFgsType = longType
         shortWindowJob?.cancel()

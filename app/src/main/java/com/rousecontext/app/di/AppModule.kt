@@ -125,8 +125,8 @@ import com.rousecontext.tunnel.TunnelClient
 import com.rousecontext.tunnel.TunnelClientImpl
 import com.rousecontext.tunnel.createMtlsRelayHttpClient
 import com.rousecontext.work.AndroidDataSyncBudgetClock
-import com.rousecontext.work.BatteryExemptionProbe
 import com.rousecontext.work.AndroidKeystoreSigner
+import com.rousecontext.work.BatteryExemptionProbe
 import com.rousecontext.work.CertRenewalFlowRenewer
 import com.rousecontext.work.CertRenewalPreferences
 import com.rousecontext.work.CertRenewalWorker
