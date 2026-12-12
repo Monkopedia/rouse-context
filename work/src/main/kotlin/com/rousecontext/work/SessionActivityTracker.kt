@@ -1,6 +1,8 @@
 package com.rousecontext.work
 
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Tracks whether the current wake cycle has been *substantive* — i.e. whether
@@ -20,22 +22,29 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    calls [reset] when the wake cycle ends (DISCONNECTED).
  *
  * A single instance is shared (process-singleton) between the session layer and
- * the idle-timeout manager, so it is thread-safe via [AtomicBoolean].
+ * the idle-timeout manager, so it is thread-safe via [MutableStateFlow].
  */
 class SessionActivityTracker {
 
-    private val substantive = AtomicBoolean(false)
+    private val substantive = MutableStateFlow(false)
+
+    /**
+     * Observable form of [isSubstantive]. [TunnelForegroundService] collects it
+     * to upgrade a `shortService` wake to `dataSync` on the first `tools/call`
+     * (#921).
+     */
+    val substantiveFlow: StateFlow<Boolean> = substantive.asStateFlow()
 
     /** Promotes the current wake cycle to substantive. Idempotent. */
     fun recordToolCall() {
-        substantive.set(true)
+        substantive.value = true
     }
 
     /** True if a `tools/call` has been recorded since the last [reset]. */
-    fun isSubstantive(): Boolean = substantive.get()
+    fun isSubstantive(): Boolean = substantive.value
 
     /** Clears the substantive flag for the next wake cycle. */
     fun reset() {
-        substantive.set(false)
+        substantive.value = false
     }
 }

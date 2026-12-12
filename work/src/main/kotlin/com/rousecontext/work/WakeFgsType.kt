@@ -2,16 +2,46 @@ package com.rousecontext.work
 
 import android.content.pm.ServiceInfo
 
-/** Stub (#921 TDD). */
+/**
+ * The foreground-service type a wake starts [TunnelForegroundService] as (#921).
+ *
+ * Android's `dataSync` time limit is cumulative across days for a device that is
+ * woken often, so even short quick wakes add up to the 6h cap. A wake therefore
+ * starts as `shortService` (no cumulative budget, ~3 min cap) and the service
+ * upgrades to the long-run type once the session turns substantive.
+ *
+ * That upgrade is a new background FGS start as far as Android is concerned
+ * (AOSP `ActiveServices`: "SHORT_SERVICE -> another type ... allowed only when
+ * the app could start another FGS"), and a short FGS gives its own process no
+ * BFSL capability. The battery-optimization exemption is the one exemption that
+ * always holds (`isAllowlistedForFgsStartLOSP` → `SYSTEM_ALLOW_LISTED`); the
+ * push temp-allowlist lasts only seconds. So `shortService` is used ONLY when
+ * the app is exempt (owner decision on #921: "Only when exempt"); otherwise the
+ * wake starts as it always has.
+ */
 object WakeFgsType {
-    fun startType(longType: Int, sdkInt: Int, batteryExempt: Boolean): Int = longType
 
-    fun isShort(fgsType: Int?): Boolean = false
+    /**
+     * @param longType the type [FgsTypeSelector] picks for a long session.
+     * @param batteryExempt whether the app currently holds the
+     *   battery-optimization exemption (read at each start).
+     */
+    fun startType(longType: Int, sdkInt: Int, batteryExempt: Boolean): Int =
+        if (batteryExempt && DataSyncBudget.isTimeLimited(longType, sdkInt)) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE
+        } else {
+            longType
+        }
 
-    private const val UNUSED = ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE
+    fun isShort(fgsType: Int?): Boolean =
+        fgsType == ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE
 }
 
-/** Stub (#921 TDD). */
+/**
+ * Whether the app is exempt from battery optimization right now. Bound in the
+ * app module to `PowerManager.isIgnoringBatteryOptimizations`; read at every
+ * service start, since the user can revoke it at any time.
+ */
 fun interface BatteryExemptionProbe {
     fun isExempt(): Boolean
 }

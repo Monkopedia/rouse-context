@@ -7,6 +7,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.app.ServiceCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
@@ -29,6 +30,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
 import org.koin.core.qualifier.named
@@ -61,6 +63,8 @@ class TunnelForegroundService : LifecycleService() {
     private val fgsTypeSelector: FgsTypeSelector by inject()
     private val dataSyncBudget: DataSyncBudget by inject()
     private val tlsStack: TlsStack by inject()
+    private val batteryExemptionProbe: BatteryExemptionProbe by inject()
+    private val activityTracker: SessionActivityTracker by inject()
 
     /** Set true when idle timeout fires or user explicitly stops - suppresses reconnect. */
     @Volatile
@@ -70,6 +74,15 @@ class TunnelForegroundService : LifecycleService() {
 
     /** FGS type passed to the successful startForeground(), or null if it failed. */
     private var startedFgsType: Int? = null
+
+    /**
+     * The long-run type [fgsTypeSelector] chose at start. While this instance
+     * runs as `shortService` (#921), it is the type [upgradeFromShort] moves to.
+     */
+    private var longFgsType: Int? = null
+
+    /** Stops or upgrades a `shortService` wake before Android's 3-minute cap. */
+    private var shortWindowJob: Job? = null
 
     /** True while this instance has an open session in [dataSyncBudget]. */
     private var budgetTracked = false
@@ -119,6 +132,10 @@ class TunnelForegroundService : LifecycleService() {
         lifecycleScope.launch { sessionSummaryNotifier.observe(tunnelClient.state) }
         lifecycleScope.launch { collectIncomingSessions() }
         lifecycleScope.launch { observeStateChanges() }
+        if (WakeFgsType.isShort(startedFgsType)) {
+            lifecycleScope.launch { upgradeOnSubstantiveWork() }
+            shortWindowJob = lifecycleScope.launch { endShortWindow() }
+        }
 
         Log.i(TAG, "TunnelForegroundService created")
 
@@ -188,6 +205,87 @@ class TunnelForegroundService : LifecycleService() {
         FgsLimitNotifier.postLimitReachedNotification(this)
     }
 
+    /**
+     * The first `tools/call` of a short wake means a long session (the long
+     * idle timeout applies from here on), so move to the long-run type now.
+     */
+    private suspend fun upgradeOnSubstantiveWork() {
+        activityTracker.substantiveFlow.first { it }
+        upgradeFromShort("substantive")
+    }
+
+    /**
+     * Our own stop point for a short wake, [SHORT_WAKE_WINDOW_MS] after
+     * `startForeground`, ahead of Android's 3-minute `onTimeout` so a stalled
+     * main thread cannot turn the timeout into an ANR. A session still running
+     * here becomes `dataSync` (as it would have been from the start before
+     * #921); if it cannot, it stops cleanly.
+     */
+    private suspend fun endShortWindow() {
+        delay(SHORT_WAKE_WINDOW_MS)
+        if (intentionalDisconnect && tunnelClient.state.value == TunnelState.DISCONNECTED) {
+            // Already stopping (idle timeout or no integrations): nothing to keep.
+            return
+        }
+        when (upgradeFromShort("window end")) {
+            UpgradeResult.UPGRADED, UpgradeResult.NOT_SHORT -> Unit
+            UpgradeResult.BUDGET_SPENT -> stopShortWake(budgetSpent = true)
+            UpgradeResult.REFUSED -> stopShortWake(budgetSpent = false)
+        }
+    }
+
+    private enum class UpgradeResult { UPGRADED, NOT_SHORT, BUDGET_SPENT, REFUSED }
+
+    /**
+     * Move a `shortService` wake to the long-run type (#921). Gated on our own
+     * budget: Android skips its "time limit already exhausted" refusal for a
+     * short-to-dataSync change and would instead time the session out at once.
+     * Only attempted while battery-exempt starts were chosen, so Android allows
+     * it; a refusal anyway (exemption revoked mid-session) leaves the wake short.
+     */
+    private fun upgradeFromShort(reason: String): UpgradeResult {
+        if (!WakeFgsType.isShort(startedFgsType)) return UpgradeResult.NOT_SHORT
+        val longType = longFgsType ?: return UpgradeResult.REFUSED
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return UpgradeResult.REFUSED
+        if (DataSyncBudget.isTimeLimited(longType, Build.VERSION.SDK_INT) &&
+            !dataSyncBudget.canStart()
+        ) {
+            Log.w(TAG, "Not upgrading short wake ($reason): dataSync budget spent")
+            return UpgradeResult.BUDGET_SPENT
+        }
+        if (!startForegroundAs(longType)) {
+            crashReporter.log("fgs_short_upgrade_refused reason=$reason")
+            return UpgradeResult.REFUSED
+        }
+        Log.i(TAG, "Short wake upgraded to type $longType ($reason)")
+        startedFgsType = longType
+        shortWindowJob?.cancel()
+        shortWindowJob = null
+        beginBudgetTracking()
+        if (budgetTracked) lifecycleScope.launch { enforceBudget() }
+        return UpgradeResult.UPGRADED
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun startForegroundAs(fgsType: Int): Boolean = try {
+        val notification = ForegroundNotifier.build(this, stateMessage(tunnelClient.state.value))
+        startForeground(NOTIFICATION_ID, notification, fgsType)
+        true
+    } catch (e: ForegroundServiceStartNotAllowedException) {
+        Log.w(TAG, "Upgrade from shortService refused", e)
+        false
+    }
+
+    /** A short wake that cannot continue: stop inside the shortService window. */
+    private fun stopShortWake(budgetSpent: Boolean) {
+        Log.w(TAG, "Stopping short wake at the end of its window (budgetSpent=$budgetSpent)")
+        stoppedForTimeLimit = true
+        intentionalDisconnect = true
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        if (budgetSpent) FgsLimitNotifier.postLimitReachedNotification(this)
+    }
+
     private fun endBudgetTracking() {
         if (!budgetTracked) return
         budgetTracked = false
@@ -201,7 +299,11 @@ class TunnelForegroundService : LifecycleService() {
      */
     private fun startForegroundSafely(): Boolean {
         val notification = ForegroundNotifier.build(this, "Connecting...")
-        val fgsType = fgsTypeSelector.foregroundServiceType()
+        val longType = fgsTypeSelector.foregroundServiceType()
+        longFgsType = longType
+        // Re-read on every start: the user can grant or revoke it any time.
+        val exempt = runCatching { batteryExemptionProbe.isExempt() }.getOrDefault(false)
+        val fgsType = WakeFgsType.startType(longType, Build.VERSION.SDK_INT, exempt)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             return startForegroundApi31OrHigher(notification, fgsType)
         }
@@ -458,6 +560,10 @@ class TunnelForegroundService : LifecycleService() {
      * from our own computed limit.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
+        if (WakeFgsType.isShort(fgsType)) {
+            onShortServiceTimeout()
+            return
+        }
         val elapsedRealtimeMs = SystemClock.elapsedRealtime()
         val uptimeMs = SystemClock.uptimeMillis()
         stoppedForTimeLimit = true
@@ -469,6 +575,21 @@ class TunnelForegroundService : LifecycleService() {
         crashReporter.log("${report.toBreadcrumb()} fgsType=$fgsType")
         endBudgetTracking()
         FgsLimitNotifier.postLimitReachedNotification(this)
+    }
+
+    /**
+     * Android's 3-minute `shortService` cap was reached (#921): our own
+     * [endShortWindow] did not get to run first. Stop at once, the two
+     * platform calls first, as for the `dataSync` timeout. This is not the
+     * daily limit, so no budget record and no "paused" notification.
+     */
+    private fun onShortServiceTimeout() {
+        stoppedForTimeLimit = true
+        intentionalDisconnect = true
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        Log.w(TAG, "shortService timeout reached; stopped")
+        crashReporter.log("fgs_short_onTimeout")
     }
 
     override fun onDestroy() {
@@ -501,14 +622,16 @@ class TunnelForegroundService : LifecycleService() {
         updateNotification(tunnelClient.state.value)
     }
 
+    private fun stateMessage(state: TunnelState): String = when (state) {
+        TunnelState.DISCONNECTED -> "Disconnected"
+        TunnelState.CONNECTING -> "Connecting..."
+        TunnelState.CONNECTED -> "Connected"
+        TunnelState.ACTIVE -> "Active session"
+        TunnelState.DISCONNECTING -> "Disconnecting..."
+    }
+
     private fun updateNotification(state: TunnelState) {
-        val message = when (state) {
-            TunnelState.DISCONNECTED -> "Disconnected"
-            TunnelState.CONNECTING -> "Connecting..."
-            TunnelState.CONNECTED -> "Connected"
-            TunnelState.ACTIVE -> "Active session"
-            TunnelState.DISCONNECTING -> "Disconnecting..."
-        }
+        val message = stateMessage(state)
         // Update the foreground notification in place via the same id passed to
         // startForeground(). Android treats a NotificationManager.notify() with
         // the FGS id as an update to the ongoing notification.
@@ -557,6 +680,14 @@ class TunnelForegroundService : LifecycleService() {
         private const val MAX_RECONNECT_DELAY_MS = 30_000L
         private const val RECONNECT_GIVE_UP_MS = 5 * 60 * 1000L
         private const val STALE_CHECK_THRESHOLD_MS = 6 * 60 * 60 * 1000L
+
+        /**
+         * How long a `shortService` wake runs before we upgrade or stop it:
+         * a minute ahead of Android's 3-minute cap, which covers the worst
+         * main-thread stall seen (#542, ~60s). Quick wakes end at the ~30s
+         * quick-disconnect, far inside it.
+         */
+        const val SHORT_WAKE_WINDOW_MS = 2 * 60_000L
 
         /**
          * How long to wait for a mux-level Pong before declaring the tunnel

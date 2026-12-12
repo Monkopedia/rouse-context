@@ -8,7 +8,7 @@
         <service
             android:name=".TunnelForegroundService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="dataSync|shortService" />
 
         <!--
             The FCM receiver (com.rousecontext.app.push.FcmReceiver) is declared

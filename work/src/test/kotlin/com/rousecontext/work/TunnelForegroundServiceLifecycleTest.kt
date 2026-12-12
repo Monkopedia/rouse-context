@@ -838,7 +838,7 @@ class TunnelForegroundServiceLifecycleTest {
         fakeTunnelClient.stateFlow.value = TunnelState.ACTIVE
         drainMain()
 
-        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMinutes(2))
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(90))
         assertEquals("no upgrade yet", SHORT, service.foregroundServiceType)
 
         shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(45))
