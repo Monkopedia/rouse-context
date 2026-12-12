@@ -199,13 +199,15 @@ class BackStackFlowTest {
     // ---------- IntegrationEnabled back behaviour (#62) ----------
 
     /**
-     * Fresh Health Connect setup flow. Back from IntegrationEnabled must
-     * land on IntegrationManage — not on the transient IntegrationSetup
+     * Fresh Health Connect setup flow. The toolbar back button and "Finish
+     * later" on IntegrationEnabled land on IntegrationManage. System back
+     * pops to Home (#920), since setup completion leaves [HOME,
+     * IntegrationEnabled]. Neither may reveal the transient IntegrationSetup
      * entry, which would either flash blank (Idle state) or auto-navigate
      * forward again (Complete state).
      */
     @Test
-    fun `health connect setup - back from enabled lands on manage`() {
+    fun `health connect setup - toolbar back from enabled lands on manage`() {
         val stack = FakeBackStack(Routes.HOME)
 
         // HOME -> ADD_INTEGRATION
@@ -233,8 +235,8 @@ class BackStackFlowTest {
             stack.asList
         )
 
-        // #62 fix: back performs navigate(manage) { popUpTo(HOME) } instead
-        // of popBackStack().
+        // #62 fix: toolbar back and "Finish later" perform
+        // navigate(manage) { popUpTo(HOME) } instead of popBackStack().
         stack.navigate(
             route = Routes.INTEGRATION_MANAGE,
             popTarget = Routes.HOME,
@@ -249,10 +251,11 @@ class BackStackFlowTest {
 
     /**
      * Non-permission integration (legacy path without a dedicated
-     * *_SETUP screen). Back must still land on IntegrationManage.
+     * *_SETUP screen). The toolbar back and "Finish later" still land on
+     * IntegrationManage; system back pops to Home (#920).
      */
     @Test
-    fun `generic integration setup - back from enabled lands on manage`() {
+    fun `generic integration setup - toolbar back from enabled lands on manage`() {
         val stack = FakeBackStack(Routes.HOME)
 
         stack.navigate(Routes.ADD_INTEGRATION)
@@ -284,10 +287,10 @@ class BackStackFlowTest {
     /**
      * Add Client flow: user is on IntegrationManage for an existing
      * integration and taps "Add Client", which navigates to
-     * IntegrationEnabled. Back must land on the same IntegrationManage.
+     * IntegrationEnabled. Toolbar back lands on the same IntegrationManage.
      */
     @Test
-    fun `add client - back from enabled lands on manage`() {
+    fun `add client - toolbar back from enabled lands on manage`() {
         val stack = FakeBackStack(Routes.HOME)
 
         stack.navigate(Routes.INTEGRATION_MANAGE)

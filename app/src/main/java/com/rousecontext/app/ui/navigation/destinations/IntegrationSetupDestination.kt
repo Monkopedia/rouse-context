@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.res.stringResource
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
@@ -12,6 +13,9 @@ import androidx.navigation.NavType
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.navArgument
+import androidx.navigationevent.NavigationEventDispatcher
+import androidx.navigationevent.NavigationEventTransitionState
+import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import com.rousecontext.app.R
 import com.rousecontext.app.ui.navigation.ConfigureNavBar
 import com.rousecontext.app.ui.navigation.Routes
@@ -20,6 +24,7 @@ import com.rousecontext.app.ui.screens.SettingUpState
 import com.rousecontext.app.ui.screens.SettingUpVariant
 import com.rousecontext.app.ui.viewmodels.IntegrationSetupState
 import com.rousecontext.app.ui.viewmodels.IntegrationSetupViewModel
+import kotlinx.coroutines.flow.first
 import org.koin.androidx.compose.koinViewModel
 
 @Suppress("LongMethod")
@@ -131,6 +136,25 @@ fun NavGraphBuilder.integrationSetupDestination(navController: NavController) {
  * predictive-back preview while still not current; the advance no-ops then
  * and must fire again once the gesture commits, or the user is left on the
  * blank Complete setup screen.
+ *
+ * Also waits until no back gesture is in flight (#920). NavHost's
+ * predictive-back handler captures the top entry when a gesture starts and
+ * pops exactly that entry when it commits; advancing mid-gesture replaces it,
+ * the #917 crash class. The gesture signal is the shared
+ * [NavigationEventDispatcher.transitionState]: every input (system gesture,
+ * OnBackPressedDispatcher) sets it to InProgress synchronously on a
+ * predictive start and back to Idle on both completion and cancellation,
+ * with or without progress events. The entry's lifecycle is NOT a usable
+ * signal: NavHost caps it at STARTED on gesture start but only restores
+ * RESUMED if a progress event arrived, so a zero-progress cancel would leave
+ * the advance waiting forever.
+ *
+ * After Idle it waits one frame. On a commit, the processor closes NavHost's
+ * gesture channel before publishing Idle, so NavHost's pop is dispatched
+ * first; once it has run, the setup entry is no longer current and the
+ * advance is cancelled (or no-ops via the guard in
+ * [advanceToIntegrationEnabled]). On a cancel, setup is still current and the
+ * advance runs.
  */
 @Composable
 internal fun AdvanceToIntegrationEnabledEffect(
@@ -140,8 +164,15 @@ internal fun AdvanceToIntegrationEnabledEffect(
 ) {
     val currentEntry by navController.currentBackStackEntryAsState()
     val isCurrent = currentEntry?.id == setupEntry.id
-    LaunchedEffect(isCurrent) {
+    val gestureState = LocalNavigationEventDispatcherOwner.current
+        ?.navigationEventDispatcher
+        ?.transitionState
+    LaunchedEffect(isCurrent, gestureState) {
         if (isCurrent) {
+            if (gestureState != null) {
+                gestureState.first { it is NavigationEventTransitionState.Idle }
+                withFrameNanos { }
+            }
             navController.advanceToIntegrationEnabled(
                 setupEntry = setupEntry,
                 integrationId = integrationId
