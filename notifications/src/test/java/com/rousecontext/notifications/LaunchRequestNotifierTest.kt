@@ -64,42 +64,44 @@ class LaunchRequestNotifierTest {
     )
 
     @Test
-    fun `postLaunchApp creates notification with AI client title and resolved app name`() = runBlocking<Unit> {
-        val pkg = context.packageName
-        val expectedLabel = context.packageManager
-            .getApplicationLabel(context.applicationInfo).toString()
+    fun `postLaunchApp creates notification with AI client title and resolved app name`() =
+        runBlocking<Unit> {
+            val pkg = context.packageName
+            val expectedLabel = context.packageManager
+                .getApplicationLabel(context.applicationInfo).toString()
 
-        val launchIntent = Intent(Intent.ACTION_MAIN).setPackage(pkg)
-        val id = notifier.postLaunchApp(launchIntent, pkg)
+            val launchIntent = Intent(Intent.ACTION_MAIN).setPackage(pkg)
+            val id = notifier.postLaunchApp(launchIntent, pkg)
 
-        val shadow = Shadows.shadowOf(manager)
-        val notification = shadow.getNotification(id)
-        assertNotNull("Launch-app notification should be posted", notification)
-        assertEquals(
-            NotificationChannels.OUTREACH_LAUNCH_CHANNEL_ID,
-            notification.channelId
-        )
-        val title = notification.extras.getCharSequence("android.title")?.toString() ?: ""
-        assertTrue(
-            "Title should mention AI client and the app name (got: $title)",
-            title.contains("AI client") && title.contains(expectedLabel)
-        )
-    }
+            val shadow = Shadows.shadowOf(manager)
+            val notification = shadow.getNotification(id)
+            assertNotNull("Launch-app notification should be posted", notification)
+            assertEquals(
+                NotificationChannels.OUTREACH_LAUNCH_CHANNEL_ID,
+                notification.channelId
+            )
+            val title = notification.extras.getCharSequence("android.title")?.toString() ?: ""
+            assertTrue(
+                "Title should mention AI client and the app name (got: $title)",
+                title.contains("AI client") && title.contains(expectedLabel)
+            )
+        }
 
     @Test
-    fun `postLaunchApp falls back to package name if app label cannot be resolved`() = runBlocking<Unit> {
-        val launchIntent = Intent(Intent.ACTION_MAIN).setPackage("com.unknown.missing")
-        val id = notifier.postLaunchApp(launchIntent, "com.unknown.missing")
+    fun `postLaunchApp falls back to package name if app label cannot be resolved`() =
+        runBlocking<Unit> {
+            val launchIntent = Intent(Intent.ACTION_MAIN).setPackage("com.unknown.missing")
+            val id = notifier.postLaunchApp(launchIntent, "com.unknown.missing")
 
-        val shadow = Shadows.shadowOf(manager)
-        val notification = shadow.getNotification(id)
-        assertNotNull(notification)
-        val title = notification.extras.getCharSequence("android.title")?.toString() ?: ""
-        assertTrue(
-            "Fallback title should include package name",
-            title.contains("com.unknown.missing")
-        )
-    }
+            val shadow = Shadows.shadowOf(manager)
+            val notification = shadow.getNotification(id)
+            assertNotNull(notification)
+            val title = notification.extras.getCharSequence("android.title")?.toString() ?: ""
+            assertTrue(
+                "Fallback title should include package name",
+                title.contains("com.unknown.missing")
+            )
+        }
 
     @Test
     fun `postOpenLink creates webpage notification with URL in body`() = runBlocking<Unit> {
@@ -140,32 +142,31 @@ class LaunchRequestNotifierTest {
     }
 
     @Test
-    fun `cold start with same backing store keeps notification ids distinct`() =
-        runBlocking<Unit> {
-            // Issue #813: the counter used to be an in-memory AtomicInteger, so a
-            // launch fallback posted after the FCM-woken process was killed and
-            // respawned reused the first id and replaced the unread notification.
-            val firstId = notifier.postOpenLink(
-                Intent(Intent.ACTION_VIEW, Uri.parse("https://one.example")),
-                "https://one.example"
-            )
-            val job = scope.coroutineContext.job
-            scope.cancel()
-            job.join()
+    fun `cold start with same backing store keeps notification ids distinct`() = runBlocking<Unit> {
+        // Issue #813: the counter used to be an in-memory AtomicInteger, so a
+        // launch fallback posted after the FCM-woken process was killed and
+        // respawned reused the first id and replaced the unread notification.
+        val firstId = notifier.postOpenLink(
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://one.example")),
+            "https://one.example"
+        )
+        val job = scope.coroutineContext.job
+        scope.cancel()
+        job.join()
 
-            val coldStartScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-            try {
-                val reopened = LaunchRequestNotifier(context, counterIn(coldStartScope))
-                val secondId = reopened.postOpenLink(
-                    Intent(Intent.ACTION_VIEW, Uri.parse("https://two.example")),
-                    "https://two.example"
-                )
-                assertNotEquals(firstId, secondId)
-                assertEquals(2, Shadows.shadowOf(manager).allNotifications.size)
-            } finally {
-                coldStartScope.cancel()
-            }
+        val coldStartScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val reopened = LaunchRequestNotifier(context, counterIn(coldStartScope))
+            val secondId = reopened.postOpenLink(
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://two.example")),
+                "https://two.example"
+            )
+            assertNotEquals(firstId, secondId)
+            assertEquals(2, Shadows.shadowOf(manager).allNotifications.size)
+        } finally {
+            coldStartScope.cancel()
         }
+    }
 
     @Test
     fun `posted notification is auto-cancel and has content intent`() = runBlocking<Unit> {

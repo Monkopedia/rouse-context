@@ -20,7 +20,11 @@ interface LaunchRequestNotifierApi {
      *   request (from OAuth DCR). When null, the notification uses a
      *   generic "AI client" label.
      */
-    fun postLaunchApp(launchIntent: Intent, packageName: String, clientName: String? = null): Int
+    suspend fun postLaunchApp(
+        launchIntent: Intent,
+        packageName: String,
+        clientName: String? = null
+    ): Int
 
     /**
      * Post a tap-to-open notification for a URL open request.
@@ -29,5 +33,5 @@ interface LaunchRequestNotifierApi {
      *   request (from OAuth DCR). When null, the notification uses a
      *   generic "AI client" label.
      */
-    fun postOpenLink(viewIntent: Intent, url: String, clientName: String? = null): Int
+    suspend fun postOpenLink(viewIntent: Intent, url: String, clientName: String? = null): Int
 }

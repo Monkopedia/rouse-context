@@ -540,15 +540,17 @@ class NotificationScreenshotTest {
     )
 
     private fun postLaunchApp(): Notification {
-        val notifier = LaunchRequestNotifier(context)
+        val notifier = LaunchRequestNotifier(context, freshIdCounter())
         val intent = Intent(Intent.ACTION_MAIN).apply {
             `package` = "com.android.chrome"
         }
-        notifier.postLaunchApp(
-            launchIntent = intent,
-            packageName = "com.android.chrome",
-            clientName = "Claude"
-        )
+        runBlocking {
+            notifier.postLaunchApp(
+                launchIntent = intent,
+                packageName = "com.android.chrome",
+                clientName = "Claude"
+            )
+        }
         return lastPosted()
     }
 
@@ -569,14 +571,16 @@ class NotificationScreenshotTest {
     )
 
     private fun postLaunchOpenLink(): Notification {
-        val notifier = LaunchRequestNotifier(context)
+        val notifier = LaunchRequestNotifier(context, freshIdCounter())
         val url = "https://rousecontext.com/reports/2026-04-17"
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-        notifier.postOpenLink(
-            viewIntent = intent,
-            url = url,
-            clientName = "Claude"
-        )
+        runBlocking {
+            notifier.postOpenLink(
+                viewIntent = intent,
+                url = url,
+                clientName = "Claude"
+            )
+        }
         return lastPosted()
     }
 
@@ -597,7 +601,7 @@ class NotificationScreenshotTest {
     )
 
     private fun postLaunchOpenLinkLong(): Notification {
-        val notifier = LaunchRequestNotifier(context)
+        val notifier = LaunchRequestNotifier(context, freshIdCounter())
         // Long caller name exercises the title template; long URL exercises the
         // body wrapping in NotificationCard. Both values are what real outreach
         // integrations produce (outreach emails often resolve to long
@@ -605,11 +609,13 @@ class NotificationScreenshotTest {
         val url = "https://rousecontext.com/reports/2026-04-17/workouts/" +
             "weekly-summary?window=7d&include=heart_rate,sleep,steps,stand_hours"
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-        notifier.postOpenLink(
-            viewIntent = intent,
-            url = url,
-            clientName = "Claude via Outreach Integration"
-        )
+        runBlocking {
+            notifier.postOpenLink(
+                viewIntent = intent,
+                url = url,
+                clientName = "Claude via Outreach Integration"
+            )
+        }
         return lastPosted()
     }
 

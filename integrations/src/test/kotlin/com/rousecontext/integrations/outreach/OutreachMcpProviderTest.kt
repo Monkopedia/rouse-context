@@ -140,7 +140,7 @@ class OutreachMcpProviderTest {
         )
 
         assertFalse(result.isError == true)
-        io.mockk.verify(exactly = 1) {
+        io.mockk.coVerify(exactly = 1) {
             notifier.postOpenLink(any(), "https://example.com")
         }
         val text = (result.content.first() as TextContent).text!!
@@ -166,7 +166,7 @@ class OutreachMcpProviderTest {
         )
 
         assertFalse(result.isError == true)
-        io.mockk.verify(exactly = 0) {
+        io.mockk.coVerify(exactly = 0) {
             notifier.postOpenLink(any(), any())
         }
     }
@@ -193,7 +193,7 @@ class OutreachMcpProviderTest {
         // launch intent and we error. Both are acceptable runtime outcomes; here
         // we only care that WHEN it proceeds, it goes through the notifier.
         if (result.isError != true) {
-            io.mockk.verify(exactly = 1) {
+            io.mockk.coVerify(exactly = 1) {
                 notifier.postLaunchApp(any(), selfPkg)
             }
         }

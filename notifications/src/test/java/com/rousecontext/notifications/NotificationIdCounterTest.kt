@@ -109,31 +109,30 @@ class NotificationIdCounterTest {
     }
 
     @Test
-    fun `counters with different keys on one store are independent and persist`() =
-        runBlocking {
-            // Issue #813: the launch-request and send_notification families share
-            // the per-call DataStore file but must each keep their own sequence.
-            val firstScope = newScope()
-            val firstStore = storeIn(firstScope)
-            val perCall = NotificationIdCounter(firstStore)
-            val launch = NotificationIdCounter(firstStore, NotificationIdCounter.LAUNCH_REQUEST_KEY)
-            assertEquals(0, perCall.next())
-            assertEquals(1, perCall.next())
-            assertEquals(0, launch.next())
-            cancelAndJoin(firstScope)
+    fun `counters with different keys on one store are independent and persist`() = runBlocking {
+        // Issue #813: the launch-request and send_notification families share
+        // the per-call DataStore file but must each keep their own sequence.
+        val firstScope = newScope()
+        val firstStore = storeIn(firstScope)
+        val perCall = NotificationIdCounter(firstStore)
+        val launch = NotificationIdCounter(firstStore, NotificationIdCounter.LAUNCH_REQUEST_KEY)
+        assertEquals(0, perCall.next())
+        assertEquals(1, perCall.next())
+        assertEquals(0, launch.next())
+        cancelAndJoin(firstScope)
 
-            val secondStore = storeIn(newScope())
-            assertEquals(2, NotificationIdCounter(secondStore).next())
-            assertEquals(
-                1,
-                NotificationIdCounter(secondStore, NotificationIdCounter.LAUNCH_REQUEST_KEY).next()
-            )
-            assertEquals(
-                0,
-                NotificationIdCounter(secondStore, NotificationIdCounter.OUTREACH_NOTIFICATION_KEY)
-                    .next()
-            )
-        }
+        val secondStore = storeIn(newScope())
+        assertEquals(2, NotificationIdCounter(secondStore).next())
+        assertEquals(
+            1,
+            NotificationIdCounter(secondStore, NotificationIdCounter.LAUNCH_REQUEST_KEY).next()
+        )
+        assertEquals(
+            0,
+            NotificationIdCounter(secondStore, NotificationIdCounter.OUTREACH_NOTIFICATION_KEY)
+                .next()
+        )
+    }
 
     private fun newScope(): CoroutineScope {
         val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())

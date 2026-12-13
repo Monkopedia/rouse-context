@@ -23,8 +23,9 @@ import com.rousecontext.mcp.core.SystemClock
 import com.rousecontext.mcp.tool.McpTool
 import com.rousecontext.mcp.tool.ToolResult
 import com.rousecontext.mcp.tool.registerTool
+import com.rousecontext.notifications.NotificationIdCounter
+import com.rousecontext.notifications.create
 import io.modelcontextprotocol.kotlin.sdk.server.Server
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -53,13 +54,16 @@ class OutreachMcpProvider(
     clock: Clock = SystemClock,
     // Suspend so callers can await async opt-in state before deciding (issue #419 finding #2).
     private val canLaunchDirectly: suspend () -> Boolean = { defaultCanLaunchDirectly(context) },
-    private val launchNotifier: LaunchRequestNotifierApi? = null
+    private val launchNotifier: LaunchRequestNotifierApi? = null,
+    // Persisted so send_notification ids survive the process being killed
+    // between FCM-woken sessions (issue #813, same failure as #331).
+    private val notificationIdCounter: NotificationIdCounter =
+        NotificationIdCounter.create(context, NotificationIdCounter.OUTREACH_NOTIFICATION_KEY)
 ) : McpServerProvider {
 
     override val id = "outreach"
     override val displayName = "Outreach"
 
-    private val notificationIdCounter = AtomicInteger(NOTIFICATION_ID_BASE)
     private val notificationRateLimiter = RateLimiter(
         maxRequests = MAX_NOTIFICATIONS_PER_MINUTE,
         windowMs = RATE_LIMIT_WINDOW_MS,
@@ -109,7 +113,13 @@ class OutreachMcpProvider(
         const val CHANNEL_ID = "outreach"
         const val AI_CHANNEL_PREFIX = "rouse_ai_"
         internal const val CHANNEL_NAME = "AI Outreach"
-        internal const val NOTIFICATION_ID_BASE = 10000
+
+        /**
+         * send_notification ids span `NOTIFICATION_ID_BASE until
+         * NOTIFICATION_ID_BASE + NotificationIdCounter.WRAP_AT`, clear of the
+         * per-call and launch-request windows (issue #813).
+         */
+        internal const val NOTIFICATION_ID_BASE = 30_000
         internal const val MAX_NOTIFICATIONS_PER_MINUTE = 10
         internal const val RATE_LIMIT_WINDOW_MS = 60_000L
         internal const val MAX_NOTIFICATION_ACTIONS = 3
@@ -217,7 +227,7 @@ internal class CopyToClipboardTool(private val context: Context) : McpTool() {
 internal class SendNotificationTool(
     private val context: Context,
     private val rateLimiter: RateLimiter,
-    private val idCounter: AtomicInteger
+    private val idCounter: NotificationIdCounter
 ) : McpTool() {
     override val name = "send_notification"
     override val description = "Post a notification."
@@ -243,7 +253,7 @@ internal class SendNotificationTool(
             )
         }
         val resolved = resolveChannelId(channelId)
-        val notificationId = idCounter.getAndIncrement()
+        val notificationId = OutreachMcpProvider.NOTIFICATION_ID_BASE + idCounter.next()
         val builder = NotificationCompat.Builder(context, resolved)
             .setSmallIcon(com.rousecontext.api.R.drawable.ic_stat_rouse)
             .setContentTitle(title)
@@ -429,7 +439,7 @@ internal suspend fun launchActivitySafely(
     launchNotifier: LaunchRequestNotifierApi?,
     intent: Intent,
     description: String,
-    fallback: () -> Int?
+    fallback: suspend () -> Int?
 ): ToolResult {
     if (!canLaunchDirectly() && launchNotifier != null) {
         return try {
