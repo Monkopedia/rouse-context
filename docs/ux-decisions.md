@@ -41,8 +41,8 @@ That was one answer over 18 issues, grouped by title only, so it did not by
 itself cover deleting existing history. That tradeoff went back to him.
 
 Retroactive deletion of pre-existing history: confirmed by owner on
-2026-12-13, in session (relayed to the implementing agent by the
-coordinator). He chose the option
+2026-12-13, directly in session with the repo agent, after an earlier
+conflicting message was traced to another agent. He chose the option
 
 > **Delete old backlog**: Enforce the window the user picked from the first
 > run. Anything older than their setting is deleted on upgrade. That is what
