@@ -14,6 +14,77 @@ Newest entries on top.
 
 ---
 
+## 2026-12-12 — Notification history retention is enforced, retroactively
+
+**Decision:** The Notifications retention setting (1 day / 1 week / 1 month /
+3 months) now deletes captured notifications older than the selected window.
+A periodic worker prunes the whole table on every run, including the first, so
+**existing history older than the window is deleted on the first run after
+this ships**, and shortening the window later deletes the older rows on the
+next run.
+
+**Approved by:** Jason, in two steps.
+
+The fix rests on a bulk ruling of 2026-11-01, recorded on #747 by the decision
+desk:
+
+> A sounds fine
+
+where "A" was, in full:
+
+> A. Fix. Each one goes to its repo's agent, which applies the fix the issue
+> already recommends and merges it once CI is green and the reviewer approves.
+> They flow at up to 2 per repo per night. Anything with a genuine tradeoff
+> comes back to you instead.
+
+That was one answer over 18 issues, grouped by title only, so it did not by
+itself cover deleting existing history. That tradeoff went back to him.
+
+Retroactive deletion of pre-existing history: confirmed by owner on
+2026-12-13, directly in session with the repo agent, after an earlier
+conflicting message was traced to another agent. He chose the option
+
+> **Delete old backlog**: Enforce the window the user picked from the first
+> run. Anything older than their setting is deleted on upgrade. That is what
+> they asked for when they chose it.
+
+and answered:
+
+> Delete
+
+**Context:** `IntegrationSettingsStore.KEY_RETENTION_DAYS` was saved by the
+setup screen but nothing read it, so notification history was kept forever
+while the screen said it was kept for N days (#747).
+
+**Alternatives considered:**
+- **Forward-only pruning** (only rows captured after the fix) — keeps history
+  the user may have assumed was kept, but leaves the existing backlog retained
+  indefinitely, which is the bug, and the screen still wrong about rows on disk.
+- **Prune on capture as well** — not done; the periodic run is enough at
+  current row rates.
+
+**Trade-off accepted:** Users who relied, knowingly or not, on history older
+than their window lose it on upgrade, without a warning. Jason accepted this
+on 2026-12-13: the window is what the user asked for when they chose it.
+
+**Delegated decisions (made in implementation, overridable):**
+- **Pruning goes by when a notification was posted, not whether it is still
+  showing.** A notification still in the shade but posted before the window
+  loses its history row.
+- **Unset means 7 days**, the default the setup screen shows as selected.
+- **Pruning ignores whether the integration is enabled.** Rows kept from when
+  it was enabled are still subject to the saved window.
+- **Runs every 12 hours**, so a row can outlive its window by up to 12 hours
+  (plus any OS deferral).
+- An invalid window (0 or negative, not selectable) deletes nothing.
+
+**Relevant:**
+- #747
+- `work/.../NotificationRetentionWorker.kt`,
+  `app/.../state/StoredNotificationHistoryRetention.kt`
+
+---
+
 ## 2026-12-11 — System back from IntegrationEnabled goes to Home
 
 **Decision:** After setup completes, system back (gesture or button) from

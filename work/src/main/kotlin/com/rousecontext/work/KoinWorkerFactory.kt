@@ -39,6 +39,10 @@ class KoinWorkerFactory(private val koin: Koin) : WorkerFactory() {
             // Constructing it here (instead of falling through to the default factory) keeps
             // the app's worker set explicit and lets us validate worker wiring in one place.
             CertRenewalWorker(appContext, workerParameters)
+        NotificationRetentionWorker::class.java.name ->
+            NotificationRetentionWorker(appContext, workerParameters).apply {
+                history = koin.get()
+            }
         else -> null
     }
 }
