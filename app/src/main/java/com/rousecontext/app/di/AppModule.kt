@@ -42,6 +42,7 @@ import com.rousecontext.app.state.OAuthHostnameProvider
 import com.rousecontext.app.state.PendingIntegrationSetup
 import com.rousecontext.app.state.PreferencesSnapshotHolder
 import com.rousecontext.app.state.SecurityAlertGate
+import com.rousecontext.app.state.StoredNotificationHistoryRetention
 import com.rousecontext.app.state.ThemePreference
 import com.rousecontext.app.state.notificationPermissionFlow
 import com.rousecontext.app.support.BatteryOptimization
@@ -138,6 +139,7 @@ import com.rousecontext.work.DeviceKeystoreSigner
 import com.rousecontext.work.FcmTokenRegistrar
 import com.rousecontext.work.IdleTimeoutManager
 import com.rousecontext.work.IntegrationSecretsSynchronizer
+import com.rousecontext.work.NotificationHistoryRetention
 import com.rousecontext.work.RealWakeLockHandle
 import com.rousecontext.work.SecurityCheckPreferences
 import com.rousecontext.work.SecurityCheckScheduler
@@ -221,6 +223,9 @@ val appModule = module {
     single { get<AuditDatabase>().mcpRequestDao() }
     single { NotificationDatabase.create(androidContext()) }
     single { get<NotificationDatabase>().notificationDao() }
+    single<NotificationHistoryRetention> {
+        StoredNotificationHistoryRetention(settings = get(), dao = get())
+    }
 
     // --- Field encryption ---
     single { FieldEncryptor(androidContext()) }

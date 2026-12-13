@@ -15,6 +15,7 @@ import com.rousecontext.notifications.NotificationChannels
 import com.rousecontext.tunnel.CertificateStore
 import com.rousecontext.work.CertRenewalScheduler
 import com.rousecontext.work.KoinWorkerFactory
+import com.rousecontext.work.NotificationRetentionWorker
 import com.rousecontext.work.SecurityCheckPreferences
 import com.rousecontext.work.SecurityCheckScheduler
 import kotlinx.coroutines.CoroutineScope
@@ -107,6 +108,7 @@ class RouseApplication :
             scheduleSecurityChecks()
             CertRenewalScheduler.enqueuePeriodic(this)
             enqueueImmediateCertRenewalIfNeeded()
+            NotificationRetentionWorker.enqueuePeriodic(this)
         }
     }
 

@@ -14,6 +14,54 @@ Newest entries on top.
 
 ---
 
+## 2026-12-12 — Notification history retention is enforced, retroactively
+
+**Decision:** The Notifications retention setting (1 day / 1 week / 1 month /
+3 months) now deletes captured notifications older than the selected window.
+A periodic worker prunes the whole table on every run, including the first, so
+**existing history older than the window is deleted on the first run after
+this ships**, and shortening the window later deletes the older rows on the
+next run.
+
+**Approved by:** Jason, via the decision desk, 2026-11-01, recorded on #747:
+
+> A sounds fine
+
+where "A" was: "Fix. Each one goes to its repo's agent, which applies the fix
+the issue already recommends". The recommendation on #747 was to "prune
+retroactively on every run, including the first" from a `WorkManager` periodic
+worker in `work/`.
+
+**Context:** `IntegrationSettingsStore.KEY_RETENTION_DAYS` was saved by the
+setup screen but nothing read it, so notification history was kept forever
+while the screen said it was kept for N days (#747).
+
+**Alternatives considered:**
+- **Forward-only pruning** (only rows captured after the fix) — keeps history
+  the user may have assumed was kept, but leaves the existing backlog retained
+  indefinitely, which is the bug, and the screen still wrong about rows on disk.
+- **Prune on capture as well** — not done; the periodic run is enough at
+  current row rates.
+
+**Trade-off accepted:** Users who relied, knowingly or not, on history older
+than their window lose it on upgrade, without a warning. Accepted because the
+setting has always promised that window.
+
+**Delegated decisions (made in implementation, overridable):**
+- **Unset means 7 days**, the default the setup screen shows as selected.
+- **Pruning ignores whether the integration is enabled.** Rows kept from when
+  it was enabled are still subject to the saved window.
+- **Runs every 12 hours**, so a row can outlive its window by up to 12 hours
+  (plus any OS deferral).
+- An invalid window (0 or negative, not selectable) deletes nothing.
+
+**Relevant:**
+- #747
+- `work/.../NotificationRetentionWorker.kt`,
+  `app/.../state/StoredNotificationHistoryRetention.kt`
+
+---
+
 ## 2026-12-11 — System back from IntegrationEnabled goes to Home
 
 **Decision:** After setup completes, system back (gesture or button) from
