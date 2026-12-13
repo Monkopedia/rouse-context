@@ -5,6 +5,9 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.rousecontext.integrations.testing.McpToolTestHarness
 import com.rousecontext.mcp.core.Clock
+import com.rousecontext.notifications.LaunchRequestNotifier
+import com.rousecontext.notifications.NotificationIdCounter
+import com.rousecontext.notifications.PerToolCallNotifier
 import io.mockk.mockk
 import io.modelcontextprotocol.kotlin.sdk.server.ClientConnection
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
@@ -14,6 +17,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -238,6 +242,51 @@ class OutreachMcpProviderTest {
         val text = (result.content.first() as TextContent).text!!
         assertTrue(text.contains("\"success\":true"))
         assertTrue(text.contains("notification_id"))
+    }
+
+    @Test
+    fun `send_notification ids stay distinct across provider instances`() = runBlocking {
+        // Issue #813: each FCM-woken process builds a fresh provider. With an
+        // in-memory counter both instances started at the same id, so a reminder
+        // sent in a later session silently replaced an unread one.
+        val args = buildJsonObject {
+            put("title", JsonPrimitive("Reminder"))
+            put("message", JsonPrimitive("Body"))
+        }
+        val ids = List(2) {
+            val h = McpToolTestHarness()
+            OutreachMcpProvider(context, dndEnabled = { false }).register(h.createMockServer())
+            val text = (
+                h.callTool("send_notification", args, fakeConnection)
+                    .content.first() as TextContent
+                ).text!!
+            Regex("\"notification_id\":(\\d+)").find(text)!!.groupValues[1].toInt()
+        }
+        assertNotEquals(ids[0], ids[1])
+        val outreachRange = OutreachMcpProvider.NOTIFICATION_ID_BASE until
+            OutreachMcpProvider.NOTIFICATION_ID_BASE + NotificationIdCounter.WRAP_AT
+        ids.forEach { assertTrue("$it outside $outreachRange", it in outreachRange) }
+    }
+
+    @Test
+    fun `counter-allocated notification id ranges do not overlap`() {
+        fun span(base: Int) = base until base + NotificationIdCounter.WRAP_AT
+        val ranges = mapOf(
+            "per-tool-call" to span(PerToolCallNotifier.BASE_ID),
+            "launch-request" to span(LaunchRequestNotifier.BASE_ID),
+            "send_notification" to span(OutreachMcpProvider.NOTIFICATION_ID_BASE)
+        )
+        val names = ranges.keys.toList()
+        for (i in names.indices) {
+            for (j in i + 1 until names.size) {
+                val a = ranges.getValue(names[i])
+                val b = ranges.getValue(names[j])
+                assertTrue(
+                    "${names[i]} $a overlaps ${names[j]} $b",
+                    a.last < b.first || b.last < a.first
+                )
+            }
+        }
     }
 
     @Test
