@@ -23,8 +23,10 @@ A periodic worker prunes the whole table on every run, including the first, so
 this ships**, and shortening the window later deletes the older rows on the
 next run.
 
-**Approved by:** Pending for the retroactive deletion; see below. The fix
-itself rests on a bulk ruling, recorded on #747 by the decision desk:
+**Approved by:** Jason, in two steps.
+
+The fix rests on a bulk ruling of 2026-11-01, recorded on #747 by the decision
+desk:
 
 > A sounds fine
 
@@ -35,13 +37,20 @@ where "A" was, in full:
 > They flow at up to 2 per repo per night. Anything with a genuine tradeoff
 > comes back to you instead.
 
-That was one answer over 18 issues, grouped by title only. It covers fixing
-#747; it does not by itself cover the retroactive-deletion tradeoff. Deleting
-existing history ("prune retroactively on every run, including the first") is
-the recommendation of the 2026-09-14 triage comment on #747, restated in the
-2026-11-01 triage comment, not something Jason chose.
+That was one answer over 18 issues, grouped by title only, so it did not by
+itself cover deleting existing history. That tradeoff went back to him.
 
-Retroactive deletion of pre-existing history: confirmed by owner on <pending>
+Retroactive deletion of pre-existing history: confirmed by owner on
+2026-12-13, in session (relayed to the implementing agent by the
+coordinator). He chose the option
+
+> **Delete old backlog**: Enforce the window the user picked from the first
+> run. Anything older than their setting is deleted on upgrade. That is what
+> they asked for when they chose it.
+
+and answered:
+
+> Delete
 
 **Context:** `IntegrationSettingsStore.KEY_RETENTION_DAYS` was saved by the
 setup screen but nothing read it, so notification history was kept forever
@@ -55,9 +64,8 @@ while the screen said it was kept for N days (#747).
   current row rates.
 
 **Trade-off accepted:** Users who relied, knowingly or not, on history older
-than their window lose it on upgrade, without a warning. The triage comment's
-reason for accepting it: the setting has always promised that window. Owner
-confirmation is pending (line above).
+than their window lose it on upgrade, without a warning. Jason accepted this
+on 2026-12-13: the window is what the user asked for when they chose it.
 
 **Delegated decisions (made in implementation, overridable):**
 - **Pruning goes by when a notification was posted, not whether it is still
