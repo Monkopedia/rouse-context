@@ -76,14 +76,17 @@ class NotificationRetentionWorkerTest {
     fun `prunes the existing backlog on its first run`() = runBlocking {
         // Retroactive per the 2026-11-01 ruling: history captured before the
         // pruning shipped is subject to the window too.
+        // The row 23 h old is inside a 1-day window; a cutoff computed in
+        // hours instead of days would delete it.
+        val insideWindow = NOW - TimeUnit.HOURS.toMillis(23)
         val history = FakeHistory(
             retentionDays = 1,
-            postedAt = (2..400).map { NOW - days(it) }
+            postedAt = (2..400).map { NOW - days(it) } + insideWindow
         )
 
         buildWorker(history).doWork()
 
-        assertEquals(emptyList<Long>(), history.postedAt)
+        assertEquals(listOf(insideWindow), history.postedAt)
     }
 
     @Test

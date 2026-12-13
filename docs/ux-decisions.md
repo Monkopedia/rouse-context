@@ -23,14 +23,25 @@ A periodic worker prunes the whole table on every run, including the first, so
 this ships**, and shortening the window later deletes the older rows on the
 next run.
 
-**Approved by:** Jason, via the decision desk, 2026-11-01, recorded on #747:
+**Approved by:** Pending for the retroactive deletion; see below. The fix
+itself rests on a bulk ruling, recorded on #747 by the decision desk:
 
 > A sounds fine
 
-where "A" was: "Fix. Each one goes to its repo's agent, which applies the fix
-the issue already recommends". The recommendation on #747 was to "prune
-retroactively on every run, including the first" from a `WorkManager` periodic
-worker in `work/`.
+where "A" was, in full:
+
+> A. Fix. Each one goes to its repo's agent, which applies the fix the issue
+> already recommends and merges it once CI is green and the reviewer approves.
+> They flow at up to 2 per repo per night. Anything with a genuine tradeoff
+> comes back to you instead.
+
+That was one answer over 18 issues, grouped by title only. It covers fixing
+#747; it does not by itself cover the retroactive-deletion tradeoff. Deleting
+existing history ("prune retroactively on every run, including the first") is
+the recommendation of the 2026-09-14 triage comment on #747, restated in the
+2026-11-01 triage comment, not something Jason chose.
+
+Retroactive deletion of pre-existing history: confirmed by owner on <pending>
 
 **Context:** `IntegrationSettingsStore.KEY_RETENTION_DAYS` was saved by the
 setup screen but nothing read it, so notification history was kept forever
@@ -44,10 +55,14 @@ while the screen said it was kept for N days (#747).
   current row rates.
 
 **Trade-off accepted:** Users who relied, knowingly or not, on history older
-than their window lose it on upgrade, without a warning. Accepted because the
-setting has always promised that window.
+than their window lose it on upgrade, without a warning. The triage comment's
+reason for accepting it: the setting has always promised that window. Owner
+confirmation is pending (line above).
 
 **Delegated decisions (made in implementation, overridable):**
+- **Pruning goes by when a notification was posted, not whether it is still
+  showing.** A notification still in the shade but posted before the window
+  loses its history row.
 - **Unset means 7 days**, the default the setup screen shows as selected.
 - **Pruning ignores whether the integration is enabled.** Rows kept from when
   it was enabled are still subject to the saved window.
