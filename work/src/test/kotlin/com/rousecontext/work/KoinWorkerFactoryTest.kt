@@ -45,6 +45,7 @@ class KoinWorkerFactoryTest {
                     single<CertRenewer> { StubRenewer() }
                     single<CertificateStore> { StubCertStore() }
                     single<RenewalAuthProvider> { StubAuthProvider() }
+                    single<NotificationHistoryRetention> { StubRetention() }
                     single<String>(named(CertRenewalWorker.KOIN_BASE_DOMAIN_NAME)) {
                         "rousecontext.test"
                     }
@@ -98,6 +99,19 @@ class KoinWorkerFactoryTest {
     }
 
     @Test
+    fun `factory returns NotificationRetentionWorker with injected history`() = runBlocking {
+        val factory = KoinWorkerFactory(GlobalContext.get())
+
+        val worker = factory.createWorker(
+            context,
+            NotificationRetentionWorker::class.java.name,
+            stubParams()
+        ) as NotificationRetentionWorker
+
+        assertEquals(StubRetention.DAYS, worker.history.retentionDays())
+    }
+
+    @Test
     fun `factory returns null for unknown class name`() {
         val factory = KoinWorkerFactory(GlobalContext.get())
 
@@ -126,6 +140,15 @@ class KoinWorkerFactoryTest {
 
 private class StubSource(private val result: SecurityCheckResult) : SecurityCheckSource {
     override suspend fun check(): SecurityCheckResult = result
+}
+
+private class StubRetention : NotificationHistoryRetention {
+    override suspend fun retentionDays(): Int = DAYS
+    override suspend fun deleteOlderThan(cutoffMillis: Long): Int = 0
+
+    companion object {
+        const val DAYS = 30
+    }
 }
 
 private class StubRenewer : CertRenewer {
