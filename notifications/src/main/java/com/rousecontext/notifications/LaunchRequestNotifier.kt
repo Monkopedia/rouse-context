@@ -9,7 +9,6 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import com.rousecontext.api.LaunchRequestNotifierApi
 import com.rousecontext.api.R as ApiR
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Posts notifications that act as tap-to-launch fallbacks when the app cannot
@@ -21,10 +20,15 @@ import java.util.concurrent.atomic.AtomicInteger
  * AI client's launch request as a notification the user taps to execute.
  *
  * See GitHub issue #102 for context.
+ *
+ * @param idCounter Persistent counter so ids keep advancing across the
+ *   FCM-woken process's cold starts (issue #813, same failure as #331).
  */
-class LaunchRequestNotifier(private val context: Context) : LaunchRequestNotifierApi {
-
-    private val counter = AtomicInteger(0)
+class LaunchRequestNotifier(
+    private val context: Context,
+    private val idCounter: NotificationIdCounter =
+        NotificationIdCounter.create(context, NotificationIdCounter.LAUNCH_REQUEST_KEY)
+) : LaunchRequestNotifierApi {
 
     /**
      * Post a notification that, when tapped, launches the given app.
@@ -34,7 +38,7 @@ class LaunchRequestNotifier(private val context: Context) : LaunchRequestNotifie
      * @param packageName Target app package, used to resolve a human-readable name.
      * @return The posted notification id.
      */
-    override fun postLaunchApp(
+    override suspend fun postLaunchApp(
         launchIntent: Intent,
         packageName: String,
         clientName: String?
@@ -57,7 +61,7 @@ class LaunchRequestNotifier(private val context: Context) : LaunchRequestNotifie
      *   truncated by the system).
      * @return The posted notification id.
      */
-    override fun postOpenLink(viewIntent: Intent, url: String, clientName: String?): Int {
+    override suspend fun postOpenLink(viewIntent: Intent, url: String, clientName: String?): Int {
         val caller =
             clientName ?: context.getString(ApiR.string.notification_launch_fallback_caller)
         return post(
@@ -67,8 +71,8 @@ class LaunchRequestNotifier(private val context: Context) : LaunchRequestNotifie
         )
     }
 
-    private fun post(title: String, body: String, intent: Intent): Int {
-        val id = BASE_ID + counter.getAndIncrement()
+    private suspend fun post(title: String, body: String, intent: Intent): Int {
+        val id = BASE_ID + idCounter.next()
 
         // Ensure the intent can actually start a new activity when fired from a
         // notification-tap context.
@@ -120,7 +124,11 @@ class LaunchRequestNotifier(private val context: Context) : LaunchRequestNotifie
     }
 
     companion object {
-        /** Notification id offset for outreach launch-request notifications. */
-        const val BASE_ID = 7000
+        /**
+         * Notification id offset for outreach launch-request notifications.
+         * Ids span `BASE_ID until BASE_ID + NotificationIdCounter.WRAP_AT`,
+         * clear of [PerToolCallNotifier.BASE_ID]'s window (issue #813).
+         */
+        const val BASE_ID = 20_000
     }
 }

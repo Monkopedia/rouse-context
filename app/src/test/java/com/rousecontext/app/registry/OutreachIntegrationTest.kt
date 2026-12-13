@@ -203,13 +203,17 @@ class OutreachIntegrationTest {
     }
 
     private object NoopNotifier : LaunchRequestNotifierApi {
-        override fun postLaunchApp(
+        override suspend fun postLaunchApp(
             launchIntent: Intent,
             packageName: String,
             clientName: String?
         ): Int = 0
 
-        override fun postOpenLink(viewIntent: Intent, url: String, clientName: String?): Int = 0
+        override suspend fun postOpenLink(
+            viewIntent: Intent,
+            url: String,
+            clientName: String?
+        ): Int = 0
     }
 
     companion object {
