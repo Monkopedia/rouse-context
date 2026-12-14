@@ -4,9 +4,14 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.rousecontext.api.R as ApiR
+import java.io.IOException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 /**
  * Posts high-priority notifications for authorization requests.
@@ -107,7 +112,24 @@ class AuthRequestNotifier(
         return notificationId
     }
 
+    /**
+     * [post] from a non-suspending callback, launched in [scope]. An
+     * [IOException] from the id counter's DataStore is logged and dropped:
+     * the app scope has no exception handler, so letting it escape would
+     * crash the app over one missed notification.
+     */
+    fun postIn(scope: CoroutineScope, displayCode: String, integration: String): Job =
+        scope.launch {
+            try {
+                post(displayCode, integration)
+            } catch (e: IOException) {
+                Log.w(TAG, "Could not post auth request notification", e)
+            }
+        }
+
     companion object {
+        private const val TAG = "AuthRequestNotifier"
+
         /** Notification ID offset for auth request notifications. */
         const val BASE_ID = 5000
 

@@ -4,17 +4,26 @@ import android.app.Activity
 import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
+import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.test.core.app.ApplicationProvider
 import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -178,5 +187,30 @@ class AuthRequestNotifierTest {
 
             assertEquals(AuthRequestNotifier.ID_RANGE.last, last)
             assertEquals(AuthRequestNotifier.ID_RANGE.first, wrapped)
+        }
+
+    @Test
+    fun `postIn swallows a DataStore IOException instead of crashing the scope`() =
+        runBlocking<Unit> {
+            val failingStore = object : DataStore<Preferences> {
+                override val data: Flow<Preferences> = flowOf(emptyPreferences())
+                override suspend fun updateData(
+                    transform: suspend (t: Preferences) -> Preferences
+                ): Preferences = throw IOException("disk full")
+            }
+            val escaped = CompletableDeferred<Throwable>()
+            val appLikeScope = CoroutineScope(
+                SupervisorJob() + CoroutineExceptionHandler { _, e -> escaped.complete(e) }
+            )
+            try {
+                notifierWith(NotificationIdCounter(failingStore))
+                    .postIn(appLikeScope, "CODE-1", "health")
+                    .join()
+
+                assertFalse("IOException escaped the scope", escaped.isCompleted)
+                assertEquals(0, Shadows.shadowOf(manager).allNotifications.size)
+            } finally {
+                appLikeScope.cancel()
+            }
         }
 }
