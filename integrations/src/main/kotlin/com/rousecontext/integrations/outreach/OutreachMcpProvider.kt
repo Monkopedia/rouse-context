@@ -119,7 +119,7 @@ class OutreachMcpProvider(
          * NOTIFICATION_ID_BASE + NotificationIdCounter.WRAP_AT`, clear of the
          * per-call and launch-request windows (issue #813).
          */
-        internal const val NOTIFICATION_ID_BASE = 30_000
+        const val NOTIFICATION_ID_BASE = 30_000
         internal const val MAX_NOTIFICATIONS_PER_MINUTE = 10
         internal const val RATE_LIMIT_WINDOW_MS = 60_000L
         internal const val MAX_NOTIFICATION_ACTIONS = 3

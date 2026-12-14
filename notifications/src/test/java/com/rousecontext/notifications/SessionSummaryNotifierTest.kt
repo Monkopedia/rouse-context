@@ -355,6 +355,24 @@ class SessionSummaryNotifierTest {
     }
 
     @Test
+    fun `Client labels never map onto the fixed FGS-limit or security alert ids`() {
+        // Issue #929: under the old 4000-4999 bucket these labels hashed to
+        // 4201 and 4210-4213, so their summary replaced the alert.
+        val fixedAlertIds = mapOf(
+            "Client 6" to FgsLimitNotifier.NOTIFICATION_ID,
+            "Client 63" to SecurityCheckNotifier.NOTIFICATION_ID_SELF_CERT_ALERT,
+            "Client 64" to SecurityCheckNotifier.NOTIFICATION_ID_CT_LOG_ALERT,
+            "Client 65" to SecurityCheckNotifier.NOTIFICATION_ID_SELF_CERT_INFO,
+            "Client 66" to SecurityCheckNotifier.NOTIFICATION_ID_CT_LOG_INFO
+        )
+        fixedAlertIds.forEach { (label, alertId) ->
+            val id = SessionSummaryNotifier.idForClient(label)
+            assertTrue("$label -> $id", id in SessionSummaryNotifier.ID_RANGE)
+            assertTrue("$label collides with fixed alert id $alertId", id != alertId)
+        }
+    }
+
+    @Test
     fun `Suppress mode posts no notification on session end`() = runBlocking {
         settings.mode = PostSessionMode.SUPPRESS
         val states = MutableSharedFlow<TunnelState>(replay = 16, extraBufferCapacity = 16)

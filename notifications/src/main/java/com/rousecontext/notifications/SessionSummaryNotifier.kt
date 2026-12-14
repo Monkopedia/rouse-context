@@ -282,8 +282,13 @@ class SessionSummaryNotifier(
     }
 
     companion object {
-        /** Base for per-client summary notification ids (see [idForClient]). */
-        const val BASE_NOTIFICATION_ID: Int = 4000
+        /**
+         * Base for per-client summary notification ids (see [idForClient]).
+         * Was 4000 until #929: that bucket contained the fixed
+         * [FgsLimitNotifier.NOTIFICATION_ID] and [SecurityCheckNotifier] ids,
+         * so some client labels replaced those alerts.
+         */
+        const val BASE_NOTIFICATION_ID: Int = 2000
 
         /**
          * Reserve 1000 consecutive ids starting at [BASE_NOTIFICATION_ID] for
@@ -299,6 +304,9 @@ class SessionSummaryNotifier(
          * and matches the locked design's "stable hash of clientLabel" guidance.
          */
         private const val CLIENT_ID_BUCKET: Int = 1000
+
+        /** Every id [idForClient] can return. */
+        val ID_RANGE: IntRange = BASE_NOTIFICATION_ID until BASE_NOTIFICATION_ID + CLIENT_ID_BUCKET
 
         /** Offset added to the tap requestCode for the Manage action PendingIntent. */
         private const val MANAGE_REQUEST_CODE_OFFSET = 100_000

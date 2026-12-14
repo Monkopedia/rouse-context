@@ -2,11 +2,20 @@ package com.rousecontext.notifications
 
 import android.app.NotificationManager
 import android.content.Context
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.test.core.app.ApplicationProvider
 import com.rousecontext.api.R as ApiR
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
@@ -23,6 +32,10 @@ class NotificationIconTest {
 
     private lateinit var context: Context
     private lateinit var manager: NotificationManager
+    private val counterScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    @get:Rule
+    val tmpDir = TemporaryFolder()
 
     @Before
     fun setUp() {
@@ -69,18 +82,27 @@ class NotificationIconTest {
     }
 
     @Test
-    fun `AuthRequestNotifier post uses ic_stat_rouse`() {
+    fun `AuthRequestNotifier post uses ic_stat_rouse`() = runBlocking<Unit> {
         val notifier = AuthRequestNotifier(
             context = context,
             receiverClass = AuthRequestNotifierTest.TestReceiver::class.java,
             approveAction = "com.test.APPROVE",
             denyAction = "com.test.DENY",
-            activityClass = AuthRequestNotifierTest.TestActivity::class.java
+            activityClass = AuthRequestNotifierTest.TestActivity::class.java,
+            idCounter = NotificationIdCounter(
+                PreferenceDataStoreFactory.create(scope = counterScope) {
+                    File(tmpDir.root, "counter.preferences_pb")
+                }
+            )
         )
-        notifier.post("ABC-123", "health")
+        try {
+            val id = notifier.post("ABC-123", "health")
 
-        val shadow = Shadows.shadowOf(manager)
-        val notification = shadow.getNotification(AuthRequestNotifier.BASE_ID)
-        assertEquals(ApiR.drawable.ic_stat_rouse, notification.smallIcon.resId)
+            val shadow = Shadows.shadowOf(manager)
+            val notification = shadow.getNotification(id)
+            assertEquals(ApiR.drawable.ic_stat_rouse, notification.smallIcon.resId)
+        } finally {
+            counterScope.cancel()
+        }
     }
 }
