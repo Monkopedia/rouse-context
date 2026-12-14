@@ -1,11 +1,14 @@
 package com.rousecontext.app.ui.viewmodels
 
+import app.cash.turbine.ReceiveTurbine
 import app.cash.turbine.test
 import com.rousecontext.api.NotificationSettings
 import com.rousecontext.api.NotificationSettingsProvider
 import com.rousecontext.api.PostSessionMode
 import com.rousecontext.app.testing.MainDispatcherRule
 import com.rousecontext.app.ui.screens.AuditHistoryItem
+import com.rousecontext.app.ui.screens.AuditHistoryState
+import com.rousecontext.app.ui.screens.AuditScrollRequest
 import com.rousecontext.app.ui.screens.DateFilterOption
 import com.rousecontext.app.ui.screens.ProviderFilterOption
 import com.rousecontext.notifications.FieldEncryptor
@@ -245,16 +248,75 @@ class AuditHistoryViewModelTest {
         }
 
     @Test
-    fun `requestScrollTo updates scrollTarget and consume clears it`() = runTest(testDispatcher) {
-        val auditDao = mockk<AuditDao> {
-            every { observeByDateRange(any(), any(), any()) } returns flowOf(emptyList())
+    fun `scrollRequest resolves the target row to its day card's list index (#816)`() =
+        runTest(testDispatcher) {
+            val vm = AuditHistoryViewModel(twoDayDao())
+            vm.requestScrollTo(1L)
+
+            vm.state.test {
+                assertEquals(AuditScrollRequest(entryId = 1L, itemIndex = 3), awaitResolved())
+            }
         }
-        val vm = AuditHistoryViewModel(auditDao)
-        assertEquals(null, vm.scrollTarget.value)
-        vm.requestScrollTo(42L)
-        assertEquals(42L, vm.scrollTarget.value)
-        vm.consumeScrollTarget()
-        assertEquals(null, vm.scrollTarget.value)
+
+    @Test
+    fun `scrollRequest has no index when the row is not in the loaded set (#816)`() =
+        runTest(testDispatcher) {
+            val vm = AuditHistoryViewModel(twoDayDao())
+            vm.requestScrollTo(99L)
+
+            vm.state.test {
+                assertEquals(AuditScrollRequest(entryId = 99L, itemIndex = null), awaitResolved())
+            }
+        }
+
+    @Test
+    fun `consumed scroll target is not re-armed by the same request (#816)`() =
+        runTest(testDispatcher) {
+            val vm = AuditHistoryViewModel(twoDayDao())
+            vm.requestScrollTo(1L)
+
+            vm.state.test {
+                awaitResolved()
+                vm.consumeScrollTarget()
+                assertEquals(null, awaitItem().scrollRequest)
+                // Rotation / back navigation re-runs the destination's
+                // LaunchedEffect with the same nav arg.
+                vm.requestScrollTo(1L)
+                testDispatcher.scheduler.advanceUntilIdle()
+                expectNoEvents()
+            }
+        }
+
+    @Test
+    fun `scrollItemIndexFor matches tool-call rows only (#816)`() {
+        val now = System.currentTimeMillis()
+        val groups = AuditHistoryViewModel.groupMixedByDate(
+            toolCallEntries = listOf(createEntry(1, now, "a")),
+            requestEntries = listOf(createRequest(7, now - 1, "tools/list"))
+        )
+
+        assertEquals(1, AuditHistoryViewModel.scrollItemIndexFor(groups, 1L))
+        assertEquals(null, AuditHistoryViewModel.scrollItemIndexFor(groups, 7L))
+    }
+
+    /** Ids 3 and 2 today, id 1 two days ago: two day groups. */
+    private fun twoDayDao(): AuditDao {
+        val now = System.currentTimeMillis()
+        val twoDaysAgo = now - 2 * 24 * 60 * 60 * 1000L
+        val entries = listOf(
+            createEntry(1, twoDaysAgo, "old"),
+            createEntry(2, now - 1, "b"),
+            createEntry(3, now, "c")
+        )
+        return mockk {
+            every { observeByDateRange(any(), any(), any()) } returns flowOf(entries)
+        }
+    }
+
+    private suspend fun ReceiveTurbine<AuditHistoryState>.awaitResolved(): AuditScrollRequest {
+        var item = awaitItem()
+        while (item.scrollRequest == null) item = awaitItem()
+        return item.scrollRequest!!
     }
 
     @Test

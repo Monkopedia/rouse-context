@@ -53,6 +53,18 @@ class RoomAuditListenerTest {
     }
 
     @Test
+    fun `observer receives the row id the insert assigned (#816)`() = runBlocking {
+        val dao = FakeAuditDao()
+        val observer = RecordingObserver()
+        val listener = RoomAuditListener(dao = dao, perCallObserver = observer)
+
+        listener.onToolCall(makeEvent(provider = "health", toolName = "get_steps"))
+        listener.onToolCall(makeEvent(provider = "health", toolName = "get_hr"))
+
+        assertEquals(dao.entries.map { it.id }, observer.auditEntryIds)
+    }
+
+    @Test
     fun `onToolCall serializes result as valid JSON with content array`() = runBlocking {
         val dao = FakeAuditDao()
         val listener = RoomAuditListener(dao = dao)
@@ -220,10 +232,12 @@ class RoomAuditListenerTest {
 
     private class RecordingObserver : PerCallObserver {
         val calls = mutableListOf<ToolCallEvent>()
+        val auditEntryIds = mutableListOf<Long>()
         var lastEvent: ToolCallEvent? = null
 
-        override suspend fun onToolCallRecorded(event: ToolCallEvent) {
+        override suspend fun onToolCallRecorded(event: ToolCallEvent, auditEntryId: Long) {
             calls.add(event)
+            auditEntryIds.add(auditEntryId)
             lastEvent = event
         }
     }

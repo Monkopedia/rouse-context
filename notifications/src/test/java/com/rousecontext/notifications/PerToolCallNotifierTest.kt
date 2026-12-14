@@ -214,6 +214,20 @@ class PerToolCallNotifierTest {
     }
 
     @Test
+    fun `Tap intent carries the audit row id, not the notification id (#816)`() {
+        runBlocking {
+            notifier.notifyIfEnabled(event(provider = "health", toolName = "get_steps"), 42L)
+        }
+
+        val notification = Shadows.shadowOf(manager).allNotifications.single()
+        val tapIntent = Shadows.shadowOf(notification.contentIntent).savedIntent
+        assertEquals(
+            42L,
+            tapIntent.getLongExtra(PerToolCallNotifier.EXTRA_SCROLL_TO_CALL_ID, -1L)
+        )
+    }
+
+    @Test
     fun `Tap PendingIntent carries scrollToCallId extra`() {
         runBlocking {
             notifier.notifyIfEnabled(
@@ -428,6 +442,10 @@ class PerToolCallNotifierTest {
         p.recycle()
         return "sdk=${Build.VERSION.SDK_INT} $out"
     }
+
+    /** Most tests don't care which audit row the call was recorded as. */
+    private suspend fun PerToolCallNotifier.notifyIfEnabled(event: ToolCallEvent) =
+        notifyIfEnabled(event, auditEntryId = 1L)
 
     private fun event(
         provider: String,

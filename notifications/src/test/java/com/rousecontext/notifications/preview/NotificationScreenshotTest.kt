@@ -283,7 +283,7 @@ class NotificationScreenshotTest {
             activityClass = DummyActivity::class.java,
             idCounter = freshIdCounter()
         )
-        notifier.onToolCallRecorded(sampleToolCallEvent())
+        notifier.onToolCallRecorded(sampleToolCallEvent(), auditEntryId = 1L)
         lastPosted()
     }
 
@@ -314,7 +314,8 @@ class NotificationScreenshotTest {
         notifier.onToolCallRecorded(
             sampleToolCallEvent().copy(
                 toolName = "query_heart_rate_variability_rolling_window_statistics"
-            )
+            ),
+            auditEntryId = 1L
         )
         lastPosted()
     }
@@ -357,7 +358,8 @@ class NotificationScreenshotTest {
                 providerId = "ext-0123456789ab",
                 toolName = "search_recipes",
                 clientLabel = "Claude"
-            )
+            ),
+            auditEntryId = 1L
         )
         lastPosted()
     }
@@ -393,7 +395,8 @@ class NotificationScreenshotTest {
             sampleToolCallEvent().copy(
                 providerId = "notifications",
                 toolName = "dismiss"
-            )
+            ),
+            auditEntryId = 1L
         )
         lastPosted()
     }

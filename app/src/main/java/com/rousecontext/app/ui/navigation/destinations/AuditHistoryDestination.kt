@@ -88,7 +88,8 @@ fun NavGraphBuilder.auditHistoryDestination(navController: NavController) {
                     Routes.auditDetail(entryId)
                 )
             },
-            onRetry = { viewModel.retry() }
+            onRetry = { viewModel.retry() },
+            onScrollRequestConsumed = viewModel::consumeScrollTarget
         )
     }
 }

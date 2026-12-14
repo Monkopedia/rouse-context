@@ -15,7 +15,8 @@ import kotlinx.serialization.json.JsonObject
  * provided.
  *
  * When a [perCallObserver] is supplied, it is invoked for every tool call
- * after the DB insert has committed. This drives the per-tool-call
+ * after the DB insert has committed, with the row id the insert assigned.
+ * This drives the per-tool-call
  * notification path
  * ([com.rousecontext.notifications.PerToolCallNotifier]) for
  * [com.rousecontext.api.PostSessionMode.EACH_USAGE].
@@ -42,7 +43,7 @@ class RoomAuditListener(
     override suspend fun onToolCall(event: ToolCallEvent) {
         val argsJson = JsonObject(event.arguments).toString()
         val resultJson = auditJson.encodeToString(CallToolResult.serializer(), event.result)
-        dao.insert(
+        val auditEntryId = dao.insert(
             AuditEntry(
                 sessionId = event.sessionId,
                 toolName = event.toolName,
@@ -57,7 +58,7 @@ class RoomAuditListener(
                 capHit = event.capHit?.name
             )
         )
-        perCallObserver?.onToolCallRecorded(event)
+        perCallObserver?.onToolCallRecorded(event, auditEntryId)
     }
 
     override suspend fun onRequest(event: McpRequestEvent) {
