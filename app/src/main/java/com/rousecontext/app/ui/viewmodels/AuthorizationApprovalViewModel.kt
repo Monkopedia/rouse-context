@@ -123,18 +123,10 @@ class AuthorizationApprovalViewModel(
         )
     }
 
-    /**
-     * Cancel all auth request notifications. The notifier uses incrementing IDs
-     * starting from [AuthRequestNotifier.BASE_ID], so we cancel a reasonable range.
-     */
+    /** Cancel all auth request notifications: every id the notifier can use. */
     private fun cancelAuthNotifications() {
-        val end = AuthRequestNotifier.BASE_ID + MAX_NOTIFICATIONS
-        for (id in AuthRequestNotifier.BASE_ID until end) {
+        for (id in AuthRequestNotifier.ID_RANGE) {
             notificationManager.cancel(id)
         }
-    }
-
-    companion object {
-        private const val MAX_NOTIFICATIONS = 50
     }
 }

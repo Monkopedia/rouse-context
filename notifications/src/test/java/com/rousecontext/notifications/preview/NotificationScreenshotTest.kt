@@ -249,9 +249,10 @@ class NotificationScreenshotTest {
             receiverClass = DummyReceiver::class.java,
             approveAction = "test.APPROVE",
             denyAction = "test.DENY",
-            activityClass = DummyActivity::class.java
+            activityClass = DummyActivity::class.java,
+            idCounter = freshIdCounter()
         )
-        notifier.post(displayCode = "AB3X-9K2F", integration = "health-connect")
+        runBlocking { notifier.post(displayCode = "AB3X-9K2F", integration = "health-connect") }
         return lastPosted()
     }
 

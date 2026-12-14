@@ -40,8 +40,8 @@ interface SecurityCheckNotifier {
     enum class SecurityCheck { SELF_CERT, CT_LOG }
 
     companion object {
-        // Stable ids in the 4210-4213 range. Chosen to avoid collision with:
-        //   ForegroundNotifier (1), FgsLimitNotifier (4201), audit ids (>=1000).
+        // Stable ids in the 4210-4213 range, outside every computed id range.
+        // NotificationIdRangesTest in :app checks this.
         const val NOTIFICATION_ID_SELF_CERT_ALERT = 4210
         const val NOTIFICATION_ID_CT_LOG_ALERT = 4211
         const val NOTIFICATION_ID_SELF_CERT_INFO = 4212

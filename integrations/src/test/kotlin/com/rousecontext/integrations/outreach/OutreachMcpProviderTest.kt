@@ -5,9 +5,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.rousecontext.integrations.testing.McpToolTestHarness
 import com.rousecontext.mcp.core.Clock
-import com.rousecontext.notifications.LaunchRequestNotifier
 import com.rousecontext.notifications.NotificationIdCounter
-import com.rousecontext.notifications.PerToolCallNotifier
 import io.mockk.mockk
 import io.modelcontextprotocol.kotlin.sdk.server.ClientConnection
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
@@ -266,27 +264,6 @@ class OutreachMcpProviderTest {
         val outreachRange = OutreachMcpProvider.NOTIFICATION_ID_BASE until
             OutreachMcpProvider.NOTIFICATION_ID_BASE + NotificationIdCounter.WRAP_AT
         ids.forEach { assertTrue("$it outside $outreachRange", it in outreachRange) }
-    }
-
-    @Test
-    fun `counter-allocated notification id ranges do not overlap`() {
-        fun span(base: Int) = base until base + NotificationIdCounter.WRAP_AT
-        val ranges = mapOf(
-            "per-tool-call" to span(PerToolCallNotifier.BASE_ID),
-            "launch-request" to span(LaunchRequestNotifier.BASE_ID),
-            "send_notification" to span(OutreachMcpProvider.NOTIFICATION_ID_BASE)
-        )
-        val names = ranges.keys.toList()
-        for (i in names.indices) {
-            for (j in i + 1 until names.size) {
-                val a = ranges.getValue(names[i])
-                val b = ranges.getValue(names[j])
-                assertTrue(
-                    "${names[i]} $a overlaps ${names[j]} $b",
-                    a.last < b.first || b.last < a.first
-                )
-            }
-        }
     }
 
     @Test

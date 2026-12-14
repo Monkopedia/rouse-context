@@ -30,6 +30,8 @@ import kotlinx.coroutines.flow.first
  * Issue #813: the outreach launch-request and `send_notification` families
  * use the same allocator under their own [keyName], each adding its own
  * base id so the three `base until base + WRAP_AT` windows never overlap.
+ * Issue #929: [AuthRequestNotifier] uses one too, folded into its own
+ * smaller window.
  */
 class NotificationIdCounter(
     private val dataStore: DataStore<Preferences>,
@@ -84,5 +86,8 @@ class NotificationIdCounter(
 
         /** Key for the outreach `send_notification` tool's ids. */
         const val OUTREACH_NOTIFICATION_KEY = "outreach_notification_counter"
+
+        /** Key for [AuthRequestNotifier] ids. */
+        const val AUTH_REQUEST_KEY = "auth_request_counter"
     }
 }
