@@ -11,6 +11,7 @@ import com.rousecontext.app.ui.screens.AuditHistoryEntry
 import com.rousecontext.app.ui.screens.AuditHistoryGroup
 import com.rousecontext.app.ui.screens.AuditHistoryItem
 import com.rousecontext.app.ui.screens.AuditHistoryState
+import com.rousecontext.app.ui.screens.AuditScrollRequest
 import com.rousecontext.app.ui.screens.DateFilterOption
 import com.rousecontext.app.ui.screens.ProviderFilterOption
 import com.rousecontext.notifications.FieldEncryptor
@@ -56,14 +57,19 @@ class AuditHistoryViewModel(
     private val refreshTrigger = MutableStateFlow(0)
 
     /**
-     * One-shot scroll target driven by notification deep-links (#347). The
-     * per-tool-call notification tap populates this so the audit screen
-     * scrolls to the specific call. Nullable so consumers know when there is
-     * nothing to scroll to; [consumeScrollTarget] clears it after the scroll
-     * fires so a config change doesn't re-fire it.
+     * One-shot scroll target driven by notification deep-links (#347, #816):
+     * the audit row id a per-call notification tap should scroll to. Resolved
+     * into [AuditHistoryState.scrollRequest] against the same list snapshot
+     * the screen renders; [consumeScrollTarget] clears it once handled.
      */
-    private val _scrollTarget = MutableStateFlow<Long?>(null)
-    val scrollTarget: StateFlow<Long?> get() = _scrollTarget
+    private val scrollTarget = MutableStateFlow<Long?>(null)
+
+    /**
+     * Last id passed to [requestScrollTo]. The destination re-sends its nav
+     * arg on rotation and on back navigation; remembering it here (the
+     * ViewModel outlives both) keeps a consumed target from re-arming.
+     */
+    private var lastRequestedScroll: Long? = null
 
     private val showAllFlow: Flow<Boolean> = settingsProvider
         ?.observeSettings()
@@ -110,6 +116,12 @@ class AuditHistoryViewModel(
                 errorMessage = cause.message ?: "Could not load audit history."
             )
         )
+    }.combine(scrollTarget) { loaded, target ->
+        loaded.copy(
+            scrollRequest = target?.let {
+                AuditScrollRequest(entryId = it, itemIndex = scrollItemIndexFor(loaded.groups, it))
+            }
+        )
     }.stateIn(
         scope = viewModelScope,
         // Fix #368: STOP_TIMEOUT_MS = 0 — tear down the upstream the moment
@@ -147,17 +159,19 @@ class AuditHistoryViewModel(
     }
 
     /**
-     * Request the list to scroll to [callId] on next composition. The screen
-     * collects [scrollTarget] and calls [consumeScrollTarget] once the scroll
-     * completes so a config change doesn't re-scroll.
+     * Request the list to scroll to the audit row [callId]. A repeat of the
+     * last requested id is ignored, so a target already consumed is not
+     * re-armed when the destination recomposes.
      */
     fun requestScrollTo(callId: Long) {
-        _scrollTarget.value = callId
+        if (callId == lastRequestedScroll) return
+        lastRequestedScroll = callId
+        scrollTarget.value = callId
     }
 
-    /** Clear the pending scroll target after the list has scrolled. */
+    /** Clear the pending scroll target once the screen has handled it. */
     fun consumeScrollTarget() {
-        _scrollTarget.value = null
+        scrollTarget.value = null
     }
 
     fun clearHistory() {
@@ -212,6 +226,20 @@ class AuditHistoryViewModel(
                 thirdPartyApp = thirdPartyLabel(entry.provider),
                 capHit = entry.capHitOrNull
             )
+        }
+
+        /**
+         * `LazyColumn` index of the day card holding tool-call row [entryId],
+         * or null when no loaded row has that id. Mirrors the layout in
+         * [com.rousecontext.app.ui.screens.AuditHistoryContent]: each day is
+         * a header item followed by one card item. Request rows come from a
+         * different table, so their ids are never matched.
+         */
+        internal fun scrollItemIndexFor(groups: List<AuditHistoryGroup>, entryId: Long): Int? {
+            val group = groups.indexOfFirst { group ->
+                group.items.any { it is AuditHistoryItem.ToolCall && it.entry.id == entryId }
+            }
+            return if (group < 0) null else 2 * group + 1
         }
 
         internal fun dateRangeFor(filter: DateFilterOption): Pair<Long, Long> {

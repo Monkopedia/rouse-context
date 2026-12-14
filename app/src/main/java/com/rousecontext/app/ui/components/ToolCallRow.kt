@@ -44,8 +44,12 @@ import com.rousecontext.app.ui.screens.AuditHistoryEntry
  * handler; some future read-only surface may choose not to).
  */
 @Composable
-fun ToolCallRow(entry: AuditHistoryEntry, onClick: (() -> Unit)? = null) {
-    ListRow(onClick = onClick) {
+fun ToolCallRow(
+    entry: AuditHistoryEntry,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    ListRow(modifier = modifier, onClick = onClick) {
         Column(modifier = Modifier.weight(1f)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),

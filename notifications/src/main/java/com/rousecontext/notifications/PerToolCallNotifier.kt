@@ -75,15 +75,16 @@ class PerToolCallNotifier(
     private val thirdPartyBody: suspend (providerId: String) -> String? = { null }
 ) : PerCallObserver {
 
-    override suspend fun onToolCallRecorded(event: ToolCallEvent) {
-        notifyIfEnabled(event)
+    override suspend fun onToolCallRecorded(event: ToolCallEvent, auditEntryId: Long) {
+        notifyIfEnabled(event, auditEntryId)
     }
 
     /**
      * Post a notification for [event] if [PostSessionMode.EACH_USAGE] is active.
-     * No-op otherwise.
+     * No-op otherwise. [auditEntryId] is the audit row recorded for [event];
+     * a tap scrolls the audit screen to it.
      */
-    suspend fun notifyIfEnabled(event: ToolCallEvent) {
+    suspend fun notifyIfEnabled(event: ToolCallEvent, auditEntryId: Long) {
         if (settingsProvider.settings().postSessionMode != PostSessionMode.EACH_USAGE) return
 
         val notificationId = BASE_ID + idCounter.next()
@@ -105,10 +106,10 @@ class PerToolCallNotifier(
             Intent(context, activityClass).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 action = ACTION_OPEN_AUDIT_HISTORY
-                // Make the PendingIntent unique per call so FLAG_UPDATE_CURRENT
-                // doesn't fold different call ids into the same outstanding
-                // intent (important for the action button's per-integration id).
-                putExtra(EXTRA_SCROLL_TO_CALL_ID, notificationId.toLong())
+                // The request code (notificationId) keeps each call's
+                // PendingIntent distinct, so FLAG_UPDATE_CURRENT never folds
+                // two calls' row ids into one outstanding intent.
+                putExtra(EXTRA_SCROLL_TO_CALL_ID, auditEntryId)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )

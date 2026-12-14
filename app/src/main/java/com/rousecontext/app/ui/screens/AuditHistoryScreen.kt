@@ -13,6 +13,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Api
 import androidx.compose.material.icons.filled.History
@@ -36,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -204,8 +208,19 @@ data class AuditHistoryState(
     /** Whether the user has opted to see every MCP JSON-RPC message (see #105). */
     val showAllMcpMessages: Boolean = false,
     val isLoading: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    /** Pending notification-tap scroll (#816), resolved against [groups]. */
+    val scrollRequest: AuditScrollRequest? = null
 )
+
+/**
+ * A pending scroll to the audit row [entryId] (#816), resolved by the
+ * ViewModel against [AuditHistoryState.groups]. [itemIndex] is the
+ * `LazyColumn` index of the day card holding that row, or null when the row is
+ * not in the loaded, filtered set; the screen then stays where it is.
+ */
+@Immutable
+data class AuditScrollRequest(val entryId: Long, val itemIndex: Int?)
 
 /**
  * Content-only audit history composable used inside the persistent Scaffold
@@ -220,7 +235,8 @@ fun AuditHistoryContent(
     onClearHistory: () -> Unit = {},
     onEntryClick: (Long) -> Unit = {},
     onRetry: () -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onScrollRequestConsumed: () -> Unit = {}
 ) {
     if (state.isLoading) {
         LoadingIndicator(modifier = modifier)
@@ -233,6 +249,18 @@ fun AuditHistoryContent(
             onRetry = onRetry
         )
         return
+    }
+    val listState = rememberLazyListState()
+    val targetRow = remember { BringIntoViewRequester() }
+    LaunchedEffect(state.scrollRequest) {
+        val request = state.scrollRequest ?: return@LaunchedEffect
+        request.itemIndex?.let { index ->
+            // The index lands on the row's day card; bring the row itself
+            // into view for days with more rows than fit on screen.
+            listState.scrollToItem(index)
+            targetRow.bringIntoView()
+        }
+        onScrollRequestConsumed()
     }
     Column(
         modifier = modifier
@@ -295,7 +323,7 @@ fun AuditHistoryContent(
                 )
             }
         } else {
-            LazyColumn(modifier = Modifier.weight(1f)) {
+            LazyColumn(state = listState, modifier = Modifier.weight(1f)) {
                 state.groups.forEach { group ->
                     item {
                         Spacer(modifier = Modifier.height(dimensionResource(R.dimen.spacing_md)))
@@ -308,7 +336,13 @@ fun AuditHistoryContent(
                                     when (item) {
                                         is AuditHistoryItem.ToolCall -> ToolCallRow(
                                             entry = item.entry,
-                                            onClick = { onEntryClick(item.entry.id) }
+                                            onClick = { onEntryClick(item.entry.id) },
+                                            modifier =
+                                            if (item.entry.id == state.scrollRequest?.entryId) {
+                                                Modifier.bringIntoViewRequester(targetRow)
+                                            } else {
+                                                Modifier
+                                            }
                                         )
                                         is AuditHistoryItem.Request -> RequestRow(item)
                                     }
