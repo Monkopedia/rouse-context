@@ -58,6 +58,8 @@ jobs:
             exit 1
           fi
           # A `-debug-local` version is the DEBUG library (#936): Maven Local only.
+          # (With -PproviderDebugLocal=true set, the probe above already fails,
+          # because the build then refuses any task but publishToMavenLocal.)
           if [[ "$gradle_version" == *-debug-local ]]; then
             echo "::error:::provider's version is $gradle_version, a debug-local build. Refusing to publish." >&2
             exit 1

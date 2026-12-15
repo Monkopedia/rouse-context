@@ -155,18 +155,25 @@ mavenPublishing {
 }
 
 // The debug-local artifact trusts the debug Rouse key, which is not a release
-// secret, so with the property set the build refuses to run unless the
-// command line asks for exactly `publishToMavenLocal` (or
-// `:provider:publishToMavenLocal`) and nothing else: no other task, no task
-// option, no `-x`, no `-I`/`--init-script`. Second layer: any publishing task
-// in the graph other than the Maven Local ones (`PublishToMavenRepository`, or
-// the `publishing` group) also fails the build before anything runs.
+// secret, so with the property set the build refuses to run unless the whole
+// command line is on an allow-list:
+// - the tasks are exactly `publishToMavenLocal` (or
+//   `:provider:publishToMavenLocal`): no other task, no task option;
+// - no `-x`, no `-I`/`--init-script`, no `--include-build`, no
+//   `-c`/`--settings-file`, no `-b`/`--build-file`, no `-p` other than this
+//   root, and no `-g`/`--gradle-user-home` other than the default one;
+// - this is the root build, not one included by another build.
+// Checked against StartParameter as a whole: the remaining parameters (-D, -P,
+// logging, caching, --offline, --scan, ...) can't add build code. Second layer: any publishing task in the graph other than the
+// Maven Local ones (`PublishToMavenRepository`, or the `publishing` group) also
+// fails the build before anything runs.
 //
-// Limits: this stops mistakes, not code that already runs inside the build.
-// An init script in the Gradle user home's `init.d` (setup-gradle installs
-// some on CI, so their presence can't be refused) or an edit to this file can
-// still hang an upload off `publishToMavenLocal`. The coordinates still say
-// `-debug-local`, and provider-publish.yml refuses that version.
+// Limits: this prevents command-line mistakes and command-line injection. It
+// does not stop code already in the Gradle user home's `init.d` (setup-gradle
+// installs some on CI, so their presence can't be refused), edits to the build
+// or settings files, or a modified Gradle distribution. Such an artifact would
+// still say `-debug-local`. provider-publish.yml's refusal of a `-debug-local`
+// version covers the CI publish path only.
 //
 // ci.yml asserts both layers ("Debug-local provider cannot be published
 // remotely").
@@ -176,16 +183,32 @@ if (providerDebugLocal) {
         MavenPublishPlugin.PUBLISH_LOCAL_LIFECYCLE_TASK_NAME,
         ":provider:${MavenPublishPlugin.PUBLISH_LOCAL_LIFECYCLE_TASK_NAME}"
     )
+    val defaultUserHome = System.getenv("GRADLE_USER_HOME")?.let(::File)
+        ?: File(System.getProperty("user.home"), ".gradle")
     val problems = buildList {
         if (start.taskNames.isEmpty() || !allowed.containsAll(start.taskNames)) {
             add("requested ${start.taskNames}, only one of $allowed is allowed")
         }
-        if (start.excludedTaskNames.isNotEmpty()) {
-            add("-x ${start.excludedTaskNames}")
+        if (start.excludedTaskNames.isNotEmpty()) add("-x ${start.excludedTaskNames}")
+        if (start.initScripts.isNotEmpty()) add("init script ${start.initScripts}")
+        if (start.includedBuilds.isNotEmpty()) add("--include-build ${start.includedBuilds}")
+        // Deprecated, and `-c`/`-b` go away in Gradle 9: drop these two
+        // checks then. Until then a `-c` file could fake any marker the
+        // settings set, so only StartParameter tells the truth.
+        @Suppress("DEPRECATION")
+        start.settingsFile?.let { add("--settings-file $it") }
+        @Suppress("DEPRECATION")
+        start.buildFile?.let { add("--build-file $it") }
+        val root = projectDir.parentFile.canonicalFile
+        val settingsDir = layout.settingsDirectory.asFile.canonicalFile
+        if (rootDir.canonicalFile != root || settingsDir != root) {
+            add("build root $rootDir, settings in $settingsDir; expected $root")
         }
-        if (start.initScripts.isNotEmpty()) {
-            add("init script ${start.initScripts}")
+        start.projectDir?.takeIf { it.canonicalFile != root }?.let { add("--project-dir $it") }
+        if (start.gradleUserHomeDir.canonicalFile != defaultUserHome.canonicalFile) {
+            add("--gradle-user-home ${start.gradleUserHomeDir}")
         }
+        if (gradle.parent != null) add("included by another build")
     }
     if (problems.isNotEmpty()) {
         throw GradleException(debugLocalRefusal(problems.joinToString("; ")))

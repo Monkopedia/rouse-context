@@ -384,7 +384,8 @@ jobs:
         # `-PproviderDebugLocal=true` publishes the DEBUG `:provider` (debug
         # Rouse key pinned) as `<version>-debug-local`, for Maven Local only.
         # Layer 1: the build refuses unless the command line is exactly
-        # `publishToMavenLocal`: no other task, no `-x`, no `-I`. Each refusal
+        # `publishToMavenLocal`: no other task, no `-x`, `-I`,
+        # `--include-build`, `-c` or `-p`. Each refusal
         # must carry the guard's message, so a failure for another reason
         # does not count. Layer 2: a publishing task that reaches the graph
         # anyway (here via an init.d script, which layer 1 cannot see) is
@@ -417,7 +418,7 @@ jobs:
                   from(tasks.named('bundleDebugAar'))
                   into(rootProject.layout.buildDirectory.dir('fake-remote'))
                 }
-                tasks.named('publishToMavenLocal') { finalizedBy(upload) }
+                tasks.matching { it.name == 'publishToMavenLocal' }.configureEach { finalizedBy(upload) }
               }
             }
           }
@@ -430,6 +431,20 @@ jobs:
           expect_refused :provider:publishToMavenLocal -x :provider:assembleDebug
           expect_refused :provider:uploadDebugAarElsewhere -I "$scratch/upload.gradle"
           expect_refused :provider:publishToMavenLocal -I "$scratch/upload.gradle"
+          # Review of #938, round 2: an included build's settings, or another
+          # settings file, can run the same hook.
+          mkdir -p "$scratch/included"
+          { echo "gradle.parent.with {"; cat "$scratch/upload.gradle"; echo "}"; } > "$scratch/included/settings.gradle"
+          expect_refused :provider:publishToMavenLocal --include-build "$scratch/included"
+          mkdir -p "$scratch/alt/gradle"
+          cp gradle/libs.versions.toml "$scratch/alt/gradle/"
+          # This checkout's settings, with the root pointed back here (before
+          # the includes, so the subprojects resolve here too) plus the hook.
+          sed "s#^rootProject.name = #rootProject.projectDir = file(\"$PWD\")\n&#" settings.gradle.kts \
+            > "$scratch/alt/settings.gradle.kts"
+          echo "apply(from = \"$scratch/upload.gradle\", to = gradle)" >> "$scratch/alt/settings.gradle.kts"
+          expect_refused :provider:publishToMavenLocal -c "$scratch/alt/settings.gradle.kts"
+          expect_refused publishToMavenLocal -p provider
           # Layer 2, through an init.d script layer 1 cannot see.
           init_d="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
           mkdir -p "$init_d"
