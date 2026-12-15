@@ -38,8 +38,10 @@ version = "1.0.0"
 // Opt-in local DEBUG artifact (#936): `-PproviderDebugLocal=true` publishes the
 // debug variant, which pins the debug Rouse signing key and bind permission
 // (`src/debug/.../VariantPins.kt`), as `<version>-debug-local`, for other apps'
-// local runs against debug Rouse. It must never leave this machine: see the
-// guard below the `mavenPublishing` block. Unset, nothing here changes.
+// local runs against debug Rouse. The build only lets it go to Maven Local (any
+// directory `-Dmaven.repo.local` names): see the guard below the
+// `mavenPublishing` block for what that does and does not stop. Unset, nothing
+// here changes.
 val providerDebugLocal = providers.gradleProperty("providerDebugLocal").orNull == "true"
 if (providerDebugLocal) {
     version = "$version-debug-local"
@@ -163,17 +165,22 @@ mavenPublishing {
 //   `-c`/`--settings-file`, no `-b`/`--build-file`, no `-p` other than this
 //   root, and no `-g`/`--gradle-user-home` other than the default one;
 // - this is the root build, not one included by another build.
-// Checked against StartParameter as a whole: the remaining parameters (-D, -P,
-// logging, caching, --offline, --scan, ...) can't add build code. Second layer: any publishing task in the graph other than the
-// Maven Local ones (`PublishToMavenRepository`, or the `publishing` group) also
-// fails the build before anything runs.
+// Second layer: any publishing task in the graph other than the Maven Local
+// ones (`PublishToMavenRepository`, or the `publishing` group) also fails the
+// build before anything runs.
 //
-// Limits: this prevents command-line mistakes and command-line injection. It
-// does not stop code already in the Gradle user home's `init.d` (setup-gradle
-// installs some on CI, so their presence can't be refused), edits to the build
-// or settings files, or a modified Gradle distribution. Such an artifact would
-// still say `-debug-local`. provider-publish.yml's refusal of a `-debug-local`
-// version covers the CI publish path only.
+// Limits: this catches command-line mistakes and the injection forms listed
+// above. It does not stop anything that controls the JVM or its environment:
+// `GRADLE_USER_HOME` set in the environment (and the `init.d` or
+// `gradle.properties` in it), `org.gradle.jvmargs`/`GRADLE_OPTS`/
+// `JAVA_TOOL_OPTIONS` (e.g. a `-javaagent`), `org.gradle.java.home`, or
+// `--scan` (which applies the Develocity plugin). Nor does it stop code already
+// in the Gradle user home's `init.d` (setup-gradle installs some on CI, so
+// their presence can't be refused), edits to the build or settings files, or a
+// modified Gradle distribution. And `-Dmaven.repo.local` can point Maven Local
+// at any directory. An artifact made any of these ways would still say
+// `-debug-local`. provider-publish.yml's refusal of a `-debug-local` version
+// covers the CI publish path only.
 //
 // ci.yml asserts both layers ("Debug-local provider cannot be published
 // remotely").
