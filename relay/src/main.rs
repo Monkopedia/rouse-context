@@ -10,9 +10,9 @@ use rouse_relay::config::RelayConfig;
 use rouse_relay::maintenance::{self, MaintenanceConfig};
 use rouse_relay::passthrough::{self, PassthroughContext, SessionRegistry};
 use rouse_relay::rate_limit::{ConnectionRateLimiter, FcmWakeThrottle, WrongSecretThrottle};
-use rouse_relay::router::route_connection;
+use rouse_relay::router::{peek_client_hello, route_connection, CLIENT_HELLO_TIMEOUT};
 use rouse_relay::shutdown::ShutdownController;
-use rouse_relay::sni::RouteDecision;
+use rouse_relay::sni::{tls_record_len, RouteDecision};
 use rouse_relay::state::RelayState;
 use rouse_relay::tls::{build_relay_tls_config, extract_subdomain_from_peer_cert};
 use std::path::Path;
@@ -417,12 +417,12 @@ async fn handle_connection(
     peer_addr: std::net::SocketAddr,
     ctx: ConnectionContext,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Peek at the initial bytes to extract SNI
-    let mut buf = vec![0u8; 4096];
-    let n = stream.peek(&mut buf).await?;
-    let initial_bytes = &buf[..n];
+    // Peek the whole first TLS record (it may span TCP segments, #937) to
+    // extract SNI. Bounded by CLIENT_HELLO_TIMEOUT; this runs in the
+    // connection's own task, so a stalled client never blocks the accept loop.
+    let initial_bytes = peek_client_hello(&stream, CLIENT_HELLO_TIMEOUT).await?;
 
-    let decision = route_connection(initial_bytes, &ctx.relay_hostname);
+    let decision = route_connection(&initial_bytes, &ctx.relay_hostname);
     // scrub: previously logged full RouteDecision via `?decision` (see #379).
     // RouteDecision::DevicePassthrough carries `integration_secret`, which is
     // the bearer secret an AI client presents in SNI to route to a specific
@@ -468,10 +468,10 @@ async fn handle_connection(
                 return Ok(());
             }
 
-            // Read the ClientHello bytes (consume them from the socket)
-            let mut client_hello = vec![0u8; n];
-            let n_read = stream.read(&mut client_hello).await?;
-            client_hello.truncate(n_read);
+            // Consume the peeked ClientHello bytes from the socket. They are
+            // all buffered already, so this never waits on the client.
+            let mut client_hello = vec![0u8; initial_bytes.len()];
+            stream.read_exact(&mut client_hello).await?;
 
             // Build the SNI hostname for the OPEN frame
             let sni_hostname = format!("{integration_secret}.{subdomain}.{}", ctx.base_domain);
@@ -519,7 +519,14 @@ async fn handle_connection(
             Ok(())
         }
         RouteDecision::Reject => {
-            debug!(peer = %peer_addr, "Rejected: no valid SNI");
+            // Lengths only: never log the hello itself, its SNI carries the
+            // integration secret (#379).
+            info!(
+                peer = %peer_addr,
+                peeked = initial_bytes.len(),
+                expected = ?tls_record_len(&initial_bytes),
+                "Rejected: no valid SNI"
+            );
             Ok(())
         }
     }
