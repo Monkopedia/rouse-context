@@ -82,6 +82,8 @@ If a session fails, it is logged and turned into EOF. It never crashes the provi
 
 The library depends on the MCP Kotlin SDK (`kotlin-sdk-server`, the same version as the rest of the repo) and not on `:core:mcp`. Its Maven coordinates are `com.rousecontext:provider:1.0.0`, and the major version tracks the protocol version. `publishToMavenLocal` works with no secrets; it builds unsigned.
 
+For a provider app's local runs against **debug** Rouse, `./gradlew :provider:publishToMavenLocal -PproviderDebugLocal=true` publishes the debug variant (debug Rouse key and debug bind permission pinned) as `com.rousecontext:provider:<version>-debug-local` (#936). It is for Maven Local only: with the property set, the build fails if any other publishing task (`publish`, `publishToMavenCentral`, a repository upload) is in the task graph, and `provider-publish.yml` refuses a `-debug-local` version. `ci.yml` asserts the build-level refusal.
+
 ### Releasing the provider library
 
 `:provider` is the only module this repo publishes. It goes to Maven Central under `com.rousecontext`, through the Central Portal, by `.github/workflows/provider-publish.yml` (#853).

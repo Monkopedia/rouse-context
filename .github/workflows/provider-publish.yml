@@ -8,7 +8,8 @@ name: Provider publish
 # permanent and can never be replaced. So the run refuses to publish unless:
 #   - it runs on a `provider-v<version>` tag (a manual dispatch must pick a
 #     tag in "Use workflow from"; a branch is refused);
-#   - `<version>` equals `:provider`'s Gradle `version`;
+#   - `<version>` equals `:provider`'s Gradle `version`, which is not a
+#     `-debug-local` one (#936; `-PproviderDebugLocal` is never set here);
 #   - the release unit tests pass, and the artifacts carry no debug-Rouse pin
 #     (the same check ci.yml makes on every PR, run against this commit).
 # See docs/design/third-party-providers.md, "Releasing the provider library".
@@ -54,6 +55,11 @@ jobs:
             | sed -n 's/^version: //p')
           if [[ -z "$gradle_version" ]]; then
             echo "::error::Could not read :provider's version from Gradle." >&2
+            exit 1
+          fi
+          # A `-debug-local` version is the DEBUG library (#936): Maven Local only.
+          if [[ "$gradle_version" == *-debug-local ]]; then
+            echo "::error:::provider's version is $gradle_version, a debug-local build. Refusing to publish." >&2
             exit 1
           fi
           if [[ "$tag_version" != "$gradle_version" ]]; then

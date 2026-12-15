@@ -2,6 +2,12 @@ import com.vanniktech.maven.publish.AndroidSingleVariantLibrary
 import com.vanniktech.maven.publish.JavadocJar
 import com.vanniktech.maven.publish.SourcesJar
 import java.time.Duration
+import org.gradle.api.publish.maven.plugins.MavenPublishPlugin
+import org.gradle.api.publish.maven.tasks.GenerateMavenPom
+import org.gradle.api.publish.maven.tasks.PublishToMavenLocal
+import org.gradle.api.publish.maven.tasks.PublishToMavenRepository
+import org.gradle.api.publish.plugins.PublishingPlugin
+import org.gradle.api.publish.tasks.GenerateModuleMetadata
 
 // `:provider` — the library a third-party app links to expose an MCP server
 // to Rouse Context (issue #849, design #843).
@@ -28,6 +34,16 @@ plugins {
 // `provider-v<version>` tag it runs on equals this value (#853).
 group = "com.rousecontext"
 version = "1.0.0"
+
+// Opt-in local DEBUG artifact (#936): `-PproviderDebugLocal=true` publishes the
+// debug variant, which pins the debug Rouse signing key and bind permission
+// (`src/debug/.../VariantPins.kt`), as `<version>-debug-local`, for other apps'
+// local runs against debug Rouse. It must never leave this machine: see the
+// guard below the `mavenPublishing` block. Unset, nothing here changes.
+val providerDebugLocal = providers.gradleProperty("providerDebugLocal").orNull == "true"
+if (providerDebugLocal) {
+    version = "$version-debug-local"
+}
 
 android {
     namespace = "com.rousecontext.provider"
@@ -103,7 +119,7 @@ mavenPublishing {
         AndroidSingleVariantLibrary(
             javadocJar = JavadocJar.Javadoc(),
             sourcesJar = SourcesJar.Sources(),
-            variant = "release"
+            variant = if (providerDebugLocal) "debug" else "release"
         )
     )
     coordinates("com.rousecontext", "provider", project.version.toString())
@@ -136,4 +152,32 @@ mavenPublishing {
     }
 
     publishToMavenCentral(automaticRelease = true)
+}
+
+// The debug-local artifact trusts the debug Rouse key, which is not a release
+// secret, so with the property set the only publishing allowed is to Maven
+// Local. This is an allow-list: any other publishing task in the graph
+// (`publish`, `publishToMavenCentral`, a repository upload, ...) fails the
+// build before anything runs. ci.yml asserts this guard ("Debug-local provider
+// cannot be published remotely").
+if (providerDebugLocal) {
+    gradle.taskGraph.whenReady {
+        val remote = allTasks.filter { task ->
+            task is PublishToMavenRepository ||
+                (
+                    task.group == PublishingPlugin.PUBLISH_TASK_GROUP &&
+                        task !is PublishToMavenLocal &&
+                        task !is GenerateMavenPom &&
+                        task !is GenerateModuleMetadata &&
+                        task.name != MavenPublishPlugin.PUBLISH_LOCAL_LIFECYCLE_TASK_NAME
+                    )
+        }
+        if (remote.isNotEmpty()) {
+            throw GradleException(
+                "-PproviderDebugLocal=true builds the DEBUG provider, which pins the debug " +
+                    "Rouse key; it may only go to Maven Local (publishToMavenLocal). Refusing " +
+                    "to run: ${remote.joinToString { it.path }}"
+            )
+        }
+    }
 }
