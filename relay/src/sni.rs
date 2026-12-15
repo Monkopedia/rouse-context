@@ -1,19 +1,24 @@
+/// Largest TLS record on the wire before routing: 5-byte header plus the
+/// 2^14-byte plaintext maximum (RFC 8446 section 5.1).
+pub const MAX_TLS_RECORD_LEN: usize = 5 + 16384;
+
+/// Total length (header included) of the TLS handshake record that `buf`
+/// starts with, read from its 5-byte header. `None` if `buf` is shorter than
+/// a header or is not a handshake record.
+pub fn tls_record_len(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 5 || buf[0] != 0x16 {
+        return None;
+    }
+    Some(5 + u16::from_be_bytes([buf[3], buf[4]]) as usize)
+}
+
 /// Parse the SNI hostname from a TLS ClientHello message.
 ///
 /// Returns `None` if the data is not a valid ClientHello or lacks an SNI extension.
 /// This parser is deliberately minimal -- it extracts only the SNI hostname and
 /// does not validate the rest of the handshake.
 pub fn parse_sni(buf: &[u8]) -> Option<String> {
-    // TLS record header: type(1) + version(2) + length(2)
-    if buf.len() < 5 {
-        return None;
-    }
-    // Must be Handshake content type (0x16)
-    if buf[0] != 0x16 {
-        return None;
-    }
-    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    let record = buf.get(5..5 + record_len)?;
+    let record = buf.get(5..tls_record_len(buf)?)?;
 
     // Handshake header: type(1) + length(3)
     if record.len() < 4 {

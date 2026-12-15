@@ -9,7 +9,67 @@
 //!   passthrough. The relay NEVER terminates TLS for device connections.
 //! - **Reject**: Unknown or missing SNI -- close the connection.
 
-use crate::sni::{parse_sni, RouteDecision};
+use crate::sni::{parse_sni, tls_record_len, RouteDecision, MAX_TLS_RECORD_LEN};
+use std::io;
+use std::time::Duration;
+use tokio::net::TcpStream;
+
+/// How long [`peek_client_hello`] waits for the whole first record.
+///
+/// A hello sent back to back lands within one RTT; 5s also covers two TCP
+/// retransmissions of a lost tail segment (initial RTO 1s, then 2s) on a bad
+/// cellular link, while still bounding how long a silent or slowloris client
+/// holds its connection task.
+pub const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest sleep between peeks while waiting for more of the record.
+const MAX_PEEK_BACKOFF: Duration = Duration::from_millis(25);
+
+/// Peek (without consuming) the client's first TLS record, waiting until all
+/// of it has arrived: a ClientHello can span several TCP segments (#937).
+///
+/// Returns as soon as the record is complete, the first byte is not a TLS
+/// handshake (e.g. plain HTTP), the declared length exceeds
+/// [`MAX_TLS_RECORD_LEN`], or the client closes. On `timeout` it returns the
+/// partial bytes, which [`route_connection`] rejects.
+///
+/// `peek` returns immediately while unread data is buffered, so between peeks
+/// this sleeps with a short exponential backoff (1ms to 25ms) instead of
+/// spinning.
+pub async fn peek_client_hello(stream: &TcpStream, timeout: Duration) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; MAX_TLS_RECORD_LEN];
+    let mut peeked = 0;
+    let wait = tokio::time::timeout(timeout, async {
+        let mut backoff = Duration::from_millis(1);
+        loop {
+            peeked = stream.peek(&mut buf).await?;
+            if !needs_more(&buf[..peeked]) {
+                return Ok::<_, io::Error>(());
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_PEEK_BACKOFF);
+        }
+    })
+    .await;
+    if let Ok(Err(e)) = wait {
+        return Err(e);
+    }
+    buf.truncate(peeked);
+    Ok(buf)
+}
+
+/// Whether `buf` is a prefix of a TLS record that is worth waiting for.
+fn needs_more(buf: &[u8]) -> bool {
+    match buf.first() {
+        // EOF, or not a TLS handshake record: nothing more to wait for.
+        None => false,
+        Some(&b) if b != 0x16 => false,
+        _ => match tls_record_len(buf) {
+            None => true,
+            Some(total) => total <= MAX_TLS_RECORD_LEN && buf.len() < total,
+        },
+    }
+}
 
 /// Route an incoming connection based on the initial bytes (TLS ClientHello).
 ///
