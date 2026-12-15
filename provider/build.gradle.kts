@@ -155,12 +155,41 @@ mavenPublishing {
 }
 
 // The debug-local artifact trusts the debug Rouse key, which is not a release
-// secret, so with the property set the only publishing allowed is to Maven
-// Local. This is an allow-list: any other publishing task in the graph
-// (`publish`, `publishToMavenCentral`, a repository upload, ...) fails the
-// build before anything runs. ci.yml asserts this guard ("Debug-local provider
-// cannot be published remotely").
+// secret, so with the property set the build refuses to run unless the
+// command line asks for exactly `publishToMavenLocal` (or
+// `:provider:publishToMavenLocal`) and nothing else: no other task, no task
+// option, no `-x`, no `-I`/`--init-script`. Second layer: any publishing task
+// in the graph other than the Maven Local ones (`PublishToMavenRepository`, or
+// the `publishing` group) also fails the build before anything runs.
+//
+// Limits: this stops mistakes, not code that already runs inside the build.
+// An init script in the Gradle user home's `init.d` (setup-gradle installs
+// some on CI, so their presence can't be refused) or an edit to this file can
+// still hang an upload off `publishToMavenLocal`. The coordinates still say
+// `-debug-local`, and provider-publish.yml refuses that version.
+//
+// ci.yml asserts both layers ("Debug-local provider cannot be published
+// remotely").
 if (providerDebugLocal) {
+    val start = gradle.startParameter
+    val allowed = setOf(
+        MavenPublishPlugin.PUBLISH_LOCAL_LIFECYCLE_TASK_NAME,
+        ":provider:${MavenPublishPlugin.PUBLISH_LOCAL_LIFECYCLE_TASK_NAME}"
+    )
+    val problems = buildList {
+        if (start.taskNames.isEmpty() || !allowed.containsAll(start.taskNames)) {
+            add("requested ${start.taskNames}, only one of $allowed is allowed")
+        }
+        if (start.excludedTaskNames.isNotEmpty()) {
+            add("-x ${start.excludedTaskNames}")
+        }
+        if (start.initScripts.isNotEmpty()) {
+            add("init script ${start.initScripts}")
+        }
+    }
+    if (problems.isNotEmpty()) {
+        throw GradleException(debugLocalRefusal(problems.joinToString("; ")))
+    }
     gradle.taskGraph.whenReady {
         val remote = allTasks.filter { task ->
             task is PublishToMavenRepository ||
@@ -173,11 +202,11 @@ if (providerDebugLocal) {
                     )
         }
         if (remote.isNotEmpty()) {
-            throw GradleException(
-                "-PproviderDebugLocal=true builds the DEBUG provider, which pins the debug " +
-                    "Rouse key; it may only go to Maven Local (publishToMavenLocal). Refusing " +
-                    "to run: ${remote.joinToString { it.path }}"
-            )
+            throw GradleException(debugLocalRefusal(remote.joinToString { it.path }))
         }
     }
 }
+
+fun debugLocalRefusal(detail: String) =
+    "-PproviderDebugLocal=true builds the DEBUG provider, which pins the debug Rouse key; " +
+        "it may only go to Maven Local, by running publishToMavenLocal alone. Refusing: $detail"

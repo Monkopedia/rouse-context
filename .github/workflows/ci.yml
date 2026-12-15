@@ -383,34 +383,87 @@ jobs:
       - name: "Debug-local provider cannot be published remotely (issue #936)"
         # `-PproviderDebugLocal=true` publishes the DEBUG `:provider` (debug
         # Rouse key pinned) as `<version>-debug-local`, for Maven Local only.
-        # Assert the build refuses every remote publish path with it set, and
-        # that the version carries the suffix (so provider-publish.yml's tag
-        # check refuses too). `--dry-run`: nothing executes either way; the
-        # guard runs when the task graph is ready. Positive control: the
-        # Maven Local publish is still allowed, so the guard is not just
-        # failing every build.
+        # Layer 1: the build refuses unless the command line is exactly
+        # `publishToMavenLocal`: no other task, no `-x`, no `-I`. Each refusal
+        # must carry the guard's message, so a failure for another reason
+        # does not count. Layer 2: a publishing task that reaches the graph
+        # anyway (here via an init.d script, which layer 1 cannot see) is
+        # refused too. Positive control: `publishToMavenLocal` alone, into a
+        # throwaway repo, writes the -debug-local artifact with the debug pin.
         run: |
           set -euo pipefail
-          ./gradlew :provider:publishToMavenLocal -PproviderDebugLocal=true --dry-run
-          for task in publish publishToMavenCentral publishAndReleaseToMavenCentral publishAllPublicationsToMavenCentralRepository; do
-            if out=$(./gradlew ":provider:$task" -PproviderDebugLocal=true --dry-run 2>&1); then
-              echo "ERROR: :provider:$task was allowed with -PproviderDebugLocal=true" >&2
+          guard="may only go to Maven Local"
+          scratch=$(mktemp -d)
+          expect_refused() {
+            local out
+            if out=$(./gradlew "$@" -PproviderDebugLocal=true --dry-run 2>&1); then
+              echo "ERROR: allowed with -PproviderDebugLocal=true: $*" >&2
               exit 1
             fi
-            if ! grep -q "may only go to Maven Local" <<<"$out"; then
+            if ! grep -q "$guard" <<<"$out"; then
               echo "$out" >&2
-              echo "ERROR: :provider:$task failed, but not on the debug-local guard" >&2
+              echo "ERROR: failed, but not on the debug-local guard: $*" >&2
               exit 1
             fi
-            echo "OK: :provider:$task refused with -PproviderDebugLocal=true"
+            echo "OK: refused with -PproviderDebugLocal=true: $*"
+          }
+          # Review of #938: a non-publishing-group upload task, from -I.
+          cat > "$scratch/upload.gradle" <<'GRADLE'
+          allprojects {
+            if (path == ':provider') {
+              afterEvaluate {
+                def upload = tasks.register('uploadDebugAarElsewhere', Copy) {
+                  group = 'upload'
+                  from(tasks.named('bundleDebugAar'))
+                  into(rootProject.layout.buildDirectory.dir('fake-remote'))
+                }
+                tasks.named('publishToMavenLocal') { finalizedBy(upload) }
+              }
+            }
+          }
+          GRADLE
+          for task in publish publishToMavenCentral publishAndReleaseToMavenCentral publishAllPublicationsToMavenCentralRepository assembleDebug; do
+            expect_refused ":provider:$task"
           done
-          version=$(./gradlew -q :provider:properties --property version -PproviderDebugLocal=true \
-            | sed -n 's/^version: //p')
-          if [[ "$version" != *-debug-local ]]; then
-            echo "ERROR: debug-local version is '$version', expected a -debug-local suffix" >&2
+          expect_refused publish
+          expect_refused :provider:publishToMavenLocal :provider:publish
+          expect_refused :provider:publishToMavenLocal -x :provider:assembleDebug
+          expect_refused :provider:uploadDebugAarElsewhere -I "$scratch/upload.gradle"
+          expect_refused :provider:publishToMavenLocal -I "$scratch/upload.gradle"
+          # Layer 2, through an init.d script layer 1 cannot see.
+          init_d="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          mkdir -p "$init_d"
+          trap 'rm -f "$init_d/zz-936-adhoc-repo.gradle"' EXIT
+          cat > "$init_d/zz-936-adhoc-repo.gradle" <<GRADLE
+          allprojects {
+            if (path == ':provider') {
+              afterEvaluate {
+                publishing.repositories.maven { name = 'adhoc'; url = uri('$scratch/adhoc') }
+                tasks.named('publishToMavenLocal') { dependsOn('publishAllPublicationsToAdhocRepository') }
+              }
+            }
+          }
+          GRADLE
+          expect_refused :provider:publishToMavenLocal
+          rm -f "$init_d/zz-936-adhoc-repo.gradle"
+          if [[ -e "$scratch/adhoc" ]]; then
+            echo "ERROR: the ad-hoc repository was written to" >&2
             exit 1
           fi
-          echo "OK: debug-local version is $version"
+          # Positive control.
+          ./gradlew :provider:publishToMavenLocal -PproviderDebugLocal=true -Dmaven.repo.local="$scratch/m2"
+          aar=$(find "$scratch/m2" -name 'provider-*-debug-local.aar' -print -quit)
+          if [[ -z "$aar" ]]; then
+            echo "ERROR: no -debug-local AAR under $scratch/m2" >&2
+            exit 1
+          fi
+          unzip -q -o "$aar" classes.jar -d "$scratch/dl"
+          unzip -q -o "$scratch/dl/classes.jar" -d "$scratch/dl/classes"
+          if ! grep -rqa 66b58631fcbbe06258e4caafca7b5251ea04eb7126901618ba586c9277dc4eb5 "$scratch/dl/classes"; then
+            echo "ERROR: $aar does not pin the debug key" >&2
+            exit 1
+          fi
+          echo "OK: publishToMavenLocal alone wrote $(basename "$aar") with the debug pin"
       - name: "FOSS APK does not contain the sample provider (issue #849)"
         # The sample provider must never ship inside Rouse Context. It is not a
         # dependency of `:app`; this reads the APK built above to prove it.
