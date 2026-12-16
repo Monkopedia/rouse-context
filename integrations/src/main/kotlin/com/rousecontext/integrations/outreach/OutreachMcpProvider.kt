@@ -27,6 +27,7 @@ import com.rousecontext.notifications.NotificationIdCounter
 import com.rousecontext.notifications.create
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
@@ -449,6 +450,10 @@ internal suspend fun launchActivitySafely(
             } else {
                 outreachError("Failed to $description: no fallback notifier available")
             }
+        } catch (e: CancellationException) {
+            // The fallback suspends on the persisted id counter (#928); a
+            // client disconnect there must stop the call, not become an error.
+            throw e
         } catch (e: Exception) {
             Log.e(OutreachMcpProvider.TAG, "Failed to post launch notification for $description", e)
             outreachError(

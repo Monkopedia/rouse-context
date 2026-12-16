@@ -2,14 +2,20 @@ package com.rousecontext.integrations.outreach
 
 import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
 import com.rousecontext.integrations.testing.McpToolTestHarness
 import com.rousecontext.mcp.core.Clock
+import com.rousecontext.mcp.tool.ToolResult
 import com.rousecontext.notifications.NotificationIdCounter
 import io.mockk.mockk
 import io.modelcontextprotocol.kotlin.sdk.server.ClientConnection
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -197,6 +203,34 @@ class OutreachMcpProviderTest {
         }
     }
 
+    @Test
+    fun `cancelling during the launch fallback propagates instead of returning an error`() =
+        runBlocking {
+            // The fallback suspends on the persisted id counter (#928), so a
+            // client disconnect can land mid-fallback; it must stop the call,
+            // not become an error tool result (#931).
+            val fallbackStarted = CompletableDeferred<Unit>()
+            var returned: ToolResult? = null
+            val call = launch {
+                returned = launchActivitySafely(
+                    context = context,
+                    canLaunchDirectly = { false },
+                    launchNotifier = mockk(relaxed = true),
+                    intent = Intent(Intent.ACTION_VIEW),
+                    description = "open link",
+                    fallback = {
+                        fallbackStarted.complete(Unit)
+                        awaitCancellation()
+                    }
+                )
+            }
+
+            fallbackStarted.await()
+            call.cancelAndJoin()
+
+            assertNull("Cancellation was swallowed into a result: $returned", returned)
+        }
+
     /** Build a fresh provider with overridable launch-direct predicate and notifier. */
     private fun registerProvider(
         canLaunchDirectly: suspend () -> Boolean,
@@ -244,9 +278,10 @@ class OutreachMcpProviderTest {
 
     @Test
     fun `send_notification ids stay distinct across provider instances`() = runBlocking {
-        // Issue #813: each FCM-woken process builds a fresh provider. With an
-        // in-memory counter both instances started at the same id, so a reminder
-        // sent in a later session silently replaced an unread one.
+        // Issue #813: each FCM-woken process builds a fresh provider, and an
+        // in-memory counter restarted at the same id. Both instances here share
+        // one process and DataStore, so this shows the counter is not
+        // per-instance; it does not simulate a process restart.
         val args = buildJsonObject {
             put("title", JsonPrimitive("Reminder"))
             put("message", JsonPrimitive("Body"))
