@@ -572,3 +572,59 @@ async fn cache_miss_lookup_does_not_overwrite_concurrent_rotate() {
 async fn cache_miss_lookup_does_not_reseed_after_rotate_is_evicted() {
     assert_lookup_loses_to_concurrent_rotate(RelayState::with_cache_capacity(1), true).await;
 }
+
+/// #818: a write for a *different* device during a cold lookup must not cost
+/// the victim its seed, a second Firestore read, or its connection.
+#[tokio::test]
+async fn cache_miss_lookup_seeds_despite_other_device_write() {
+    let mut device = make_device("unused");
+    device.secret_prefix = None;
+    device.valid_secrets = vec!["brave-health".to_string()];
+    let firestore = Arc::new(MockFirestore::new().with_device("cool-penguin", device));
+
+    let relay_state = Arc::new(RelayState::new());
+    let session_registry = Arc::new(SessionRegistry::new());
+    let _frame_rx = setup_device(&relay_state, &session_registry, "cool-penguin");
+
+    let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *firestore.get_device_gate.lock().unwrap() = Some(GetDeviceGate {
+        read: read_tx,
+        release: release_rx,
+    });
+
+    let ctx = make_ctx(
+        relay_state.clone(),
+        session_registry,
+        firestore.clone(),
+        Arc::new(MockFcm::new()),
+    );
+    let lookup = tokio::spawn(async move {
+        resolve_device_stream(
+            &ctx,
+            "cool-penguin",
+            "brave-health.cool-penguin.rousecontext.com",
+            "brave-health",
+        )
+        .await
+        .map(|_| ())
+    });
+    read_rx
+        .await
+        .expect("passthrough must reach the Firestore lookup");
+
+    relay_state.set_valid_secrets_cache("other-device", vec!["x".to_string()]);
+
+    release_tx.send(()).unwrap();
+    let result = lookup.await.unwrap();
+    assert!(result.is_ok(), "victim must be accepted, got {result:?}");
+    assert_eq!(
+        relay_state.get_valid_secrets_cache("cool-penguin"),
+        Some(vec!["brave-health".to_string()])
+    );
+    assert_eq!(
+        *firestore.get_device_calls.lock().unwrap(),
+        1,
+        "another device's write must not force a re-read"
+    );
+}

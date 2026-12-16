@@ -32,6 +32,8 @@ pub struct MockFirestore {
     pub put_device_failures: Mutex<u32>,
     /// Total `put_device` calls, failed ones included.
     pub put_device_attempts: Mutex<u32>,
+    /// Total `get_device` calls.
+    pub get_device_calls: Mutex<u32>,
     /// When set, `delete_pending_cert` fails with a simulated HTTP error.
     pub fail_delete_pending_cert: Mutex<bool>,
     /// When set, the next `get_device` call takes it: it reads the record,
@@ -64,6 +66,7 @@ impl MockFirestore {
             last_seen_writes: Mutex::new(Vec::new()),
             put_device_failures: Mutex::new(0),
             put_device_attempts: Mutex::new(0),
+            get_device_calls: Mutex::new(0),
             fail_delete_pending_cert: Mutex::new(false),
             get_device_gate: Mutex::new(None),
         }
@@ -101,6 +104,7 @@ impl MockFirestore {
 #[async_trait]
 impl FirestoreClient for MockFirestore {
     async fn get_device(&self, subdomain: &str) -> Result<DeviceRecord, FirestoreError> {
+        *self.get_device_calls.lock().unwrap() += 1;
         let record = self
             .devices
             .lock()

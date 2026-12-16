@@ -5,6 +5,7 @@
 
 use dashmap::DashMap;
 use lru::LruCache;
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -14,6 +15,11 @@ use tokio::sync::broadcast;
 /// Default cap on `valid_secrets_cache` entries. See
 /// `ServerConfig::cache_capacity` for rationale.
 pub const DEFAULT_CACHE_CAPACITY: usize = 10_000;
+
+/// How many recent cache writes are remembered by subdomain (#818). A cold
+/// lookup is only re-read for another device's writes if more than this many
+/// land during its one Firestore read.
+const RECENT_WRITES_CAPACITY: usize = 1024;
 
 /// Cached secret sets for one device (see [`RelayState::set_secrets_cache`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -57,12 +63,16 @@ pub struct RelayState {
     valid_secrets_cache: Mutex<SecretsCache>,
 }
 
-/// The entries of `valid_secrets_cache` plus a count of write-endpoint
-/// updates, kept under one lock so a seed can tell whether any write landed
-/// since its Firestore read began (#818).
+/// The entries of `valid_secrets_cache` plus a record of write-endpoint
+/// updates, kept under one lock so a seed can tell whether its own device was
+/// written since its Firestore read began (#818).
 struct SecretsCache {
     entries: LruCache<String, CachedSecrets>,
+    /// Count of all writes so far.
     writes: u64,
+    /// Subdomains of the last `RECENT_WRITES_CAPACITY` writes, oldest first;
+    /// the back is write number `writes`.
+    recent_writes: VecDeque<String>,
 }
 
 /// Info about an active mux connection for a device.
@@ -100,6 +110,7 @@ impl RelayState {
             valid_secrets_cache: Mutex::new(SecretsCache {
                 entries: LruCache::new(cap),
                 writes: 0,
+                recent_writes: VecDeque::with_capacity(RECENT_WRITES_CAPACITY),
             }),
         }
     }
@@ -131,6 +142,10 @@ impl RelayState {
             .entries
             .put(subdomain.to_string(), CachedSecrets { valid, stale });
         cache.writes += 1;
+        if cache.recent_writes.len() == RECENT_WRITES_CAPACITY {
+            cache.recent_writes.pop_front();
+        }
+        cache.recent_writes.push_back(subdomain.to_string());
     }
 
     /// Count of [`set_secrets_cache`](Self::set_secrets_cache) calls so far.
@@ -148,9 +163,11 @@ impl RelayState {
     ///
     /// `writes_before_read` is [`secrets_cache_writes`](Self::secrets_cache_writes)
     /// taken before the read began. An existing entry wins over the read. If
-    /// there is no entry and any write landed since then, the read may predate
-    /// that write (whose entry may have been evicted since), so nothing is
-    /// cached and `None` tells the caller to read again (#818).
+    /// there is no entry and this subdomain was written since then, the read
+    /// may predate that write (whose entry may have been evicted since), so
+    /// nothing is cached and `None` tells the caller to read again (#818).
+    /// The same happens if more than `RECENT_WRITES_CAPACITY` writes landed,
+    /// since they can no longer all be checked.
     pub fn seed_secrets_cache(
         &self,
         subdomain: &str,
@@ -165,7 +182,15 @@ impl RelayState {
         if let Some(entry) = cache.entries.get(subdomain) {
             return Some(entry.clone());
         }
-        if cache.writes != writes_before_read {
+        let since = usize::try_from(cache.writes - writes_before_read).unwrap_or(usize::MAX);
+        if since > cache.recent_writes.len()
+            || cache
+                .recent_writes
+                .iter()
+                .rev()
+                .take(since)
+                .any(|s| s == subdomain)
+        {
             return None;
         }
         let entry = CachedSecrets { valid, stale };
@@ -359,5 +384,35 @@ mod tests {
             state.set_valid_secrets_cache(&format!("dev-{i}"), vec![format!("s{i}")]);
         }
         assert_eq!(state.valid_secrets_cache_len(), 100);
+    }
+
+    /// #818: a seed is refused only when THIS subdomain was written during
+    /// the read, or when too many writes landed to tell.
+    #[test]
+    fn seed_is_refused_only_for_own_write_or_overflow() {
+        let state = RelayState::new();
+        let seed = |state: &RelayState, before| {
+            state.seed_secrets_cache("dev", vec!["s".to_string()], Vec::new(), before)
+        };
+
+        let before = state.secrets_cache_writes();
+        for i in 0..RECENT_WRITES_CAPACITY {
+            state.set_valid_secrets_cache(&format!("other-{i}"), Vec::new());
+        }
+        assert!(seed(&state, before).is_some(), "other devices' writes only");
+
+        let state = RelayState::new();
+        let before = state.secrets_cache_writes();
+        state.set_valid_secrets_cache("other", Vec::new());
+        state.set_valid_secrets_cache("dev", Vec::new());
+        state.valid_secrets_cache.lock().unwrap().entries.pop("dev");
+        assert!(seed(&state, before).is_none(), "own write during the read");
+
+        let state = RelayState::new();
+        let before = state.secrets_cache_writes();
+        for i in 0..=RECENT_WRITES_CAPACITY {
+            state.set_valid_secrets_cache(&format!("other-{i}"), Vec::new());
+        }
+        assert!(seed(&state, before).is_none(), "ring overflowed");
     }
 }

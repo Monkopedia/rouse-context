@@ -394,7 +394,7 @@ fn classify(secret: &str, valid: &[String], stale: &[String]) -> SecretCheck {
 }
 
 /// Firestore reads [`check_secret`] makes on a cache miss before giving up
-/// because cache writes keep landing during the read (#818).
+/// because writes for the same device keep landing during the read (#818).
 const SECRET_LOOKUP_ATTEMPTS: usize = 3;
 
 /// Check `integration_secret` against the device's valid secrets (cache
@@ -453,8 +453,8 @@ async fn check_secret(
                 // the last integration was disabled, #810) means NOTHING is
                 // valid -- never "skip validation". Cache it either way so
                 // repeat probes do not hit Firestore. A write that landed
-                // during the read wins; if it may predate one, read again
-                // rather than trust it (#818).
+                // during the read wins; if the read may predate a write for
+                // this device, read again rather than trust it (#818).
                 let Some(cached) = ctx.relay_state.seed_secrets_cache(
                     subdomain,
                     device.valid_secrets,
@@ -474,7 +474,7 @@ async fn check_secret(
         return Ok(check);
     }
     Err(PassthroughError::FirestoreFailed(
-        "secret lookup kept racing cache writes".to_string(),
+        "secret lookup kept racing writes for this device".to_string(),
     ))
 }
 
