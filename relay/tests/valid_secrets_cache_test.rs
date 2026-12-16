@@ -464,3 +464,87 @@ async fn rotate_to_empty_then_resolve_rejects_without_wake() {
         );
     }
 }
+
+/// #818: a cache-miss Firestore lookup that read the pre-rotate record must
+/// not overwrite the set a rotate cached while the lookup was in flight.
+///
+/// The gate pauses the passthrough's `get_device` after it has read the old
+/// record. A rotate-to-empty then commits and caches `[]`. When the lookup
+/// resumes, it must leave the rotate's entry alone.
+#[tokio::test]
+async fn cache_miss_lookup_does_not_overwrite_concurrent_rotate() {
+    let mut device = make_device("unused");
+    device.secret_prefix = None;
+    device.valid_secrets = vec!["brave-health".to_string()];
+    device.integration_secrets =
+        std::collections::HashMap::from([("health".to_string(), "brave-health".to_string())]);
+    let firestore = Arc::new(MockFirestore::new().with_device("cool-penguin", device));
+
+    // Cold cache, as after a relay restart.
+    let relay_state = Arc::new(RelayState::new());
+    let session_registry = Arc::new(SessionRegistry::new());
+    let _frame_rx = setup_device(&relay_state, &session_registry, "cool-penguin");
+
+    let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *firestore.get_device_gate.lock().unwrap() = Some(GetDeviceGate {
+        read: read_tx,
+        release: release_rx,
+    });
+
+    let ctx = make_ctx(
+        relay_state.clone(),
+        session_registry.clone(),
+        firestore.clone(),
+        Arc::new(MockFcm::new()),
+    );
+    let lookup = tokio::spawn(async move {
+        resolve_device_stream(
+            &ctx,
+            "cool-penguin",
+            "brave-health.cool-penguin.rousecontext.com",
+            "brave-health",
+        )
+        .await
+        .map(|_| ())
+    });
+    read_rx
+        .await
+        .expect("passthrough must reach the Firestore lookup");
+
+    // The rotate lands while the lookup holds the pre-rotate record.
+    let app = build_router(make_app_state(
+        firestore,
+        relay_state.clone(),
+        session_registry,
+    ))
+    .layer(axum::Extension(DeviceIdentity {
+        subdomain: "cool-penguin".to_string(),
+    }));
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/rotate-secret")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({ "integrations": [] }).to_string(),
+        ))
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        relay_state.get_valid_secrets_cache("cool-penguin"),
+        Some(Vec::new())
+    );
+
+    release_tx.send(()).unwrap();
+    assert!(
+        matches!(lookup.await.unwrap(), Err(PassthroughError::InvalidSecret)),
+        "the in-flight connection must be checked against the rotated set"
+    );
+
+    assert_eq!(
+        relay_state.get_valid_secrets_cache("cool-penguin"),
+        Some(Vec::new()),
+        "the lookup re-cached the pre-rotate secret set over the rotate's"
+    );
+}

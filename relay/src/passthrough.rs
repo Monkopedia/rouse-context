@@ -446,13 +446,12 @@ async fn check_secret(
             // valid_secrets is authoritative. An empty list (e.g. after
             // the last integration was disabled, #810) means NOTHING is
             // valid -- never "skip validation". Cache it either way so
-            // repeat probes do not hit Firestore.
-            ctx.relay_state.set_secrets_cache(
-                subdomain,
-                device.valid_secrets.clone(),
-                stale.clone(),
-            );
-            classify(integration_secret, &device.valid_secrets, &stale)
+            // repeat probes do not hit Firestore. If a rotate cached a
+            // newer set during the read, check against that instead (#818).
+            let cached = ctx
+                .relay_state
+                .seed_secrets_cache(subdomain, device.valid_secrets, stale);
+            classify(integration_secret, &cached.valid, &cached.stale)
         }
     };
     match check {

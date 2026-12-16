@@ -34,6 +34,18 @@ pub struct MockFirestore {
     pub put_device_attempts: Mutex<u32>,
     /// When set, `delete_pending_cert` fails with a simulated HTTP error.
     pub fail_delete_pending_cert: Mutex<bool>,
+    /// When set, the next `get_device` call takes it: it reads the record,
+    /// signals [`GetDeviceGate::read`], then waits on
+    /// [`GetDeviceGate::release`] before returning that (now possibly
+    /// outdated) record. Lets a test land a write inside a lookup (#818).
+    pub get_device_gate: Mutex<Option<GetDeviceGate>>,
+}
+
+/// See [`MockFirestore::get_device_gate`].
+#[allow(dead_code)]
+pub struct GetDeviceGate {
+    pub read: tokio::sync::oneshot::Sender<()>,
+    pub release: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl Default for MockFirestore {
@@ -53,6 +65,7 @@ impl MockFirestore {
             put_device_failures: Mutex::new(0),
             put_device_attempts: Mutex::new(0),
             fail_delete_pending_cert: Mutex::new(false),
+            get_device_gate: Mutex::new(None),
         }
     }
 
@@ -88,12 +101,19 @@ impl MockFirestore {
 #[async_trait]
 impl FirestoreClient for MockFirestore {
     async fn get_device(&self, subdomain: &str) -> Result<DeviceRecord, FirestoreError> {
-        self.devices
+        let record = self
+            .devices
             .lock()
             .unwrap()
             .get(subdomain)
             .cloned()
-            .ok_or_else(|| FirestoreError::NotFound(subdomain.to_string()))
+            .ok_or_else(|| FirestoreError::NotFound(subdomain.to_string()));
+        let gate = self.get_device_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.read.send(());
+            let _ = gate.release.await;
+        }
+        record
     }
 
     async fn find_device_by_uid(

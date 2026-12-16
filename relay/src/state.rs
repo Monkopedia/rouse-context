@@ -119,6 +119,27 @@ impl RelayState {
         cache.put(subdomain.to_string(), CachedSecrets { valid, stale });
     }
 
+    /// Seed the cache from a Firestore read, unless an entry is already
+    /// there, and return the entry that is now cached.
+    ///
+    /// For the passthrough's cache-miss fallback only. A write endpoint may
+    /// have cached a newer set while the read was in flight; that entry wins
+    /// over the possibly pre-write record the read returned (#818).
+    pub fn seed_secrets_cache(
+        &self,
+        subdomain: &str,
+        valid: Vec<String>,
+        stale: Vec<String>,
+    ) -> CachedSecrets {
+        let mut cache = self
+            .valid_secrets_cache
+            .lock()
+            .expect("valid_secrets_cache mutex poisoned");
+        cache
+            .get_or_insert(subdomain.to_string(), || CachedSecrets { valid, stale })
+            .clone()
+    }
+
     /// Look up the cached secret sets for a device. `None` on a cache miss.
     pub fn get_secrets_cache(&self, subdomain: &str) -> Option<CachedSecrets> {
         let mut cache = self
