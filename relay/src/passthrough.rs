@@ -393,6 +393,10 @@ fn classify(secret: &str, valid: &[String], stale: &[String]) -> SecretCheck {
     }
 }
 
+/// Firestore reads [`check_secret`] makes on a cache miss before giving up
+/// because cache writes keep landing during the read (#818).
+const SECRET_LOOKUP_ATTEMPTS: usize = 3;
+
 /// Check `integration_secret` against the device's valid secrets (cache
 /// first, then Firestore). See [`resolve_device_stream`] for the rules.
 /// `Err` only for lookup failures; a mismatch is `Ok(Invalid | Stale)`.
@@ -421,45 +425,57 @@ async fn check_secret(
     // Cache miss: fall back to Firestore. Populate the cache from the
     // result so subsequent lookups are fast and survive restarts that
     // lost in-memory state.
-    let device = ctx
-        .firestore
-        .get_device(subdomain)
-        .await
-        .map_err(|e| match e {
-            crate::firestore::FirestoreError::NotFound(_) => PassthroughError::DeviceNotFound,
-            other => PassthroughError::FirestoreFailed(other.to_string()),
-        })?;
-    let stale: Vec<String> = device.throttle_exempt_secrets();
+    for _ in 0..SECRET_LOOKUP_ATTEMPTS {
+        let writes_before_read = ctx.relay_state.secrets_cache_writes();
+        let device = ctx
+            .firestore
+            .get_device(subdomain)
+            .await
+            .map_err(|e| match e {
+                crate::firestore::FirestoreError::NotFound(_) => PassthroughError::DeviceNotFound,
+                other => PassthroughError::FirestoreFailed(other.to_string()),
+            })?;
+        let stale: Vec<String> = device.throttle_exempt_secrets();
 
-    let check = match (&device.secret_prefix, device.valid_secrets.is_empty()) {
-        (Some(stored_secret), true) => {
-            // Legacy secret_prefix for devices that never had a
-            // valid_secrets list. Not cached: the cache only models
-            // valid_secrets membership.
-            classify(
-                integration_secret,
-                std::slice::from_ref(stored_secret),
-                &stale,
-            )
+        let check = match (&device.secret_prefix, device.valid_secrets.is_empty()) {
+            (Some(stored_secret), true) => {
+                // Legacy secret_prefix for devices that never had a
+                // valid_secrets list. Not cached: the cache only models
+                // valid_secrets membership.
+                classify(
+                    integration_secret,
+                    std::slice::from_ref(stored_secret),
+                    &stale,
+                )
+            }
+            _ => {
+                // valid_secrets is authoritative. An empty list (e.g. after
+                // the last integration was disabled, #810) means NOTHING is
+                // valid -- never "skip validation". Cache it either way so
+                // repeat probes do not hit Firestore. A write that landed
+                // during the read wins; if it may predate one, read again
+                // rather than trust it (#818).
+                let Some(cached) = ctx.relay_state.seed_secrets_cache(
+                    subdomain,
+                    device.valid_secrets,
+                    stale,
+                    writes_before_read,
+                ) else {
+                    continue;
+                };
+                classify(integration_secret, &cached.valid, &cached.stale)
+            }
+        };
+        match check {
+            SecretCheck::Valid => {}
+            SecretCheck::Stale => info!(subdomain, "Former secret (silent reject)"),
+            SecretCheck::Invalid => info!(subdomain, "Secret mismatch (silent reject)"),
         }
-        _ => {
-            // valid_secrets is authoritative. An empty list (e.g. after
-            // the last integration was disabled, #810) means NOTHING is
-            // valid -- never "skip validation". Cache it either way so
-            // repeat probes do not hit Firestore. If a rotate cached a
-            // newer set during the read, check against that instead (#818).
-            let cached = ctx
-                .relay_state
-                .seed_secrets_cache(subdomain, device.valid_secrets, stale);
-            classify(integration_secret, &cached.valid, &cached.stale)
-        }
-    };
-    match check {
-        SecretCheck::Valid => {}
-        SecretCheck::Stale => info!(subdomain, "Former secret (silent reject)"),
-        SecretCheck::Invalid => info!(subdomain, "Secret mismatch (silent reject)"),
+        return Ok(check);
     }
-    Ok(check)
+    Err(PassthroughError::FirestoreFailed(
+        "secret lookup kept racing cache writes".to_string(),
+    ))
 }
 
 /// Open a stream on the device's mux connection, waking it first if it is

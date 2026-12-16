@@ -466,13 +466,13 @@ async fn rotate_to_empty_then_resolve_rejects_without_wake() {
 }
 
 /// #818: a cache-miss Firestore lookup that read the pre-rotate record must
-/// not overwrite the set a rotate cached while the lookup was in flight.
+/// neither restore the pre-rotate set nor accept a removed secret once the
+/// rotate has returned.
 ///
 /// The gate pauses the passthrough's `get_device` after it has read the old
-/// record. A rotate-to-empty then commits and caches `[]`. When the lookup
-/// resumes, it must leave the rotate's entry alone.
-#[tokio::test]
-async fn cache_miss_lookup_does_not_overwrite_concurrent_rotate() {
+/// record. A rotate-to-empty then commits and caches `[]`. If `evict_rotate`,
+/// another device's write then evicts that entry before the lookup resumes.
+async fn assert_lookup_loses_to_concurrent_rotate(relay_state: RelayState, evict_rotate: bool) {
     let mut device = make_device("unused");
     device.secret_prefix = None;
     device.valid_secrets = vec!["brave-health".to_string()];
@@ -481,7 +481,7 @@ async fn cache_miss_lookup_does_not_overwrite_concurrent_rotate() {
     let firestore = Arc::new(MockFirestore::new().with_device("cool-penguin", device));
 
     // Cold cache, as after a relay restart.
-    let relay_state = Arc::new(RelayState::new());
+    let relay_state = Arc::new(relay_state);
     let session_registry = Arc::new(SessionRegistry::new());
     let _frame_rx = setup_device(&relay_state, &session_registry, "cool-penguin");
 
@@ -535,16 +535,40 @@ async fn cache_miss_lookup_does_not_overwrite_concurrent_rotate() {
         relay_state.get_valid_secrets_cache("cool-penguin"),
         Some(Vec::new())
     );
+    if evict_rotate {
+        relay_state.set_valid_secrets_cache("other-device", vec!["x".to_string()]);
+        assert_eq!(relay_state.get_valid_secrets_cache("cool-penguin"), None);
+    }
 
     release_tx.send(()).unwrap();
+    let result = lookup.await.unwrap();
     assert!(
-        matches!(lookup.await.unwrap(), Err(PassthroughError::InvalidSecret)),
-        "the in-flight connection must be checked against the rotated set"
+        matches!(result, Err(PassthroughError::InvalidSecret)),
+        "the in-flight connection must be checked against the rotated set, got {result:?}"
     );
+    if !evict_rotate {
+        assert_eq!(
+            relay_state.get_valid_secrets_cache("cool-penguin"),
+            Some(Vec::new()),
+            "the lookup re-cached the pre-rotate secret set over the rotate's"
+        );
+    } else {
+        assert_ne!(
+            relay_state.get_valid_secrets_cache("cool-penguin"),
+            Some(vec!["brave-health".to_string()]),
+            "the lookup re-cached the pre-rotate secret set after eviction"
+        );
+    }
+}
 
-    assert_eq!(
-        relay_state.get_valid_secrets_cache("cool-penguin"),
-        Some(Vec::new()),
-        "the lookup re-cached the pre-rotate secret set over the rotate's"
-    );
+#[tokio::test]
+async fn cache_miss_lookup_does_not_overwrite_concurrent_rotate() {
+    assert_lookup_loses_to_concurrent_rotate(RelayState::new(), false).await;
+}
+
+/// The rotate's entry is evicted (capacity 1) before the lookup resumes, so
+/// the cache is empty again when the stale read tries to seed it.
+#[tokio::test]
+async fn cache_miss_lookup_does_not_reseed_after_rotate_is_evicted() {
+    assert_lookup_loses_to_concurrent_rotate(RelayState::with_cache_capacity(1), true).await;
 }
