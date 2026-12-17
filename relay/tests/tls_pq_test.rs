@@ -12,6 +12,8 @@
 //!   exactly as before: valid device certs are accepted and identify the
 //!   subdomain, certs from any other CA are rejected, and cert-less clients
 //!   are still allowed at the TLS layer (the /ws handler enforces the cert);
+//! - the mTLS trust anchor is the in-memory device CA, not whatever happens
+//!   to be in `tls.ca_cert_path` on disk (#887);
 //! - outbound HTTPS clients prefer X25519MLKEM768.
 //!
 //! Deliberately, nothing here installs a process-wide rustls CryptoProvider:
@@ -35,7 +37,9 @@ const BASE_DOMAIN: &str = "rousecontext.com";
 /// Server-side test fixture: a relay TLS config on disk, the CA that signed
 /// its server cert (for clients to trust), and the relay's device CA.
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+    /// Server cert/key paths, with `ca_cert_path` left empty.
+    tls: TlsConfig,
     server_config: Arc<rustls::ServerConfig>,
     server_ca: CertificateDer<'static>,
     device_ca: DeviceCa,
@@ -71,12 +75,14 @@ fn fixture() -> Fixture {
     let tls = TlsConfig {
         cert_path: path_str(dir.path(), "server.pem"),
         key_path: path_str(dir.path(), "server.key"),
-        ca_cert_path: path_str(dir.path(), "device-ca.pem"),
+        ca_cert_path: String::new(),
     };
-    let server_config = build_relay_tls_config(&tls).unwrap();
+    // As in production: the device CA is handed over in memory.
+    let server_config = build_relay_tls_config(&tls, Some(&device_ca)).unwrap();
 
     Fixture {
-        _dir: dir,
+        dir,
+        tls,
         server_config,
         server_ca: CertificateDer::from(ca_cert.der().to_vec()),
         device_ca,
@@ -298,6 +304,68 @@ async fn client_cert_from_foreign_ca_is_rejected() {
         err.starts_with("server: invalid peer certificate"),
         "unexpected error: {err}"
     );
+}
+
+/// A second, unrelated device CA, standing in for a stale or foreign CA file.
+fn other_device_ca(dir: &Path) -> DeviceCa {
+    DeviceCa::load_or_create(&dir.join("other-ca.key"), &dir.join("other-ca.pem")).unwrap()
+}
+
+#[tokio::test]
+async fn in_memory_device_ca_is_trusted_over_stale_ca_cert_path() {
+    // #887: the relay used to copy the device CA into `tls.ca_cert_path` and
+    // have the verifier read that file back. In production the copy failed
+    // (EACCES), so the verifier trusted whatever stale file was there. The
+    // in-memory device CA must be the trust anchor regardless of that file.
+    let fx = fixture();
+    let stale_ca = other_device_ca(fx.dir.path());
+    let tls = TlsConfig {
+        ca_cert_path: path_str(fx.dir.path(), "other-ca.pem"),
+        ..fx.tls.clone()
+    };
+    let server = build_relay_tls_config(&tls, Some(&fx.device_ca)).unwrap();
+
+    let current = client_config(
+        &fx,
+        vec![aws_lc_rs::kx_group::X25519],
+        Some(device_identity(&fx.device_ca, "abc123")),
+    );
+    let view = handshake(server.clone(), current)
+        .await
+        .expect("a cert from the loaded device CA must be accepted");
+    assert_eq!(view.peer_subdomain.as_deref(), Some("abc123"));
+
+    let stale = client_config(
+        &fx,
+        vec![aws_lc_rs::kx_group::X25519],
+        Some(device_identity(&stale_ca, "abc123")),
+    );
+    let err = handshake(server, stale)
+        .await
+        .err()
+        .expect("a cert from the CA in the stale file must not be trusted");
+    assert!(
+        err.starts_with("server: invalid peer certificate"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn ca_cert_path_is_the_trust_anchor_when_no_device_ca_is_loaded() {
+    let fx = fixture();
+    let tls = TlsConfig {
+        ca_cert_path: path_str(fx.dir.path(), "device-ca.pem"),
+        ..fx.tls.clone()
+    };
+    let server = build_relay_tls_config(&tls, None).unwrap();
+    let client = client_config(
+        &fx,
+        vec![aws_lc_rs::kx_group::X25519],
+        Some(device_identity(&fx.device_ca, "def456")),
+    );
+
+    let view = handshake(server, client).await.unwrap();
+    assert_eq!(view.peer_subdomain.as_deref(), Some("def456"));
 }
 
 #[tokio::test]

@@ -195,8 +195,10 @@ impl ServerConfig {
 pub struct TlsConfig {
     pub cert_path: String,
     pub key_path: String,
-    /// Path to the CA certificate used to verify device client certificates (mTLS).
-    /// If empty, client certificate verification is disabled.
+    /// Fallback CA certificate for verifying device client certificates (mTLS),
+    /// read only when the device CA (`[device_ca]`) cannot be loaded. The
+    /// loaded device CA is always the trust anchor otherwise, taken from
+    /// memory.
     pub ca_cert_path: String,
 }
 
