@@ -276,22 +276,20 @@ const RECORD_RENEWAL_ATTEMPTS: u32 = 3;
 const RECORD_RENEWAL_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Write the renewed `cert_expires` and clear `renewal_nudge_sent`, retrying
-/// transient Firestore failures. Each attempt re-reads the record so the
-/// whole-record write does not clobber fields changed during ACME issuance.
+/// transient Firestore failures. Writes only those two fields, so a field
+/// changed concurrently (such as a secret rotate) is never reverted (#943).
 async fn record_renewal(
     firestore: &dyn crate::firestore::FirestoreClient,
     subdomain: &str,
 ) -> Result<(), crate::firestore::FirestoreError> {
+    use crate::firestore::DeviceFieldUpdate;
     let mut attempt = 1;
     loop {
-        let result = async {
-            let mut record = firestore.get_device(subdomain).await?;
-            record.cert_expires = SystemTime::now() + Duration::from_secs(90 * 86400);
-            record.renewal_nudge_sent = None;
-            firestore.put_device(subdomain, &record).await
-        }
-        .await;
-        match result {
+        let updates = [
+            DeviceFieldUpdate::CertExpires(SystemTime::now() + Duration::from_secs(90 * 86400)),
+            DeviceFieldUpdate::RenewalNudgeSent(None),
+        ];
+        match firestore.update_device_fields(subdomain, &updates).await {
             Ok(()) => return Ok(()),
             Err(e) if attempt < RECORD_RENEWAL_ATTEMPTS => {
                 warn!(subdomain, attempt, error = %e, "Renewal record update failed; retrying");

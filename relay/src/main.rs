@@ -930,6 +930,26 @@ impl rouse_relay::firestore::FirestoreClient for InMemoryFirestore {
         Ok(())
     }
 
+    async fn update_device_fields(
+        &self,
+        subdomain: &str,
+        updates: &[rouse_relay::firestore::DeviceFieldUpdate],
+    ) -> Result<(), rouse_relay::firestore::FirestoreError> {
+        if updates.is_empty() {
+            return Err(rouse_relay::firestore::FirestoreError::EmptyUpdate(
+                subdomain.to_string(),
+            ));
+        }
+        let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        let record = devices.get_mut(subdomain).ok_or_else(|| {
+            rouse_relay::firestore::FirestoreError::NotFound(subdomain.to_string())
+        })?;
+        for update in updates {
+            update.apply(record);
+        }
+        Ok(())
+    }
+
     async fn set_device_last_seen(
         &self,
         subdomain: &str,

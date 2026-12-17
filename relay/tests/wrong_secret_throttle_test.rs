@@ -9,7 +9,8 @@ mod test_helpers;
 
 use async_trait::async_trait;
 use rouse_relay::firestore::{
-    DeviceRecord, FirestoreClient, FirestoreError, PendingCert, SubdomainReservation,
+    DeviceFieldUpdate, DeviceRecord, FirestoreClient, FirestoreError, PendingCert,
+    SubdomainReservation,
 };
 use rouse_relay::passthrough::{
     resolve_device_stream_for_client, PassthroughContext, PassthroughError, SessionRegistry,
@@ -321,6 +322,13 @@ impl FirestoreClient for Slow {
     }
     async fn put_device(&self, s: &str, r: &DeviceRecord) -> Result<(), FirestoreError> {
         self.0.put_device(s, r).await
+    }
+    async fn update_device_fields(
+        &self,
+        s: &str,
+        u: &[DeviceFieldUpdate],
+    ) -> Result<(), FirestoreError> {
+        self.0.update_device_fields(s, u).await
     }
     async fn set_device_last_seen(&self, s: &str, t: SystemTime) -> Result<(), FirestoreError> {
         self.0.set_device_last_seen(s, t).await

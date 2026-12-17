@@ -17,7 +17,7 @@
 use crate::acme::AcmeClient;
 use crate::dns::DnsClient;
 use crate::fcm::{renew_payload, FcmClient};
-use crate::firestore::{DeviceRecord, FirestoreClient};
+use crate::firestore::{DeviceFieldUpdate, DeviceRecord, FirestoreClient};
 use crate::push;
 use crate::shutdown::ShutdownController;
 use crate::unifiedpush::UnifiedPushClient;
@@ -181,10 +181,13 @@ pub async fn run_maintenance_once(
                     .await
                     {
                         Ok(()) => {
-                            // Mark the device as nudged so we don't re-send
-                            let mut updated = record.clone();
-                            updated.renewal_nudge_sent = Some(now);
-                            if let Err(e) = firestore.put_device(subdomain, &updated).await {
+                            // Mark the device as nudged so we don't re-send.
+                            // Only this field: `record` is a snapshot from
+                            // before the awaited push, and writing it back
+                            // whole would revert a concurrent rotate (#943).
+                            let nudged = [DeviceFieldUpdate::RenewalNudgeSent(Some(now))];
+                            if let Err(e) = firestore.update_device_fields(subdomain, &nudged).await
+                            {
                                 warn!(subdomain, error = %e, "Failed to update nudge timestamp");
                             }
                             report.nudges_sent += 1;
@@ -430,6 +433,13 @@ mod tests {
             &self,
             _subdomain: &str,
             _record: &DeviceRecord,
+        ) -> Result<(), FirestoreError> {
+            Ok(())
+        }
+        async fn update_device_fields(
+            &self,
+            _subdomain: &str,
+            _updates: &[crate::firestore::DeviceFieldUpdate],
         ) -> Result<(), FirestoreError> {
             Ok(())
         }

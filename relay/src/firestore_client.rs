@@ -4,7 +4,8 @@
 //! the Firestore REST wire format (Value wrappers around every field).
 
 use crate::firestore::{
-    DeviceRecord, FirestoreClient, FirestoreError, PendingCert, SubdomainReservation,
+    DeviceFieldUpdate, DeviceRecord, FirestoreClient, FirestoreError, PendingCert,
+    SubdomainReservation,
 };
 use crate::google_auth::TokenProvider;
 use async_trait::async_trait;
@@ -419,6 +420,24 @@ fn device_record_to_fields(record: &DeviceRecord) -> serde_json::Map<String, ser
     fields
 }
 
+/// The Firestore field name and value [`device_record_to_fields`] uses for
+/// the field `update` sets.
+fn device_field_update_to_field(update: &DeviceFieldUpdate) -> (&'static str, serde_json::Value) {
+    match update {
+        DeviceFieldUpdate::FcmToken(v) => ("fcm_token", string_val(v)),
+        DeviceFieldUpdate::PublicKey(v) => ("public_key", string_val(v)),
+        DeviceFieldUpdate::KeyBinding(v) => ("key_binding", string_val(v.as_wire())),
+        DeviceFieldUpdate::CertExpires(v) => ("cert_expires", timestamp_val(*v)),
+        DeviceFieldUpdate::RenewalNudgeSent(v) => ("renewal_nudge_sent", opt_timestamp_val(v)),
+        DeviceFieldUpdate::PushKind(v) => ("push_kind", string_val(v.as_wire())),
+        DeviceFieldUpdate::PushEndpoint(v) => ("push_endpoint", string_val(v)),
+        DeviceFieldUpdate::ValidSecrets(v) => ("valid_secrets", string_array_val(v)),
+        DeviceFieldUpdate::IntegrationSecrets(v) => ("integration_secrets", string_map_val(v)),
+        DeviceFieldUpdate::RetiredSecrets(v) => ("retired_secrets", string_map_val(v)),
+        DeviceFieldUpdate::StaleSecrets(v) => ("stale_secrets", string_array_val(v)),
+    }
+}
+
 fn device_record_from_fields(
     fields: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<DeviceRecord, FirestoreError> {
@@ -685,6 +704,42 @@ impl FirestoreClient for RealFirestoreClient {
             })
             .await?;
         debug!(subdomain, status = resp.status().as_u16(), "put_device OK");
+        Ok(())
+    }
+
+    async fn update_device_fields(
+        &self,
+        subdomain: &str,
+        updates: &[DeviceFieldUpdate],
+    ) -> Result<(), FirestoreError> {
+        // The update mask names only the updated fields, so a concurrent
+        // write to any other field is never overwritten. The `exists`
+        // precondition stops the PATCH from creating a stub document for a
+        // device deleted in the meantime.
+        if updates.is_empty() {
+            // With no mask, the PATCH would replace the whole document.
+            return Err(FirestoreError::EmptyUpdate(subdomain.to_string()));
+        }
+        let path = format!("devices/{subdomain}");
+        let mut fields = serde_json::Map::new();
+        for update in updates {
+            let (name, value) = device_field_update_to_field(update);
+            fields.insert(name.to_string(), value);
+        }
+        let mut query: Vec<(&str, &str)> = fields
+            .keys()
+            .map(|k| ("updateMask.fieldPaths", k.as_str()))
+            .collect();
+        query.push(("currentDocument.exists", "true"));
+        let body = serde_json::json!({ "fields": fields });
+        self.authenticated_request_with_retry(&path, |url, token| {
+            self.http
+                .patch(url)
+                .query(&query)
+                .bearer_auth(token)
+                .json(&body)
+        })
+        .await?;
         Ok(())
     }
 
@@ -1253,9 +1308,9 @@ mod tests {
         server.abort();
     }
 
-    /// `put_device` writes whole records read earlier (e.g. the `/ws` push
-    /// token update on every connect), so it must leave `last_seen` alone or
-    /// it could revert a concurrent `set_device_last_seen`. Its update mask
+    /// `put_device` writes whole records (e.g. a re-registration), so it
+    /// must leave `last_seen` alone or it could revert a concurrent
+    /// `set_device_last_seen`. Its update mask
     /// names every other field and its body omits `last_seen`.
     #[tokio::test]
     async fn put_device_never_writes_last_seen() {
@@ -1306,6 +1361,124 @@ mod tests {
             masked, written,
             "mask must cover exactly the written fields"
         );
+
+        server.abort();
+    }
+
+    /// Every field update, with a value differing from `sample_device_record`.
+    fn every_field_update() -> Vec<DeviceFieldUpdate> {
+        use crate::firestore::{KeyBinding, PushKind};
+        let at = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let map = std::collections::HashMap::from([("health".to_string(), "x".to_string())]);
+        vec![
+            DeviceFieldUpdate::FcmToken("tok".to_string()),
+            DeviceFieldUpdate::PublicKey("key".to_string()),
+            DeviceFieldUpdate::KeyBinding(KeyBinding::Bound),
+            DeviceFieldUpdate::CertExpires(at),
+            DeviceFieldUpdate::RenewalNudgeSent(Some(at)),
+            DeviceFieldUpdate::PushKind(PushKind::UnifiedPush),
+            DeviceFieldUpdate::PushEndpoint("https://up".to_string()),
+            DeviceFieldUpdate::ValidSecrets(vec!["a-health".to_string()]),
+            DeviceFieldUpdate::IntegrationSecrets(map.clone()),
+            DeviceFieldUpdate::RetiredSecrets(map),
+            DeviceFieldUpdate::StaleSecrets(vec!["b-health".to_string()]),
+        ]
+    }
+
+    /// A field update must write the same Firestore name and value that a
+    /// whole-record write of the updated record would, so the two paths
+    /// never disagree on the stored shape.
+    #[test]
+    fn field_update_matches_whole_record_encoding() {
+        for update in every_field_update() {
+            let mut record = sample_device_record();
+            update.apply(&mut record);
+            let (name, value) = device_field_update_to_field(&update);
+            assert_eq!(
+                device_record_to_fields(&record).get(name),
+                Some(&value),
+                "{update:?}"
+            );
+            assert_ne!(
+                device_record_to_fields(&sample_device_record()).get(name),
+                Some(&value),
+                "{update:?} must change the sample record"
+            );
+        }
+    }
+
+    /// An empty field list must be refused without a request: a PATCH with
+    /// no update mask would replace the whole document with `{}`.
+    #[tokio::test]
+    async fn update_device_fields_refuses_empty_list() {
+        // Nothing listens here; any request would fail as an HTTP error.
+        let client = RealFirestoreClient::with_base_url(
+            "http://127.0.0.1:9".to_string(),
+            Arc::new(StaticToken),
+        );
+        let result = client.update_device_fields("dev", &[]).await;
+        assert!(
+            matches!(result, Err(FirestoreError::EmptyUpdate(ref s)) if s == "dev"),
+            "{result:?}"
+        );
+    }
+
+    /// `update_device_fields` must write only the named fields (an update
+    /// mask), never the whole document, and must not create a missing one.
+    #[tokio::test]
+    async fn update_device_fields_writes_only_those_fields_on_the_wire() {
+        use axum::extract::{RawQuery, State as AxState};
+        use axum::http::StatusCode;
+        use std::sync::Mutex;
+
+        type Seen = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+        async fn patch(
+            AxState(seen): AxState<Seen>,
+            RawQuery(q): RawQuery,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> StatusCode {
+            seen.lock().unwrap().push((q.unwrap_or_default(), body));
+            StatusCode::OK
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route("/devices/{id}", axum::routing::patch(patch))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client =
+            RealFirestoreClient::with_base_url(format!("http://{addr}"), Arc::new(StaticToken));
+        let at = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        client
+            .update_device_fields(
+                "dev",
+                &[
+                    DeviceFieldUpdate::CertExpires(at),
+                    DeviceFieldUpdate::RenewalNudgeSent(None),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let (query, body) = &seen[0];
+        let mut params: Vec<&str> = query.split('&').collect();
+        params.sort_unstable();
+        assert_eq!(
+            params,
+            [
+                "currentDocument.exists=true",
+                "updateMask.fieldPaths=cert_expires",
+                "updateMask.fieldPaths=renewal_nudge_sent",
+            ]
+        );
+        let fields = body["fields"].as_object().unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields["cert_expires"], timestamp_val(at));
+        assert_eq!(fields["renewal_nudge_sent"], opt_timestamp_val(&None));
 
         server.abort();
     }

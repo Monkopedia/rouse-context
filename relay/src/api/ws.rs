@@ -440,26 +440,23 @@ fn parse_push_update(msg: &ControlMessage) -> Option<(crate::firestore::PushKind
     }
 }
 
-/// Apply a parsed push update to a device record. Sets `push_kind` and the
+/// The device-record fields a parsed push update writes: `push_kind` and the
 /// matching target field, clearing the opposite so routing has a clean
 /// discriminator.
-fn apply_push_update(
-    record: &mut crate::firestore::DeviceRecord,
+fn push_update_fields(
     push_kind: crate::firestore::PushKind,
     value: String,
-) {
-    use crate::firestore::PushKind;
-    record.push_kind = push_kind;
-    match push_kind {
-        PushKind::Fcm => {
-            record.fcm_token = value;
-            record.push_endpoint = String::new();
-        }
-        PushKind::UnifiedPush => {
-            record.push_endpoint = value;
-            record.fcm_token = String::new();
-        }
-    }
+) -> [crate::firestore::DeviceFieldUpdate; 3] {
+    use crate::firestore::{DeviceFieldUpdate, PushKind};
+    let (fcm_token, push_endpoint) = match push_kind {
+        PushKind::Fcm => (value, String::new()),
+        PushKind::UnifiedPush => (String::new(), value),
+    };
+    [
+        DeviceFieldUpdate::PushKind(push_kind),
+        DeviceFieldUpdate::FcmToken(fcm_token),
+        DeviceFieldUpdate::PushEndpoint(push_endpoint),
+    ]
 }
 
 /// Handle a text WebSocket message as a control-plane command.
@@ -497,25 +494,22 @@ async fn handle_control_message(
         }
     };
 
-    match firestore.get_device(subdomain).await {
-        Ok(mut record) => {
-            apply_push_update(&mut record, push_kind, value);
-            if let Err(e) = firestore.put_device(subdomain, &record).await {
-                error!(subdomain = %subdomain, error = %e, "Failed to update push target");
-            } else {
-                info!(
-                    subdomain = %subdomain,
-                    push_kind = push_kind.as_wire(),
-                    "Push target updated from device control message"
-                );
-            }
+    // Only the push fields: a read-modify-write of the whole record would
+    // revert anything changed concurrently, such as a secret rotate (#943).
+    let updates = push_update_fields(push_kind, value);
+    match firestore.update_device_fields(subdomain, &updates).await {
+        Ok(()) => {
+            info!(
+                subdomain = %subdomain,
+                push_kind = push_kind.as_wire(),
+                "Push target updated from device control message"
+            );
+        }
+        Err(crate::firestore::FirestoreError::NotFound(_)) => {
+            warn!(subdomain = %subdomain, "No Firestore record to update push target on");
         }
         Err(e) => {
-            warn!(
-                subdomain = %subdomain,
-                error = %e,
-                "No Firestore record to update push target on"
-            );
+            error!(subdomain = %subdomain, error = %e, "Failed to update push target");
         }
     }
 }
@@ -687,11 +681,9 @@ mod tests {
             retired_secrets: std::collections::HashMap::new(),
             stale_secrets: Vec::new(),
         };
-        apply_push_update(
-            &mut record,
-            PushKind::UnifiedPush,
-            "https://ntfy.sh/x".to_string(),
-        );
+        for update in push_update_fields(PushKind::UnifiedPush, "https://ntfy.sh/x".to_string()) {
+            update.apply(&mut record);
+        }
         assert_eq!(record.push_kind, PushKind::UnifiedPush);
         assert_eq!(record.push_endpoint, "https://ntfy.sh/x");
         assert!(record.fcm_token.is_empty());
@@ -768,6 +760,13 @@ mod tests {
             &self,
             _s: &str,
             _r: &crate::firestore::DeviceRecord,
+        ) -> Result<(), crate::firestore::FirestoreError> {
+            Ok(())
+        }
+        async fn update_device_fields(
+            &self,
+            _s: &str,
+            _u: &[crate::firestore::DeviceFieldUpdate],
         ) -> Result<(), crate::firestore::FirestoreError> {
             Ok(())
         }

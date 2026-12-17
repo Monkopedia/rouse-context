@@ -12,7 +12,8 @@ use rouse_relay::fcm::{FcmClient, FcmData, FcmError};
 use rouse_relay::firebase_auth::{FirebaseAuth, FirebaseAuthError, FirebaseClaims};
 #[allow(unused_imports)]
 use rouse_relay::firestore::{
-    DeviceRecord, FirestoreClient, FirestoreError, PendingCert, SubdomainReservation,
+    DeviceFieldUpdate, DeviceRecord, FirestoreClient, FirestoreError, PendingCert,
+    SubdomainReservation,
 };
 #[allow(unused_imports)]
 use std::collections::HashMap;
@@ -27,11 +28,12 @@ pub struct MockFirestore {
     pub reservations: Mutex<HashMap<String, SubdomainReservation>>,
     /// Every `set_device_last_seen` call, in order, as (subdomain, time).
     pub last_seen_writes: Mutex<Vec<(String, std::time::SystemTime)>>,
-    /// Number of upcoming `put_device` calls that fail with a simulated
-    /// HTTP error before writes succeed again (`u32::MAX` = fail forever).
-    pub put_device_failures: Mutex<u32>,
-    /// Total `put_device` calls, failed ones included.
-    pub put_device_attempts: Mutex<u32>,
+    /// Number of upcoming device-record writes (`put_device` or
+    /// `update_device_fields`) that fail with a simulated HTTP error before
+    /// writes succeed again (`u32::MAX` = fail forever).
+    pub device_write_failures: Mutex<u32>,
+    /// Total device-record writes, failed ones included.
+    pub device_write_attempts: Mutex<u32>,
     /// Total `get_device` calls.
     pub get_device_calls: Mutex<u32>,
     /// When set, `delete_pending_cert` fails with a simulated HTTP error.
@@ -41,6 +43,12 @@ pub struct MockFirestore {
     /// [`GetDeviceGate::release`] before returning that (now possibly
     /// outdated) record. Lets a test land a write inside a lookup (#818).
     pub get_device_gate: Mutex<Option<GetDeviceGate>>,
+    /// When set, the next device-record write (`put_device` or
+    /// `update_device_fields`) takes it: it signals [`GetDeviceGate::read`]
+    /// and waits on [`GetDeviceGate::release`] before applying the write it
+    /// was called with. Lets a test land a write between a handler's read and
+    /// its write (#943).
+    pub device_write_gate: Mutex<Option<GetDeviceGate>>,
 }
 
 /// See [`MockFirestore::get_device_gate`].
@@ -64,17 +72,57 @@ impl MockFirestore {
             pending_certs: Mutex::new(HashMap::new()),
             reservations: Mutex::new(HashMap::new()),
             last_seen_writes: Mutex::new(Vec::new()),
-            put_device_failures: Mutex::new(0),
-            put_device_attempts: Mutex::new(0),
+            device_write_failures: Mutex::new(0),
+            device_write_attempts: Mutex::new(0),
             get_device_calls: Mutex::new(0),
             fail_delete_pending_cert: Mutex::new(false),
             get_device_gate: Mutex::new(None),
+            device_write_gate: Mutex::new(None),
         }
     }
 
-    /// Make the next `n` `put_device` calls fail (`u32::MAX` = always fail).
-    pub fn with_put_device_failures(self, n: u32) -> Self {
-        *self.put_device_failures.lock().unwrap() = n;
+    /// Arm [`Self::device_write_gate`]. Returns the receiver that fires when
+    /// the gated write is reached, and the sender that lets it proceed.
+    pub fn arm_device_write_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.device_write_gate.lock().unwrap() = Some(GetDeviceGate {
+            read: read_tx,
+            release: release_rx,
+        });
+        (read_rx, release_tx)
+    }
+
+    /// Count a device-record write, failing it if failures are injected.
+    fn count_device_write(&self) -> Result<(), FirestoreError> {
+        *self.device_write_attempts.lock().unwrap() += 1;
+        let mut failures = self.device_write_failures.lock().unwrap();
+        if *failures > 0 {
+            if *failures != u32::MAX {
+                *failures -= 1;
+            }
+            return Err(FirestoreError::Http("simulated 503".to_string()));
+        }
+        Ok(())
+    }
+
+    /// Wait at [`Self::device_write_gate`] if it is armed.
+    async fn pass_device_write_gate(&self) {
+        let gate = self.device_write_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.read.send(());
+            let _ = gate.release.await;
+        }
+    }
+
+    /// Make the next `n` device-record writes fail (`u32::MAX` = always fail).
+    pub fn with_device_write_failures(self, n: u32) -> Self {
+        *self.device_write_failures.lock().unwrap() = n;
         self
     }
 
@@ -166,21 +214,33 @@ impl FirestoreClient for MockFirestore {
         subdomain: &str,
         record: &DeviceRecord,
     ) -> Result<(), FirestoreError> {
-        *self.put_device_attempts.lock().unwrap() += 1;
-        {
-            let mut failures = self.put_device_failures.lock().unwrap();
-            if *failures > 0 {
-                if *failures != u32::MAX {
-                    *failures -= 1;
-                }
-                return Err(FirestoreError::Http("simulated 503".to_string()));
-            }
-        }
+        self.count_device_write()?;
+        self.pass_device_write_gate().await;
         // Like the real client, a whole-record write leaves `last_seen` as stored.
         let mut devices = self.devices.lock().unwrap();
         let mut record = record.clone();
         record.last_seen = devices.get(subdomain).and_then(|r| r.last_seen);
         devices.insert(subdomain.to_string(), record);
+        Ok(())
+    }
+
+    async fn update_device_fields(
+        &self,
+        subdomain: &str,
+        updates: &[DeviceFieldUpdate],
+    ) -> Result<(), FirestoreError> {
+        if updates.is_empty() {
+            return Err(FirestoreError::EmptyUpdate(subdomain.to_string()));
+        }
+        self.count_device_write()?;
+        self.pass_device_write_gate().await;
+        let mut devices = self.devices.lock().unwrap();
+        let record = devices
+            .get_mut(subdomain)
+            .ok_or_else(|| FirestoreError::NotFound(subdomain.to_string()))?;
+        for update in updates {
+            update.apply(record);
+        }
         Ok(())
     }
 

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::api::{ApiError, ApiErrorResponse, AppState, ClientIp};
-use crate::firestore::{DeviceRecord, FirestoreError, KeyBinding, PushKind};
+use crate::firestore::{DeviceFieldUpdate, DeviceRecord, FirestoreError, KeyBinding, PushKind};
 use crate::unifiedpush::validate_push_endpoint;
 use crate::words::adjectives;
 
@@ -759,7 +759,6 @@ pub async fn handle_register_certs(
     // signature: round 2 is the step that binds the key for the first time.
     // Any other record — including a bound one with no stored key — needs the
     // signature, and fails verification if there is no key to check it with.
-    let mut record = record;
     if !record.awaits_first_key() {
         let sig_b64 = match req.signature.as_deref() {
             Some(s) if !s.is_empty() => s,
@@ -818,12 +817,19 @@ pub async fn handle_register_certs(
         }
     };
 
-    // 8. Update device record with public key and cert expiry
-    record.public_key = public_key_b64;
-    record.key_binding = KeyBinding::Bound;
-    record.cert_expires = SystemTime::now() + Duration::from_secs(90 * 86400);
-
-    if let Err(e) = state.firestore.put_device(&subdomain, &record).await {
+    // 8. Update device record with public key and cert expiry. Only these
+    //    fields: the record was read before ACME issuance, and writing it back
+    //    whole would revert a rotate that landed meanwhile (#943).
+    let updates = [
+        DeviceFieldUpdate::PublicKey(public_key_b64),
+        DeviceFieldUpdate::KeyBinding(KeyBinding::Bound),
+        DeviceFieldUpdate::CertExpires(SystemTime::now() + Duration::from_secs(90 * 86400)),
+    ];
+    if let Err(e) = state
+        .firestore
+        .update_device_fields(&subdomain, &updates)
+        .await
+    {
         return ApiError::internal(format!("Firestore write failed: {e}")).into_response();
     }
 
