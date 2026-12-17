@@ -114,20 +114,21 @@ async fn renew(state: &Arc<AppState>, key: &SigningKey) -> u16 {
 }
 
 /// The secret-bearing fields of a record, for comparing whole secret state.
-fn secrets_of(
-    r: &DeviceRecord,
-) -> (
-    Vec<String>,
-    HashMap<String, String>,
-    HashMap<String, String>,
-    Vec<String>,
-) {
-    (
-        r.valid_secrets.clone(),
-        r.integration_secrets.clone(),
-        r.retired_secrets.clone(),
-        r.stale_secrets.clone(),
-    )
+#[derive(Debug, PartialEq)]
+struct Secrets {
+    valid: Vec<String>,
+    integration: HashMap<String, String>,
+    retired: HashMap<String, String>,
+    stale: Vec<String>,
+}
+
+fn secrets_of(r: &DeviceRecord) -> Secrets {
+    Secrets {
+        valid: r.valid_secrets.clone(),
+        integration: r.integration_secrets.clone(),
+        retired: r.retired_secrets.clone(),
+        stale: r.stale_secrets.clone(),
+    }
 }
 
 /// The maintenance renewal nudge reads the record (via `list_devices`),

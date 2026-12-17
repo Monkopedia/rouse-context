@@ -81,7 +81,6 @@ impl MockFirestore {
         }
     }
 
-    /// Make the next `n` device-record writes fail (`u32::MAX` = always fail).
     /// Arm [`Self::device_write_gate`]. Returns the receiver that fires when
     /// the gated write is reached, and the sender that lets it proceed.
     pub fn arm_device_write_gate(
@@ -121,6 +120,7 @@ impl MockFirestore {
         }
     }
 
+    /// Make the next `n` device-record writes fail (`u32::MAX` = always fail).
     pub fn with_device_write_failures(self, n: u32) -> Self {
         *self.device_write_failures.lock().unwrap() = n;
         self
@@ -229,6 +229,9 @@ impl FirestoreClient for MockFirestore {
         subdomain: &str,
         updates: &[DeviceFieldUpdate],
     ) -> Result<(), FirestoreError> {
+        if updates.is_empty() {
+            return Err(FirestoreError::EmptyUpdate(subdomain.to_string()));
+        }
         self.count_device_write()?;
         self.pass_device_write_gate().await;
         let mut devices = self.devices.lock().unwrap();

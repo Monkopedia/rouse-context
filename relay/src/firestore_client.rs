@@ -716,6 +716,10 @@ impl FirestoreClient for RealFirestoreClient {
         // write to any other field is never overwritten. The `exists`
         // precondition stops the PATCH from creating a stub document for a
         // device deleted in the meantime.
+        if updates.is_empty() {
+            // With no mask, the PATCH would replace the whole document.
+            return Err(FirestoreError::EmptyUpdate(subdomain.to_string()));
+        }
         let path = format!("devices/{subdomain}");
         let mut fields = serde_json::Map::new();
         for update in updates {
@@ -1401,6 +1405,22 @@ mod tests {
                 "{update:?} must change the sample record"
             );
         }
+    }
+
+    /// An empty field list must be refused without a request: a PATCH with
+    /// no update mask would replace the whole document with `{}`.
+    #[tokio::test]
+    async fn update_device_fields_refuses_empty_list() {
+        // Nothing listens here; any request would fail as an HTTP error.
+        let client = RealFirestoreClient::with_base_url(
+            "http://127.0.0.1:9".to_string(),
+            Arc::new(StaticToken),
+        );
+        let result = client.update_device_fields("dev", &[]).await;
+        assert!(
+            matches!(result, Err(FirestoreError::EmptyUpdate(ref s)) if s == "dev"),
+            "{result:?}"
+        );
     }
 
     /// `update_device_fields` must write only the named fields (an update

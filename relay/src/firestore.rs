@@ -21,6 +21,11 @@ pub enum FirestoreError {
     /// [`FirestoreClient::create_device`]; the existing document is untouched.
     #[error("document already exists: {0}")]
     AlreadyExists(String),
+    /// [`FirestoreClient::update_device_fields`] was given no fields. Never
+    /// sent: a PATCH with an empty update mask would replace the whole
+    /// document with an empty one.
+    #[error("no fields to update: {0}")]
+    EmptyUpdate(String),
 }
 
 /// Which push transport the relay uses to wake a device.
@@ -364,7 +369,8 @@ pub trait FirestoreClient: Send + Sync {
 
     /// Write only the given fields of an existing device record, leaving
     /// every other field as stored. Never creates a record: a missing device
-    /// yields [`FirestoreError::NotFound`].
+    /// yields [`FirestoreError::NotFound`]. An empty `updates` writes nothing
+    /// and yields [`FirestoreError::EmptyUpdate`].
     ///
     /// Use this, not [`Self::put_device`], to change some fields of a record
     /// read earlier: a whole-record write would revert any field another
