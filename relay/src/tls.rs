@@ -4,7 +4,8 @@
 //! device WebSocket connections). Device-to-MCP-client connections are pure
 //! TLS passthrough -- the relay never terminates TLS for that traffic.
 //!
-//! When a CA cert is configured, the relay accepts and verifies client
+//! When the device CA is loaded (or, failing that, `tls.ca_cert_path` is
+//! set), the relay accepts and verifies client
 //! certificates (mTLS) but does not require them at the TLS level. This
 //! allows unauthenticated endpoints (/status, /register, etc.) to work
 //! without a client cert, while the /ws handler enforces the cert requirement.
@@ -12,6 +13,7 @@
 //! Common Name (CN) or Subject Alternative Name (SAN).
 
 use crate::config::TlsConfig;
+use crate::device_ca::DeviceCa;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use std::io;
@@ -57,12 +59,18 @@ pub fn negotiated_kx_group_name(conn: &rustls::ServerConnection) -> String {
 
 /// Build a rustls `ServerConfig` for the relay API endpoint.
 ///
-/// If `ca_cert_path` is set in the config, client certificate verification
-/// is enabled (mTLS). Otherwise, no client auth is required.
+/// Client certificate verification (mTLS) trusts `device_ca`, the CA the
+/// relay issues device client certs from, taken from memory. Only when no
+/// device CA is loaded does it fall back to the PEM file at
+/// `config.ca_cert_path`. With neither, no client auth is offered.
 ///
 /// # Errors
-/// Returns an error if the certificate or key files cannot be loaded.
-pub fn build_relay_tls_config(config: &TlsConfig) -> io::Result<Arc<rustls::ServerConfig>> {
+/// Returns an error if the certificate, key or fallback CA file cannot be
+/// loaded.
+pub fn build_relay_tls_config(
+    config: &TlsConfig,
+    device_ca: Option<&DeviceCa>,
+) -> io::Result<Arc<rustls::ServerConfig>> {
     let certs = load_cert_chain(&config.cert_path)?;
     let key = load_private_key(&config.key_path)?;
 
@@ -70,8 +78,13 @@ pub fn build_relay_tls_config(config: &TlsConfig) -> io::Result<Arc<rustls::Serv
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::other(format!("TLS protocol versions: {e}")))?;
 
-    let tls_config = if !config.ca_cert_path.is_empty() {
-        let ca_certs = load_ca_certs(&config.ca_cert_path)?;
+    let ca_certs = match device_ca {
+        Some(ca) => Some(parse_ca_certs(ca.ca_cert_pem().as_bytes())?),
+        None if !config.ca_cert_path.is_empty() => Some(load_ca_certs(&config.ca_cert_path)?),
+        None => None,
+    };
+
+    let tls_config = if let Some(ca_certs) = ca_certs {
         let mut root_store = rustls::RootCertStore::empty();
         for ca in ca_certs {
             root_store.add(ca).map_err(|e| {
@@ -141,7 +154,12 @@ fn load_ca_certs(path: &str) -> io::Result<Vec<CertificateDer<'static>>> {
             format!("failed to read CA cert at {path}: {e}"),
         )
     })?;
-    rustls_pemfile::certs(&mut pem.as_slice())
+    parse_ca_certs(&pem)
+}
+
+/// Parse CA certificates from PEM bytes.
+fn parse_ca_certs(mut pem: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> {
+    rustls_pemfile::certs(&mut pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad CA cert PEM: {e}")))
 }
@@ -419,7 +437,7 @@ mod tests {
             ca_cert_path: String::new(),
         };
 
-        let _server_cfg = build_relay_tls_config(&cfg).unwrap();
+        let _server_cfg = build_relay_tls_config(&cfg, None).unwrap();
     }
 
     #[test]
@@ -438,7 +456,7 @@ mod tests {
             ca_cert_path: ca.to_string_lossy().into_owned(),
         };
 
-        let _server_cfg = build_relay_tls_config(&cfg).unwrap();
+        let _server_cfg = build_relay_tls_config(&cfg, None).unwrap();
     }
 
     #[test]
@@ -454,7 +472,7 @@ mod tests {
             ca_cert_path: String::new(),
         };
 
-        let err = build_relay_tls_config(&cfg).unwrap_err();
+        let err = build_relay_tls_config(&cfg, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
@@ -471,7 +489,7 @@ mod tests {
             ca_cert_path: String::new(),
         };
 
-        let err = build_relay_tls_config(&cfg).unwrap_err();
+        let err = build_relay_tls_config(&cfg, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
@@ -489,7 +507,7 @@ mod tests {
             ca_cert_path: dir.path().join("missing-ca.pem").to_string_lossy().into(),
         };
 
-        let err = build_relay_tls_config(&cfg).unwrap_err();
+        let err = build_relay_tls_config(&cfg, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
@@ -509,7 +527,7 @@ mod tests {
             ca_cert_path: ca.to_string_lossy().into_owned(),
         };
 
-        let err = build_relay_tls_config(&cfg).unwrap_err();
+        let err = build_relay_tls_config(&cfg, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("bad CA cert PEM"));
     }
@@ -532,7 +550,7 @@ mod tests {
             ca_cert_path: ca.to_string_lossy().into_owned(),
         };
 
-        let err = build_relay_tls_config(&cfg).unwrap_err();
+        let err = build_relay_tls_config(&cfg, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("failed to build client verifier"));
     }
@@ -555,7 +573,7 @@ mod tests {
             ca_cert_path: String::new(),
         };
 
-        let err = build_relay_tls_config(&cfg).unwrap_err();
+        let err = build_relay_tls_config(&cfg, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("TLS config"));
     }

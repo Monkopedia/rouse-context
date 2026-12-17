@@ -48,7 +48,7 @@ No separate API port. One port, two behaviors.
 
 - Relay's own cert for `relay.rousecontext.com`: manually provisioned via certbot, deployed from GitHub Secrets alongside the binary. Referenced in `relay.toml` (`tls.cert_path`, `tls.key_path`). Renewed via GitHub Actions scheduled workflow (weekly certbot run).
 - Client cert: **optional** at TLS level (`rustls` `WebPkiClientVerifier` with `allow_unauthenticated()`). Individual endpoints enforce client cert requirements.
-- Client cert trust anchors: the **relay's private device CA** (the same CA that issues the `client_cert` returned from `/register/certs` and `/renew`). Loaded from `tls.ca_cert_path` in `relay.toml` at startup, not embedded in the binary. Public CAs (GTS, Let's Encrypt, ...) are not involved in mTLS — they only issue the device-facing `server_cert`.
+- Client cert trust anchors: the **relay's private device CA** (the same CA that issues the `client_cert` returned from `/register/certs` and `/renew`). Taken in memory from the device CA the relay loads at startup (`[device_ca]` in `relay.toml`), not embedded in the binary. `tls.ca_cert_path` is read only as a fallback when the device CA cannot be loaded. Public CAs (GTS, Let's Encrypt, ...) are not involved in mTLS — they only issue the device-facing `server_cert`.
 
 ### Client Passthrough (SNI = device subdomain)
 

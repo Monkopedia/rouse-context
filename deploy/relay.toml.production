@@ -8,6 +8,8 @@ relay_hostname = "relay.rousecontext.com"
 [tls]
 cert_path = "/etc/rouse-relay/tls/relay.pem"
 key_path = "/etc/rouse-relay/tls/relay-key.pem"
+# Fallback mTLS trust anchor, read only if the device CA fails to load.
+# The verifier normally trusts the loaded device CA directly (#887).
 ca_cert_path = "/etc/rouse-relay/tls/ca.pem"
 
 [firebase]

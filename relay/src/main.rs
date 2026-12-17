@@ -95,24 +95,7 @@ async fn main() {
         let key_path = std::path::PathBuf::from(&ca_cfg.ca_key_path);
         let cert_path = std::path::PathBuf::from(&ca_cfg.ca_cert_path);
         match rouse_relay::device_ca::DeviceCa::load_or_create(&key_path, &cert_path) {
-            Ok(ca) => {
-                // Write the CA cert to the TLS ca_cert_path so the mTLS verifier trusts it.
-                // If TLS is configured with a ca_cert_path, overwrite it with our device CA cert.
-                if !config.tls.ca_cert_path.is_empty() {
-                    if let Err(e) = std::fs::write(&config.tls.ca_cert_path, ca.ca_cert_pem()) {
-                        warn!(
-                            path = %config.tls.ca_cert_path,
-                            "Failed to write device CA cert for mTLS verifier: {e}"
-                        );
-                    } else {
-                        info!(
-                            path = %config.tls.ca_cert_path,
-                            "Wrote device CA cert for mTLS verifier"
-                        );
-                    }
-                }
-                Some(ca)
-            }
+            Ok(ca) => Some(ca),
             Err(e) => {
                 warn!("Failed to load/create device CA: {e}, client cert issuance will be unavailable");
                 None
@@ -122,7 +105,7 @@ async fn main() {
 
     // Build TLS config for relay API (with optional mTLS)
     let tls_config = if !config.tls.cert_path.is_empty() {
-        match build_relay_tls_config(&config.tls) {
+        match build_relay_tls_config(&config.tls, device_ca.as_ref()) {
             Ok(cfg) => Some(cfg),
             Err(e) => {
                 error!("Failed to build TLS config: {e}");
