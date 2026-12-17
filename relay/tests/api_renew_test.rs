@@ -718,7 +718,7 @@ async fn renew_fails_when_device_record_write_keeps_failing() {
     let firestore = Arc::new(
         MockFirestore::new()
             .with_device("brave-falcon", record)
-            .with_put_device_failures(u32::MAX),
+            .with_device_write_failures(u32::MAX),
     );
     let acme = MockAcme::new("renewed-cert");
     let auth = MockFirebaseAuth::new().with_token("valid-token", "uid-456");
@@ -731,7 +731,7 @@ async fn renew_fails_when_device_record_write_keeps_failing() {
         "renew must not return success when the record write fails, got {status}"
     );
     assert!(
-        *firestore.put_device_attempts.lock().unwrap() > 1,
+        *firestore.device_write_attempts.lock().unwrap() > 1,
         "a transient write failure should be retried before giving up"
     );
     let devices = firestore.devices.lock().unwrap();
@@ -749,7 +749,7 @@ async fn renew_retries_transient_device_record_write_failure() {
     let firestore = Arc::new(
         MockFirestore::new()
             .with_device("brave-falcon", record)
-            .with_put_device_failures(1),
+            .with_device_write_failures(1),
     );
     let acme = MockAcme::new("renewed-cert");
     let auth = MockFirebaseAuth::new().with_token("valid-token", "uid-456");
@@ -758,7 +758,7 @@ async fn renew_retries_transient_device_record_write_failure() {
     let status = send_renew(app, &signing_key).await;
 
     assert_eq!(status, 200);
-    assert_eq!(*firestore.put_device_attempts.lock().unwrap(), 2);
+    assert_eq!(*firestore.device_write_attempts.lock().unwrap(), 2);
     let devices = firestore.devices.lock().unwrap();
     let stored = devices.get("brave-falcon").unwrap();
     assert!(stored.renewal_nudge_sent.is_none());

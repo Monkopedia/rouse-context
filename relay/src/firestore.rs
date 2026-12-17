@@ -198,6 +198,46 @@ pub struct DeviceRecord {
     pub stale_secrets: Vec<String>,
 }
 
+/// One field of a [`DeviceRecord`] with its new value, for
+/// [`FirestoreClient::update_device_fields`].
+///
+/// A writer that changes only some fields names just those, so a field
+/// another request changed since this writer read the record is left as
+/// stored rather than reverted to the writer's snapshot (#943).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeviceFieldUpdate {
+    FcmToken(String),
+    PublicKey(String),
+    KeyBinding(KeyBinding),
+    CertExpires(SystemTime),
+    RenewalNudgeSent(Option<SystemTime>),
+    PushKind(PushKind),
+    PushEndpoint(String),
+    ValidSecrets(Vec<String>),
+    IntegrationSecrets(HashMap<String, String>),
+    RetiredSecrets(HashMap<String, String>),
+    StaleSecrets(Vec<String>),
+}
+
+impl DeviceFieldUpdate {
+    /// Set this field of `record` to the update's value.
+    pub fn apply(&self, record: &mut DeviceRecord) {
+        match self {
+            Self::FcmToken(v) => record.fcm_token.clone_from(v),
+            Self::PublicKey(v) => record.public_key.clone_from(v),
+            Self::KeyBinding(v) => record.key_binding = *v,
+            Self::CertExpires(v) => record.cert_expires = *v,
+            Self::RenewalNudgeSent(v) => record.renewal_nudge_sent = *v,
+            Self::PushKind(v) => record.push_kind = *v,
+            Self::PushEndpoint(v) => record.push_endpoint.clone_from(v),
+            Self::ValidSecrets(v) => record.valid_secrets.clone_from(v),
+            Self::IntegrationSecrets(v) => record.integration_secrets.clone_from(v),
+            Self::RetiredSecrets(v) => record.retired_secrets.clone_from(v),
+            Self::StaleSecrets(v) => record.stale_secrets.clone_from(v),
+        }
+    }
+}
+
 /// Cap on [`DeviceRecord::stale_secrets`] per device. Secrets are short
 /// (adjective + integration id, well under 64 bytes), so a full list is about
 /// 1-2 KiB per device including `String` overhead; across the 10,000-entry
@@ -320,6 +360,19 @@ pub trait FirestoreClient: Send + Sync {
         &self,
         subdomain: &str,
         record: &DeviceRecord,
+    ) -> Result<(), FirestoreError>;
+
+    /// Write only the given fields of an existing device record, leaving
+    /// every other field as stored. Never creates a record: a missing device
+    /// yields [`FirestoreError::NotFound`].
+    ///
+    /// Use this, not [`Self::put_device`], to change some fields of a record
+    /// read earlier: a whole-record write would revert any field another
+    /// request changed in between, such as a concurrent secret rotate (#943).
+    async fn update_device_fields(
+        &self,
+        subdomain: &str,
+        updates: &[DeviceFieldUpdate],
     ) -> Result<(), FirestoreError>;
 
     /// Set only the `last_seen` field of an existing device record, leaving

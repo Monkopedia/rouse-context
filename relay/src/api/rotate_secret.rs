@@ -54,6 +54,7 @@ use tracing::info;
 use crate::api::register::generate_one_secret;
 use crate::api::ws::DeviceIdentity;
 use crate::api::{ApiError, AppState};
+use crate::firestore::DeviceFieldUpdate;
 
 #[derive(Debug, Deserialize)]
 pub struct RotateSecretRequest {
@@ -203,8 +204,20 @@ pub async fn handle_rotate_secret(
         &valid_secrets,
     );
 
-    // Update Firestore
-    if let Err(e) = state.firestore.put_device(&subdomain, &record).await {
+    // Update Firestore. Only the secret fields: a whole-record write would
+    // revert anything changed since the read above, such as a concurrent
+    // renewal's expiry (#943).
+    let updates = [
+        DeviceFieldUpdate::ValidSecrets(record.valid_secrets.clone()),
+        DeviceFieldUpdate::IntegrationSecrets(record.integration_secrets.clone()),
+        DeviceFieldUpdate::RetiredSecrets(record.retired_secrets.clone()),
+        DeviceFieldUpdate::StaleSecrets(record.stale_secrets.clone()),
+    ];
+    if let Err(e) = state
+        .firestore
+        .update_device_fields(&subdomain, &updates)
+        .await
+    {
         return ApiError::internal(format!("Firestore write failed: {e}")).into_response();
     }
 
