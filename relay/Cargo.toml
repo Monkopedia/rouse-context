@@ -59,5 +59,8 @@ regex = "1"
 
 [dev-dependencies]
 tempfile = "3"
+# Captures tracing output in tests (#947). no-env-filter: also capture events
+# from the rouse_relay lib when asserting from integration tests.
+tracing-test = { version = "0.2", features = ["no-env-filter"] }
 axum-test = "16"
 tower = { version = "0.5", features = ["util"] }

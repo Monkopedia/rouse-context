@@ -1,6 +1,7 @@
 pub mod acme;
 pub mod api;
 pub mod caa_check;
+pub mod client_cert_log;
 pub mod cloudflare_dns;
 pub mod config;
 pub mod crash;

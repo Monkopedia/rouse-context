@@ -1,27 +1,38 @@
-# Production relay configuration
-# Secrets are in /etc/rouse-relay/env as environment variables
+# REFERENCE ONLY: a copy of the production relay config, kept in sync with
+# /etc/rouse-relay/relay.toml on the box by hand.
+#
+# relay-deploy.yml does NOT ship this file; it ships only the binary, unit,
+# env file and secrets. Only the legacy deploy/deploy.sh copies it, and it
+# would overwrite the box's config, so don't run that against production.
+#
+# Secrets are in /etc/rouse-relay/env as environment variables. zone_id is
+# a placeholder here: the relay reads it from this file (or RELAY_CF_ZONE_ID),
+# not from the CLOUDFLARE_ZONE_ID entry in the env file.
 
 [server]
 bind_addr = "0.0.0.0:443"
 relay_hostname = "relay.rousecontext.com"
 
 [tls]
-cert_path = "/etc/rouse-relay/tls/relay.pem"
-key_path = "/etc/rouse-relay/tls/relay-key.pem"
 # Fallback mTLS trust anchor, read only if the device CA fails to load.
 # The verifier normally trusts the loaded device CA directly (#887).
 ca_cert_path = "/etc/rouse-relay/tls/ca.pem"
+cert_path = "/etc/rouse-relay/tls/relay.pem"
+key_path = "/etc/rouse-relay/tls/relay-key.pem"
 
 [firebase]
 project_id = "rouse-context"
 service_account_path = "/etc/rouse-relay/firebase-sa.json"
 
 [cloudflare]
-zone_id = ""  # Set in env file: CLOUDFLARE_ZONE_ID
+zone_id = "<cloudflare-zone-id>"  # placeholder: the box has the real id here
 api_token_env = "CLOUDFLARE_API_TOKEN"
 
 [limits]
-max_streams_per_device = 8
+max_streams_per_device = 64
 wake_rate_limit = 6
 subdomain_rotation_cooldown_days = 30
 fcm_wakeup_timeout_secs = 20
+
+[github]
+crash_repo = "Monkopedia/rouse-context"

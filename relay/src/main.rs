@@ -6,13 +6,14 @@
 
 use rouse_relay::api::ws::DeviceIdentity;
 use rouse_relay::api::{self, AppState};
+use rouse_relay::client_cert_log::{accept_relay_tls, ClientCertRejectLog};
 use rouse_relay::config::RelayConfig;
 use rouse_relay::maintenance::{self, MaintenanceConfig};
 use rouse_relay::passthrough::{self, PassthroughContext, SessionRegistry};
 use rouse_relay::rate_limit::{ConnectionRateLimiter, FcmWakeThrottle, WrongSecretThrottle};
 use rouse_relay::router::{peek_client_hello, route_connection, CLIENT_HELLO_TIMEOUT};
 use rouse_relay::shutdown::ShutdownController;
-use rouse_relay::sni::{tls_record_len, RouteDecision};
+use rouse_relay::sni::{parse_sni, tls_record_len, RouteDecision};
 use rouse_relay::state::RelayState;
 use rouse_relay::tls::{build_relay_tls_config, extract_subdomain_from_peer_cert};
 use std::path::Path;
@@ -291,6 +292,10 @@ async fn main() {
         .await;
     });
 
+    // WARN on rejected device client certs, at most once per peer per minute
+    // (#947). Bounded LRU, so no sweep loop needed.
+    let client_cert_reject_log = Arc::new(ClientCertRejectLog::default());
+
     let relay_hostname = config.server.relay_hostname.clone();
     let base_domain = config.server.resolved_base_domain();
     let fcm_timeout = Duration::from_secs(config.limits.fcm_wakeup_timeout_secs.unwrap_or(20));
@@ -328,6 +333,7 @@ async fn main() {
                     fcm_wake_throttle: fcm_wake_throttle.clone(),
                     conn_rate_limiter: conn_rate_limiter.clone(),
                     wrong_secret_throttle: wrong_secret_throttle.clone(),
+                    client_cert_reject_log: client_cert_reject_log.clone(),
                 };
 
                 tokio::spawn(async move {
@@ -378,6 +384,7 @@ struct ConnectionContext {
     fcm_wake_throttle: Arc<FcmWakeThrottle>,
     conn_rate_limiter: Arc<ConnectionRateLimiter>,
     wrong_secret_throttle: Arc<WrongSecretThrottle>,
+    client_cert_reject_log: Arc<ClientCertRejectLog>,
 }
 
 /// Render a [`RouteDecision`] for logging without leaking the integration secret.
@@ -428,12 +435,17 @@ async fn handle_connection(
 
     match decision {
         RouteDecision::RelayApi => {
+            // SNI for the rejection log. A RelayApi route never carries a
+            // passthrough SNI, so no integration secret can reach the log.
+            let sni = parse_sni(&initial_bytes);
             handle_relay_api(
                 stream,
                 peer_addr,
+                sni.as_deref(),
                 ctx.tls_config,
                 &ctx.base_domain,
                 ctx.app_state,
+                &ctx.client_cert_reject_log,
             )
             .await
         }
@@ -518,9 +530,11 @@ async fn handle_connection(
 async fn handle_relay_api(
     stream: tokio::net::TcpStream,
     peer_addr: std::net::SocketAddr,
+    sni: Option<&str>,
     tls_config: Option<Arc<rustls::ServerConfig>>,
     base_domain: &str,
     app_state: Arc<AppState>,
+    client_cert_reject_log: &ClientCertRejectLog,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Source IP for per-IP rate limiting (e.g. `POST /crash`, #464). Injected
     // as a request extension since the in-handler axum context otherwise has no
@@ -531,7 +545,8 @@ async fn handle_relay_api(
     match tls_config {
         Some(tls_cfg) => {
             let acceptor = TlsAcceptor::from(tls_cfg);
-            let tls_stream = acceptor.accept(stream).await?;
+            let tls_stream =
+                accept_relay_tls(&acceptor, stream, peer_addr, sni, client_cert_reject_log).await?;
 
             // Extract subdomain from client cert if present
             let (_, server_conn) = tls_stream.get_ref();
