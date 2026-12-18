@@ -49,6 +49,11 @@ pub struct MockFirestore {
     /// was called with. Lets a test land a write between a handler's read and
     /// its write (#943).
     pub device_write_gate: Mutex<Option<GetDeviceGate>>,
+    /// Like [`Self::device_write_gate`], but taken AFTER the write is
+    /// applied: the write is visible to other requests while its caller is
+    /// held, so a test can land another request between a handler's write
+    /// and its in-memory cache update (#945).
+    pub device_write_committed_gate: Mutex<Option<GetDeviceGate>>,
 }
 
 /// See [`MockFirestore::get_device_gate`].
@@ -78,6 +83,7 @@ impl MockFirestore {
             fail_delete_pending_cert: Mutex::new(false),
             get_device_gate: Mutex::new(None),
             device_write_gate: Mutex::new(None),
+            device_write_committed_gate: Mutex::new(None),
         }
     }
 
@@ -96,6 +102,33 @@ impl MockFirestore {
             release: release_rx,
         });
         (read_rx, release_tx)
+    }
+
+    /// Arm [`Self::device_write_committed_gate`]. Returns the receiver that
+    /// fires once the gated write is applied, and the sender that lets its
+    /// caller continue.
+    pub fn arm_device_write_committed_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.device_write_committed_gate.lock().unwrap() = Some(GetDeviceGate {
+            read: read_tx,
+            release: release_rx,
+        });
+        (read_rx, release_tx)
+    }
+
+    /// Wait at [`Self::device_write_committed_gate`] if it is armed.
+    async fn pass_device_write_committed_gate(&self) {
+        let gate = self.device_write_committed_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.read.send(());
+            let _ = gate.release.await;
+        }
     }
 
     /// Count a device-record write, failing it if failures are injected.
@@ -234,13 +267,16 @@ impl FirestoreClient for MockFirestore {
         }
         self.count_device_write()?;
         self.pass_device_write_gate().await;
-        let mut devices = self.devices.lock().unwrap();
-        let record = devices
-            .get_mut(subdomain)
-            .ok_or_else(|| FirestoreError::NotFound(subdomain.to_string()))?;
-        for update in updates {
-            update.apply(record);
+        {
+            let mut devices = self.devices.lock().unwrap();
+            let record = devices
+                .get_mut(subdomain)
+                .ok_or_else(|| FirestoreError::NotFound(subdomain.to_string()))?;
+            for update in updates {
+                update.apply(record);
+            }
         }
+        self.pass_device_write_committed_gate().await;
         Ok(())
     }
 
@@ -506,6 +542,11 @@ impl AcmeClient for MockAcme {
 pub struct MockDns {
     pub deleted_subdomains: Mutex<Vec<String>>,
     pub should_fail: Mutex<bool>,
+    /// When set, the next `delete_subdomain_records` call takes it: it
+    /// signals [`GetDeviceGate::read`] and waits on [`GetDeviceGate::release`]
+    /// before deleting. Lets a test land a device write inside a maintenance
+    /// deletion (#945).
+    pub delete_gate: Mutex<Option<GetDeviceGate>>,
 }
 
 impl Default for MockDns {
@@ -520,6 +561,7 @@ impl MockDns {
         Self {
             deleted_subdomains: Mutex::new(Vec::new()),
             should_fail: Mutex::new(false),
+            delete_gate: Mutex::new(None),
         }
     }
 
@@ -527,13 +569,36 @@ impl MockDns {
         Self {
             deleted_subdomains: Mutex::new(Vec::new()),
             should_fail: Mutex::new(true),
+            delete_gate: Mutex::new(None),
         }
+    }
+
+    /// Arm [`Self::delete_gate`]. Returns the receiver that fires when the
+    /// gated deletion is reached, and the sender that lets it proceed.
+    pub fn arm_delete_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.delete_gate.lock().unwrap() = Some(GetDeviceGate {
+            read: read_tx,
+            release: release_rx,
+        });
+        (read_rx, release_tx)
     }
 }
 
 #[async_trait]
 impl DnsClient for MockDns {
     async fn delete_subdomain_records(&self, subdomain: &str) -> Result<(), DnsError> {
+        let gate = self.delete_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.read.send(());
+            let _ = gate.release.await;
+        }
         if *self.should_fail.lock().unwrap() {
             return Err(DnsError::Http("mock DNS failure".to_string()));
         }
