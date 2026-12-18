@@ -10,7 +10,7 @@ mod test_helpers;
 use async_trait::async_trait;
 use rouse_relay::firestore::{
     DeviceFieldUpdate, DeviceRecord, FirestoreClient, FirestoreError, PendingCert,
-    SubdomainReservation,
+    SubdomainReservation, UpdateTime,
 };
 use rouse_relay::passthrough::{
     resolve_device_stream_for_client, PassthroughContext, PassthroughError, SessionRegistry,
@@ -305,6 +305,12 @@ impl FirestoreClient for Slow {
         tokio::time::sleep(Duration::from_millis(30)).await;
         self.0.get_device(s).await
     }
+    async fn get_device_versioned(
+        &self,
+        s: &str,
+    ) -> Result<(DeviceRecord, UpdateTime), FirestoreError> {
+        self.0.get_device_versioned(s).await
+    }
     async fn find_device_by_uid(
         &self,
         a: &str,
@@ -323,6 +329,22 @@ impl FirestoreClient for Slow {
     async fn put_device(&self, s: &str, r: &DeviceRecord) -> Result<(), FirestoreError> {
         self.0.put_device(s, r).await
     }
+    async fn put_device_if(
+        &self,
+        s: &str,
+        r: &DeviceRecord,
+        t: UpdateTime,
+    ) -> Result<UpdateTime, FirestoreError> {
+        self.0.put_device_if(s, r, t).await
+    }
+    async fn update_device_fields_if(
+        &self,
+        s: &str,
+        u: &[DeviceFieldUpdate],
+        t: UpdateTime,
+    ) -> Result<UpdateTime, FirestoreError> {
+        self.0.update_device_fields_if(s, u, t).await
+    }
     async fn update_device_fields(
         &self,
         s: &str,
@@ -336,6 +358,9 @@ impl FirestoreClient for Slow {
     async fn delete_device(&self, s: &str) -> Result<(), FirestoreError> {
         self.0.delete_device(s).await
     }
+    async fn delete_device_if(&self, s: &str, t: UpdateTime) -> Result<(), FirestoreError> {
+        self.0.delete_device_if(s, t).await
+    }
     async fn put_pending_cert(&self, s: &str, p: &PendingCert) -> Result<(), FirestoreError> {
         self.0.put_pending_cert(s, p).await
     }
@@ -345,7 +370,9 @@ impl FirestoreClient for Slow {
     async fn delete_pending_cert(&self, s: &str) -> Result<(), FirestoreError> {
         self.0.delete_pending_cert(s).await
     }
-    async fn list_devices(&self) -> Result<Vec<(String, DeviceRecord)>, FirestoreError> {
+    async fn list_devices(
+        &self,
+    ) -> Result<Vec<(String, DeviceRecord, UpdateTime)>, FirestoreError> {
         self.0.list_devices().await
     }
     async fn list_pending_certs(&self) -> Result<Vec<(String, PendingCert)>, FirestoreError> {

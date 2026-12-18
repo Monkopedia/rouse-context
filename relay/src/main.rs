@@ -8,6 +8,9 @@ use rouse_relay::api::ws::DeviceIdentity;
 use rouse_relay::api::{self, AppState};
 use rouse_relay::client_cert_log::{accept_relay_tls, ClientCertRejectLog};
 use rouse_relay::config::RelayConfig;
+use rouse_relay::firestore::{
+    DeviceFieldUpdate, DeviceRecord, FirestoreClient, FirestoreError, UpdateTime,
+};
 use rouse_relay::maintenance::{self, MaintenanceConfig};
 use rouse_relay::passthrough::{self, PassthroughContext, SessionRegistry};
 use rouse_relay::rate_limit::{ConnectionRateLimiter, FcmWakeThrottle, WrongSecretThrottle};
@@ -857,8 +860,8 @@ fn build_firestore_client(
 /// Deliberate fallback when no service account is configured; the default is
 /// `RealFirestoreClient` (see `build_firestore_client`).
 struct InMemoryFirestore {
-    devices:
-        std::sync::Mutex<std::collections::HashMap<String, rouse_relay::firestore::DeviceRecord>>,
+    /// Each device record with its update time.
+    devices: std::sync::Mutex<std::collections::HashMap<String, (DeviceRecord, UpdateTime)>>,
     pending_certs:
         std::sync::Mutex<std::collections::HashMap<String, rouse_relay::firestore::PendingCert>>,
     reservations: std::sync::Mutex<
@@ -874,117 +877,182 @@ impl InMemoryFirestore {
             reservations: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
+
+    /// Apply `write` to the stored record of `subdomain` if it exists and,
+    /// when `read_at` is given, was last written then; returns its new
+    /// update time.
+    fn write_device(
+        &self,
+        subdomain: &str,
+        read_at: Option<UpdateTime>,
+        write: impl FnOnce(&mut DeviceRecord),
+    ) -> Result<UpdateTime, FirestoreError> {
+        let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        let (record, at) = devices
+            .get_mut(subdomain)
+            .ok_or_else(|| FirestoreError::NotFound(subdomain.to_string()))?;
+        if read_at.is_some_and(|read_at| read_at != *at) {
+            return Err(FirestoreError::PreconditionFailed(subdomain.to_string()));
+        }
+        write(record);
+        *at = UpdateTime::next(Some(*at));
+        Ok(*at)
+    }
+}
+
+/// A whole-record write of `record` over `stored`: like the real client, it
+/// leaves `last_seen` as stored.
+fn replace_device_record(stored: &mut DeviceRecord, record: &DeviceRecord) {
+    let last_seen = stored.last_seen;
+    *stored = record.clone();
+    stored.last_seen = last_seen;
 }
 
 #[async_trait::async_trait]
-impl rouse_relay::firestore::FirestoreClient for InMemoryFirestore {
-    async fn get_device(
+impl FirestoreClient for InMemoryFirestore {
+    async fn get_device(&self, subdomain: &str) -> Result<DeviceRecord, FirestoreError> {
+        Ok(self.get_device_versioned(subdomain).await?.0)
+    }
+
+    async fn get_device_versioned(
         &self,
         subdomain: &str,
-    ) -> Result<rouse_relay::firestore::DeviceRecord, rouse_relay::firestore::FirestoreError> {
+    ) -> Result<(DeviceRecord, UpdateTime), FirestoreError> {
         let devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
         devices
             .get(subdomain)
             .cloned()
-            .ok_or_else(|| rouse_relay::firestore::FirestoreError::NotFound(subdomain.to_string()))
+            .ok_or_else(|| FirestoreError::NotFound(subdomain.to_string()))
     }
 
     async fn find_device_by_uid(
         &self,
         firebase_uid: &str,
-    ) -> Result<
-        Option<(String, rouse_relay::firestore::DeviceRecord)>,
-        rouse_relay::firestore::FirestoreError,
-    > {
+    ) -> Result<Option<(String, DeviceRecord)>, FirestoreError> {
         let devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
         Ok(devices
             .iter()
-            .find(|(_, r)| r.firebase_uid == firebase_uid)
-            .map(|(k, v)| (k.clone(), v.clone())))
+            .find(|(_, (r, _))| r.firebase_uid == firebase_uid)
+            .map(|(k, (r, _))| (k.clone(), r.clone())))
     }
 
     async fn find_device_by_thumbprint(
         &self,
         key_thumbprint: &str,
-    ) -> Result<
-        Option<(String, rouse_relay::firestore::DeviceRecord)>,
-        rouse_relay::firestore::FirestoreError,
-    > {
+    ) -> Result<Option<(String, DeviceRecord)>, FirestoreError> {
         let devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
         Ok(devices
             .iter()
-            .find(|(_, r)| r.key_thumbprint.as_deref() == Some(key_thumbprint))
-            .map(|(k, v)| (k.clone(), v.clone())))
+            .find(|(_, (r, _))| r.key_thumbprint.as_deref() == Some(key_thumbprint))
+            .map(|(k, (r, _))| (k.clone(), r.clone())))
     }
 
     async fn create_device(
         &self,
         subdomain: &str,
-        record: &rouse_relay::firestore::DeviceRecord,
-    ) -> Result<(), rouse_relay::firestore::FirestoreError> {
+        record: &DeviceRecord,
+    ) -> Result<(), FirestoreError> {
         let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
         if devices.contains_key(subdomain) {
-            return Err(rouse_relay::firestore::FirestoreError::AlreadyExists(
-                subdomain.to_string(),
-            ));
+            return Err(FirestoreError::AlreadyExists(subdomain.to_string()));
         }
-        devices.insert(subdomain.to_string(), record.clone());
+        devices.insert(
+            subdomain.to_string(),
+            (record.clone(), UpdateTime::next(None)),
+        );
         Ok(())
     }
 
     async fn put_device(
         &self,
         subdomain: &str,
-        record: &rouse_relay::firestore::DeviceRecord,
-    ) -> Result<(), rouse_relay::firestore::FirestoreError> {
-        // Like the real client, a whole-record write leaves `last_seen` as stored.
+        record: &DeviceRecord,
+    ) -> Result<(), FirestoreError> {
         let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-        let mut record = record.clone();
-        record.last_seen = devices.get(subdomain).and_then(|r| r.last_seen);
-        devices.insert(subdomain.to_string(), record);
+        match devices.get_mut(subdomain) {
+            Some((stored, at)) => {
+                replace_device_record(stored, record);
+                *at = UpdateTime::next(Some(*at));
+            }
+            None => {
+                let mut record = record.clone();
+                record.last_seen = None;
+                devices.insert(subdomain.to_string(), (record, UpdateTime::next(None)));
+            }
+        }
         Ok(())
+    }
+
+    async fn put_device_if(
+        &self,
+        subdomain: &str,
+        record: &DeviceRecord,
+        read_at: UpdateTime,
+    ) -> Result<UpdateTime, FirestoreError> {
+        self.write_device(subdomain, Some(read_at), |stored| {
+            replace_device_record(stored, record)
+        })
     }
 
     async fn update_device_fields(
         &self,
         subdomain: &str,
-        updates: &[rouse_relay::firestore::DeviceFieldUpdate],
-    ) -> Result<(), rouse_relay::firestore::FirestoreError> {
+        updates: &[DeviceFieldUpdate],
+    ) -> Result<(), FirestoreError> {
         if updates.is_empty() {
-            return Err(rouse_relay::firestore::FirestoreError::EmptyUpdate(
-                subdomain.to_string(),
-            ));
+            return Err(FirestoreError::EmptyUpdate(subdomain.to_string()));
         }
-        let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-        let record = devices.get_mut(subdomain).ok_or_else(|| {
-            rouse_relay::firestore::FirestoreError::NotFound(subdomain.to_string())
+        self.write_device(subdomain, None, |record| {
+            updates.iter().for_each(|u| u.apply(record))
         })?;
-        for update in updates {
-            update.apply(record);
-        }
         Ok(())
+    }
+
+    async fn update_device_fields_if(
+        &self,
+        subdomain: &str,
+        updates: &[DeviceFieldUpdate],
+        read_at: UpdateTime,
+    ) -> Result<UpdateTime, FirestoreError> {
+        if updates.is_empty() {
+            return Err(FirestoreError::EmptyUpdate(subdomain.to_string()));
+        }
+        self.write_device(subdomain, Some(read_at), |record| {
+            updates.iter().for_each(|u| u.apply(record))
+        })
     }
 
     async fn set_device_last_seen(
         &self,
         subdomain: &str,
         last_seen: std::time::SystemTime,
-    ) -> Result<(), rouse_relay::firestore::FirestoreError> {
-        let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-        let record = devices.get_mut(subdomain).ok_or_else(|| {
-            rouse_relay::firestore::FirestoreError::NotFound(subdomain.to_string())
-        })?;
-        record.last_seen = Some(last_seen);
+    ) -> Result<(), FirestoreError> {
+        self.write_device(subdomain, None, |record| record.last_seen = Some(last_seen))?;
         Ok(())
     }
 
-    async fn delete_device(
-        &self,
-        subdomain: &str,
-    ) -> Result<(), rouse_relay::firestore::FirestoreError> {
+    async fn delete_device(&self, subdomain: &str) -> Result<(), FirestoreError> {
         let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
         devices.remove(subdomain);
         Ok(())
+    }
+
+    async fn delete_device_if(
+        &self,
+        subdomain: &str,
+        read_at: UpdateTime,
+    ) -> Result<(), FirestoreError> {
+        let mut devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        match devices.get(subdomain) {
+            None => Err(FirestoreError::NotFound(subdomain.to_string())),
+            Some((_, at)) if *at != read_at => {
+                Err(FirestoreError::PreconditionFailed(subdomain.to_string()))
+            }
+            Some(_) => {
+                devices.remove(subdomain);
+                Ok(())
+            }
+        }
     }
 
     async fn put_pending_cert(
@@ -1019,14 +1087,11 @@ impl rouse_relay::firestore::FirestoreClient for InMemoryFirestore {
 
     async fn list_devices(
         &self,
-    ) -> Result<
-        Vec<(String, rouse_relay::firestore::DeviceRecord)>,
-        rouse_relay::firestore::FirestoreError,
-    > {
+    ) -> Result<Vec<(String, DeviceRecord, UpdateTime)>, FirestoreError> {
         let devices = self.devices.lock().unwrap_or_else(|e| e.into_inner());
         Ok(devices
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, (r, at))| (k.clone(), r.clone(), *at))
             .collect())
     }
 

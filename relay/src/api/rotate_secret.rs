@@ -54,7 +54,7 @@ use tracing::info;
 use crate::api::register::generate_one_secret;
 use crate::api::ws::DeviceIdentity;
 use crate::api::{ApiError, AppState};
-use crate::firestore::DeviceFieldUpdate;
+use crate::firestore::{DeviceFieldUpdate, DeviceRecord, FirestoreError, DEVICE_WRITE_ATTEMPTS};
 
 #[derive(Debug, Deserialize)]
 pub struct RotateSecretRequest {
@@ -102,26 +102,99 @@ pub async fn handle_rotate_secret(
         return ApiError::unauthorized("Client certificate missing subdomain").into_response();
     }
 
-    // Verify device exists
-    let mut record = match state.firestore.get_device(&subdomain).await {
-        Ok(r) => r,
-        Err(crate::firestore::FirestoreError::NotFound(_)) => {
-            return ApiError::not_found("Device not found").into_response()
-        }
-        Err(e) => {
-            return ApiError::internal(format!("Firestore lookup failed: {e}")).into_response()
+    // Read, rotate, and write only if no other write landed in between
+    // (#945): two rotates for one device would otherwise both build on the
+    // same read, and the later write would drop what the earlier one minted.
+    let mut attempt = 0;
+    let (record, rotation) = loop {
+        attempt += 1;
+        let writes_before = state.relay_state.secrets_cache_writes();
+        let (mut record, read_at) = match state.firestore.get_device_versioned(&subdomain).await {
+            Ok(r) => r,
+            Err(FirestoreError::NotFound(_)) => {
+                return ApiError::not_found("Device not found").into_response()
+            }
+            Err(e) => {
+                return ApiError::internal(format!("Firestore lookup failed: {e}")).into_response()
+            }
+        };
+        let rotation = rotate_record(&mut record, &req);
+
+        // Update Firestore. Only the secret fields: a whole-record write would
+        // revert anything changed since the read above, such as a concurrent
+        // renewal's expiry (#943).
+        let updates = [
+            DeviceFieldUpdate::ValidSecrets(record.valid_secrets.clone()),
+            DeviceFieldUpdate::IntegrationSecrets(record.integration_secrets.clone()),
+            DeviceFieldUpdate::RetiredSecrets(record.retired_secrets.clone()),
+            DeviceFieldUpdate::StaleSecrets(record.stale_secrets.clone()),
+        ];
+        match state
+            .firestore
+            .update_device_fields_if(&subdomain, &updates, read_at)
+            .await
+        {
+            Ok(written_at) => {
+                // Update the in-memory valid_secrets cache so the next SNI
+                // connection for this device does not have to wait for
+                // Firestore eventual consistency. A wholesale-to-empty rotate
+                // caches the empty set, which the passthrough path treats as
+                // "nothing is valid": every previously live URL (and any
+                // guessed label) is rejected immediately, without a wake
+                // (#810). Former secrets travel with it so a stale client
+                // retrying a replaced URL is not counted by the wrong-secret
+                // throttle (#811).
+                state.relay_state.set_written_secrets_cache(
+                    &subdomain,
+                    record.valid_secrets.clone(),
+                    record.throttle_exempt_secrets(),
+                    written_at,
+                    writes_before,
+                );
+                break (record, rotation);
+            }
+            Err(FirestoreError::PreconditionFailed(_)) if attempt < DEVICE_WRITE_ATTEMPTS => {}
+            Err(FirestoreError::NotFound(_)) => {
+                return ApiError::not_found("Device not found").into_response()
+            }
+            Err(e) => {
+                return ApiError::internal(format!("Firestore write failed: {e}")).into_response()
+            }
         }
     };
 
+    info!(
+        subdomain = %subdomain,
+        requested = ?req.integrations,
+        rotate_all = req.rotate_all,
+        newly_generated = ?rotation.newly_generated,
+        removed = ?rotation.removed,
+        "Secrets replaced (replace-wholesale, #285)"
+    );
+
+    (
+        StatusCode::OK,
+        Json(RotateSecretResponse {
+            success: true,
+            secrets: record.integration_secrets,
+        }),
+    )
+        .into_response()
+}
+
+/// What a rotate changed, for logging.
+struct Rotation {
+    newly_generated: Vec<String>,
+    removed: Vec<String>,
+}
+
+/// Apply `req` to the secret fields of `record` (see the module docs).
+fn rotate_record(record: &mut DeviceRecord, req: &RotateSecretRequest) -> Rotation {
     // Replace-wholesale (#285): the request's integration list is the
     // authoritative set. Preserve secrets for integrations carried over
     // from the previous map (idempotent for unchanged IDs), mint fresh
     // secrets for new IDs, and DROP any previously stored secret whose
     // integration id is not in the request.
-    //
-    // Scope the ThreadRng to this block so it is dropped before the next
-    // `.await`; ThreadRng is `!Send`, so the future would otherwise not be
-    // `Send` and couldn't be used with axum's Handler trait.
     let previous = record.integration_secrets.clone();
     // Everything that routes before this rotate, for the stale list (#811).
     let previous_valid: Vec<String> = record
@@ -148,23 +221,21 @@ pub async fn handle_rotate_secret(
     let exclude: Vec<&str> = former.iter().map(String::as_str).collect();
     let mut replaced: HashMap<String, String> = HashMap::with_capacity(req.integrations.len());
     let mut newly_generated: Vec<String> = Vec::new();
-    {
-        let mut rng = rand::thread_rng();
-        for integration_id in &req.integrations {
-            let existing = previous.get(integration_id).filter(|_| !req.rotate_all);
-            if let Some(existing) = existing {
-                replaced.insert(integration_id.clone(), existing.clone());
-            } else {
-                // Fresh mint. Exclude every former secret so the re-mint can
-                // never resurrect an old (possibly leaked) URL (#519, #822).
-                let secret = generate_one_secret(integration_id, &mut rng, &exclude);
-                replaced.insert(integration_id.clone(), secret);
-                newly_generated.push(integration_id.clone());
-            }
-            // Re-minting or preserving an integration means it is live again;
-            // it no longer needs a retired-value memory.
-            retired.remove(integration_id);
+    let mut rng = rand::thread_rng();
+    for integration_id in &req.integrations {
+        let existing = previous.get(integration_id).filter(|_| !req.rotate_all);
+        if let Some(existing) = existing {
+            replaced.insert(integration_id.clone(), existing.clone());
+        } else {
+            // Fresh mint. Exclude every former secret so the re-mint can
+            // never resurrect an old (possibly leaked) URL (#519, #822).
+            let secret = generate_one_secret(integration_id, &mut rng, &exclude);
+            replaced.insert(integration_id.clone(), secret);
+            newly_generated.push(integration_id.clone());
         }
+        // Re-minting or preserving an integration means it is live again;
+        // it no longer needs a retired-value memory.
+        retired.remove(integration_id);
     }
     let removed: Vec<String> = previous
         .keys()
@@ -185,7 +256,7 @@ pub async fn handle_rotate_secret(
     // derived so the SNI fast path keeps a flat membership list; retired_secrets
     // carries the dropped-secret memory across the disable→re-enable round trip.
     let valid_secrets: Vec<String> = replaced.values().cloned().collect();
-    record.integration_secrets = replaced.clone();
+    record.integration_secrets = replaced;
     record.valid_secrets = valid_secrets.clone();
     record.retired_secrets = retired;
     // Every secret that stops being valid (disabled, or replaced on
@@ -204,51 +275,8 @@ pub async fn handle_rotate_secret(
         &valid_secrets,
     );
 
-    // Update Firestore. Only the secret fields: a whole-record write would
-    // revert anything changed since the read above, such as a concurrent
-    // renewal's expiry (#943).
-    let updates = [
-        DeviceFieldUpdate::ValidSecrets(record.valid_secrets.clone()),
-        DeviceFieldUpdate::IntegrationSecrets(record.integration_secrets.clone()),
-        DeviceFieldUpdate::RetiredSecrets(record.retired_secrets.clone()),
-        DeviceFieldUpdate::StaleSecrets(record.stale_secrets.clone()),
-    ];
-    if let Err(e) = state
-        .firestore
-        .update_device_fields(&subdomain, &updates)
-        .await
-    {
-        return ApiError::internal(format!("Firestore write failed: {e}")).into_response();
+    Rotation {
+        newly_generated,
+        removed,
     }
-
-    // Update the in-memory valid_secrets cache so the next SNI connection for
-    // this device does not have to wait for Firestore eventual consistency.
-    // A wholesale-to-empty rotate caches the empty set, which the passthrough
-    // path treats as "nothing is valid": every previously live URL (and any
-    // guessed label) is rejected immediately, without a wake (#810).
-    // Former secrets travel with it so a stale client retrying a replaced URL
-    // is not counted by the wrong-secret throttle (#811).
-    state.relay_state.set_secrets_cache(
-        &subdomain,
-        valid_secrets,
-        record.throttle_exempt_secrets(),
-    );
-
-    info!(
-        subdomain = %subdomain,
-        requested = ?req.integrations,
-        rotate_all = req.rotate_all,
-        newly_generated = ?newly_generated,
-        removed = ?removed,
-        "Secrets replaced (replace-wholesale, #285)"
-    );
-
-    (
-        StatusCode::OK,
-        Json(RotateSecretResponse {
-            success: true,
-            secrets: replaced,
-        }),
-    )
-        .into_response()
 }

@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::api::{ApiError, ApiErrorResponse, AppState, ClientIp};
-use crate::firestore::{DeviceFieldUpdate, DeviceRecord, FirestoreError, KeyBinding, PushKind};
+use crate::firestore::{
+    DeviceFieldUpdate, DeviceRecord, FirestoreError, KeyBinding, PushKind, DEVICE_WRITE_ATTEMPTS,
+};
 use crate::unifiedpush::validate_push_endpoint;
 use crate::words::adjectives;
 
@@ -411,34 +413,23 @@ pub async fn handle_register(
         }
     };
 
-    // The key already bound to this identity, if any. Carried into the record
-    // written below on both reuse and `force_new` rotation, so re-registration
-    // never resets a bound key to the awaiting-first-key state.
+    // The key already bound to this identity, if any. Carried into the new
+    // record on `force_new` rotation, so re-registration never resets a bound
+    // key to the awaiting-first-key state. (Re-registration in place keeps the
+    // key of the record it rewrites.)
     let mut carried_key: Option<(String, KeyBinding, SystemTime)> = None;
-    // Former secrets of a device re-registering on the same subdomain: its
-    // old stale list plus everything that routed before (#811).
-    let mut carried_stale: Vec<String> = Vec::new();
-    // Every former secret of that device (stale, retired, and what routed
-    // before), excluded from the re-mint so none can come back (#822).
-    let mut carried_former: Vec<String> = Vec::new();
+    // The key that proved possession for a Firebase re-registration.
+    let mut verified_key: Option<String> = None;
 
     let assignment = if let Some((existing_subdomain, existing_record)) = existing {
         // Re-registration or rotation. For Firebase, a signature over the token
         // bytes proves key possession (the token alone is bearer-only). For the
         // keypair path, the registration proof already proved possession.
         if let RegisterIdentity::Firebase { token, .. } = &identity {
-            let sig_b64 = match &req.signature {
-                Some(s) if !s.is_empty() => s,
-                _ => {
-                    return ApiError::forbidden("Signature required for re-registration")
-                        .into_response()
-                }
-            };
-            if let Err(e) = verify_signature(&existing_record.public_key, token.as_bytes(), sig_b64)
-            {
-                return ApiError::forbidden(format!("Signature verification failed: {e}"))
-                    .into_response();
+            if let Err(err) = verify_reregistration(&existing_record.public_key, token, &req) {
+                return err.into_response();
             }
+            verified_key = Some(existing_record.public_key.clone());
         }
 
         carried_key = Some((
@@ -490,32 +481,7 @@ pub async fn handle_register(
             // Move to a new subdomain
             SubdomainAssignment::New { preferred: None }
         } else {
-            // Re-registration: reuse existing subdomain. Every secret is
-            // re-minted, so the old ones become stale (#811).
-            // Exclude every secret the record held when the request arrived,
-            // read before any mutation: the push below trims the stale list
-            // to the cap and would drop its oldest entries (#822).
-            let old: Vec<String> = existing_record
-                .valid_secrets
-                .iter()
-                .chain(existing_record.secret_prefix.iter())
-                .cloned()
-                .collect();
-            carried_former = existing_record
-                .stale_secrets
-                .iter()
-                .chain(existing_record.retired_secrets.values())
-                .chain(&old)
-                .cloned()
-                .collect();
-            // The record is rewritten with no retired_secrets, so carry those
-            // values (older than the current secrets) into the stale list.
-            carried_stale = existing_record.stale_secrets.clone();
-            crate::firestore::push_stale_secrets(
-                &mut carried_stale,
-                existing_record.retired_secrets.values().chain(&old),
-                &[],
-            );
+            // Re-registration: reuse existing subdomain.
             SubdomainAssignment::Existing(existing_subdomain)
         }
     } else {
@@ -578,80 +544,150 @@ pub async fn handle_register(
         SubdomainAssignment::New { preferred }
     };
 
-    // 4. Generate one secret per requested integration id. The relay is the
-    //    sole source of truth for the adjective list and generated values.
-    //    Persist both the integration-keyed map (authoritative for merge-missing
-    //    rotation) and the flat list used by the SNI fast path.
-    let former: Vec<&str> = carried_former.iter().map(String::as_str).collect();
-    let secrets_map = generate_integration_secrets(&req.integrations, &former);
-    let valid_secrets: Vec<String> = secrets_map.values().cloned().collect();
-    // A fresh draw could repeat an old value; valid wins, so drop overlaps.
-    crate::firestore::push_stale_secrets(&mut carried_stale, &[], &valid_secrets);
-
-    // 5. Store device record. A brand-new identity awaits its first key, which
-    //    round 2 binds (for the keypair path the round-2 CSR's public key is
-    //    matched to this record by its thumbprint). An existing identity keeps
-    //    the key, binding state and cert expiry it already has.
+    // 4. Store the device record. A brand-new identity awaits its first key,
+    //    which round 2 binds (for the keypair path the round-2 CSR's public
+    //    key is matched to this record by its thumbprint). An existing
+    //    identity keeps the key, binding state and cert expiry it already has.
     //    A new subdomain is claimed with a create-only write; only the
     //    caller's own existing record is ever updated in place.
+    let token = match &identity {
+        RegisterIdentity::Firebase { token, .. } => Some(token.clone()),
+        RegisterIdentity::Keypair { .. } => None,
+    };
     let (firebase_uid, key_thumbprint) = match identity {
         RegisterIdentity::Firebase { uid, .. } => (uid, None),
         RegisterIdentity::Keypair { thumbprint } => (String::new(), Some(thumbprint)),
     };
-    let (public_key, key_binding, cert_expires) = carried_key.unwrap_or((
-        String::new(),
-        KeyBinding::AwaitingFirstKey,
-        SystemTime::UNIX_EPOCH,
-    ));
-    let record = DeviceRecord {
-        fcm_token,
-        firebase_uid,
-        key_thumbprint,
-        public_key,
-        key_binding,
-        cert_expires,
-        registered_at: SystemTime::now(),
-        last_seen: None,
-        last_rotation: if req.force_new {
-            Some(SystemTime::now())
-        } else {
-            None
-        },
-        renewal_nudge_sent: None,
-        secret_prefix: None,
-        push_kind,
-        push_endpoint,
-        valid_secrets: valid_secrets.clone(),
-        integration_secrets: secrets_map.clone(),
-        retired_secrets: HashMap::new(),
-        stale_secrets: carried_stale,
-    };
-
-    let subdomain = match assignment {
-        SubdomainAssignment::Existing(subdomain) => {
-            if let Err(e) = state.firestore.put_device(&subdomain, &record).await {
-                return ApiError::internal(format!("Firestore write failed: {e}")).into_response();
+    // The record for `secrets` (one per requested integration id; the relay
+    // is the sole source of truth for the adjective list and generated
+    // values), with `stale` former secrets and `key` carried over. Persists
+    // both the integration-keyed map (authoritative for merge-missing
+    // rotation) and the flat list used by the SNI fast path.
+    let build_record =
+        |secrets: &HashMap<String, String>,
+         stale: Vec<String>,
+         (public_key, key_binding, cert_expires): (String, KeyBinding, SystemTime)| {
+            DeviceRecord {
+                fcm_token: fcm_token.clone(),
+                firebase_uid: firebase_uid.clone(),
+                key_thumbprint: key_thumbprint.clone(),
+                public_key,
+                key_binding,
+                cert_expires,
+                registered_at: SystemTime::now(),
+                last_seen: None,
+                last_rotation: if req.force_new {
+                    Some(SystemTime::now())
+                } else {
+                    None
+                },
+                renewal_nudge_sent: None,
+                secret_prefix: None,
+                push_kind,
+                push_endpoint: push_endpoint.clone(),
+                valid_secrets: secrets.values().cloned().collect(),
+                integration_secrets: secrets.clone(),
+                retired_secrets: HashMap::new(),
+                stale_secrets: stale,
             }
-            subdomain
+        };
+
+    let (subdomain, secrets_map) = match assignment {
+        SubdomainAssignment::Existing(subdomain) => {
+            // Rewrite the record only if nothing wrote it since it was read,
+            // so a renewal landing in between keeps its expiry (#945).
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                let writes_before = state.relay_state.secrets_cache_writes();
+                let (current, read_at) =
+                    match state.firestore.get_device_versioned(&subdomain).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return ApiError::internal(format!("Firestore lookup failed: {e}"))
+                                .into_response()
+                        }
+                    };
+                // The precondition only covers writes after this read: the
+                // record must still be the caller's, and if its key changed
+                // since the signature was checked, the new key must sign too.
+                let owned = if key_thumbprint.is_some() {
+                    current.key_thumbprint == key_thumbprint
+                } else {
+                    current.firebase_uid == firebase_uid
+                };
+                if !owned {
+                    return ApiError::internal("Device record changed during registration")
+                        .into_response();
+                }
+                if let Some(token) = &token {
+                    if verified_key.as_ref() != Some(&current.public_key) {
+                        if let Err(err) = verify_reregistration(&current.public_key, token, &req) {
+                            return err.into_response();
+                        }
+                        verified_key = Some(current.public_key.clone());
+                    }
+                }
+                let (secrets, stale) = reregistration_secrets(&current, &req.integrations);
+                let key = (
+                    current.public_key.clone(),
+                    current.key_binding,
+                    current.cert_expires,
+                );
+                let record = build_record(&secrets, stale, key);
+                match state
+                    .firestore
+                    .put_device_if(&subdomain, &record, read_at)
+                    .await
+                {
+                    Ok(written_at) => {
+                        // Seed the in-memory valid_secrets cache so SNI
+                        // routing picks up the new secrets without waiting for
+                        // Firestore eventual consistency.
+                        state.relay_state.set_written_secrets_cache(
+                            &subdomain,
+                            record.valid_secrets.clone(),
+                            record.throttle_exempt_secrets(),
+                            written_at,
+                            writes_before,
+                        );
+                        break (subdomain, secrets);
+                    }
+                    Err(FirestoreError::PreconditionFailed(_))
+                        if attempt < DEVICE_WRITE_ATTEMPTS => {}
+                    Err(e) => {
+                        return ApiError::internal(format!("Firestore write failed: {e}"))
+                            .into_response()
+                    }
+                }
+            }
         }
         SubdomainAssignment::New { preferred } => {
+            let secrets = generate_integration_secrets(&req.integrations, &[]);
+            let key = carried_key.unwrap_or((
+                String::new(),
+                KeyBinding::AwaitingFirstKey,
+                SystemTime::UNIX_EPOCH,
+            ));
+            let record = build_record(&secrets, Vec::new(), key);
             let own_uid = Some(record.firebase_uid.as_str()).filter(|u| !u.is_empty());
-            match claim_new_subdomain(&state, preferred, own_uid, &record).await {
+            let subdomain = match claim_new_subdomain(&state, preferred, own_uid, &record).await {
                 Ok(subdomain) => subdomain,
                 Err(err) => return err.into_response(),
-            }
+            };
+            // Seed the in-memory valid_secrets cache so SNI routing picks up
+            // freshly registered secrets without waiting for Firestore
+            // eventual consistency.
+            state.relay_state.set_secrets_cache(
+                &subdomain,
+                record.valid_secrets.clone(),
+                record.throttle_exempt_secrets(),
+            );
+            (subdomain, secrets)
         }
     };
 
-    // Seed the in-memory valid_secrets cache so SNI routing picks up freshly
-    // registered secrets without waiting for Firestore eventual consistency.
-    state.relay_state.set_secrets_cache(
-        &subdomain,
-        valid_secrets,
-        record.throttle_exempt_secrets(),
-    );
-
-    // 6. Return subdomain, relay host, and the generated secrets map
+    // 5. Return subdomain, relay host, and the generated secrets map
     (
         StatusCode::OK,
         Json(RegisterResponse {
@@ -661,6 +697,63 @@ pub async fn handle_register(
         }),
     )
         .into_response()
+}
+
+/// Check the signature over the Firebase `token` that a re-registration must
+/// carry, against the device's bound `public_key`.
+fn verify_reregistration(
+    public_key: &str,
+    token: &str,
+    req: &RegisterRequest,
+) -> Result<(), ApiErrorResponse> {
+    let sig_b64 = match &req.signature {
+        Some(s) if !s.is_empty() => s,
+        _ => {
+            return Err(ApiError::forbidden(
+                "Signature required for re-registration",
+            ))
+        }
+    };
+    verify_signature(public_key, token.as_bytes(), sig_b64)
+        .map_err(|e| ApiError::forbidden(format!("Signature verification failed: {e}")))
+}
+
+/// Fresh secrets for `integrations` on a device re-registering in place over
+/// `existing`, and its resulting stale list. Every secret is re-minted, so
+/// the old ones become stale (#811); the record is rewritten with no
+/// retired_secrets, so those values (older than the current secrets) join the
+/// stale list too.
+fn reregistration_secrets(
+    existing: &DeviceRecord,
+    integrations: &[String],
+) -> (HashMap<String, String>, Vec<String>) {
+    let old: Vec<String> = existing
+        .valid_secrets
+        .iter()
+        .chain(existing.secret_prefix.iter())
+        .cloned()
+        .collect();
+    // Exclude every secret the record held, read before any mutation: the
+    // push below trims the stale list to the cap and would drop its oldest
+    // entries (#822).
+    let former: Vec<&str> = existing
+        .stale_secrets
+        .iter()
+        .chain(existing.retired_secrets.values())
+        .chain(&old)
+        .map(String::as_str)
+        .collect();
+    let secrets = generate_integration_secrets(integrations, &former);
+    let mut stale = existing.stale_secrets.clone();
+    crate::firestore::push_stale_secrets(
+        &mut stale,
+        existing.retired_secrets.values().chain(&old),
+        &[],
+    );
+    // A fresh draw could repeat an old value; valid wins, so drop overlaps.
+    let valid: Vec<String> = secrets.values().cloned().collect();
+    crate::firestore::push_stale_secrets(&mut stale, &[], &valid);
+    (secrets, stale)
 }
 
 /// Round 2: POST /register/certs

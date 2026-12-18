@@ -731,6 +731,15 @@ mod tests {
                 ))
             }
         }
+        async fn get_device_versioned(
+            &self,
+            _s: &str,
+        ) -> Result<
+            (crate::firestore::DeviceRecord, crate::firestore::UpdateTime),
+            crate::firestore::FirestoreError,
+        > {
+            unimplemented!("the /ws handler reads no versioned record")
+        }
         async fn find_device_by_uid(
             &self,
             _uid: &str,
@@ -763,12 +772,28 @@ mod tests {
         ) -> Result<(), crate::firestore::FirestoreError> {
             Ok(())
         }
+        async fn put_device_if(
+            &self,
+            _s: &str,
+            _r: &crate::firestore::DeviceRecord,
+            _t: crate::firestore::UpdateTime,
+        ) -> Result<crate::firestore::UpdateTime, crate::firestore::FirestoreError> {
+            unimplemented!("the /ws handler makes no conditional write")
+        }
         async fn update_device_fields(
             &self,
             _s: &str,
             _u: &[crate::firestore::DeviceFieldUpdate],
         ) -> Result<(), crate::firestore::FirestoreError> {
             Ok(())
+        }
+        async fn update_device_fields_if(
+            &self,
+            _s: &str,
+            _u: &[crate::firestore::DeviceFieldUpdate],
+            _t: crate::firestore::UpdateTime,
+        ) -> Result<crate::firestore::UpdateTime, crate::firestore::FirestoreError> {
+            unimplemented!("the /ws handler makes no conditional write")
         }
         async fn set_device_last_seen(
             &self,
@@ -779,6 +804,13 @@ mod tests {
         }
         async fn delete_device(&self, _s: &str) -> Result<(), crate::firestore::FirestoreError> {
             Ok(())
+        }
+        async fn delete_device_if(
+            &self,
+            _s: &str,
+            _t: crate::firestore::UpdateTime,
+        ) -> Result<(), crate::firestore::FirestoreError> {
+            unimplemented!("the /ws handler makes no conditional write")
         }
         async fn put_pending_cert(
             &self,
@@ -801,8 +833,14 @@ mod tests {
         }
         async fn list_devices(
             &self,
-        ) -> Result<Vec<(String, crate::firestore::DeviceRecord)>, crate::firestore::FirestoreError>
-        {
+        ) -> Result<
+            Vec<(
+                String,
+                crate::firestore::DeviceRecord,
+                crate::firestore::UpdateTime,
+            )>,
+            crate::firestore::FirestoreError,
+        > {
             Ok(Vec::new())
         }
         async fn list_pending_certs(
