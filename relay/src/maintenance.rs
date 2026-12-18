@@ -17,7 +17,7 @@
 use crate::acme::AcmeClient;
 use crate::dns::DnsClient;
 use crate::fcm::{renew_payload, FcmClient};
-use crate::firestore::{DeviceFieldUpdate, DeviceRecord, FirestoreClient};
+use crate::firestore::{DeviceFieldUpdate, DeviceRecord, FirestoreClient, FirestoreError};
 use crate::push;
 use crate::shutdown::ShutdownController;
 use crate::unifiedpush::UnifiedPushClient;
@@ -146,6 +146,17 @@ pub async fn run_maintenance_loop(
     }
 }
 
+/// Whether a deletion conditioned on the listed record failed because the
+/// record changed (a renewal or check-in, say) or went away since the list.
+/// Either way the decision to delete was made on an outdated record, so the
+/// device is left for the next pass to judge afresh (#945).
+fn changed_since_listed(e: &FirestoreError) -> bool {
+    matches!(
+        e,
+        FirestoreError::PreconditionFailed(_) | FirestoreError::NotFound(_)
+    )
+}
+
 /// Execute a single maintenance pass. Called by the loop or directly in tests.
 pub async fn run_maintenance_once(
     config: &MaintenanceConfig,
@@ -164,7 +175,7 @@ pub async fn run_maintenance_once(
     // 1. List devices and process nudges + reclamation + stale sweep
     match firestore.list_devices().await {
         Ok(devices) => {
-            for (subdomain, record) in &devices {
+            for (subdomain, record, listed_at) in &devices {
                 // Cert expiry nudge
                 if needs_renewal_nudge(record, now, nudge_threshold) {
                     let payload = renew_payload();
@@ -204,10 +215,13 @@ pub async fn run_maintenance_once(
                     if let Err(e) = dns.delete_subdomain_records(subdomain).await {
                         warn!(subdomain, error = %e, "Failed to delete DNS records during reclamation");
                     }
-                    match firestore.delete_device(subdomain).await {
+                    match firestore.delete_device_if(subdomain, *listed_at).await {
                         Ok(()) => {
                             info!(subdomain, "Reclaimed expired subdomain");
                             report.subdomains_reclaimed += 1;
+                        }
+                        Err(e) if changed_since_listed(&e) => {
+                            info!(subdomain, "Not reclaimed: device changed since listed");
                         }
                         Err(e) => {
                             warn!(subdomain, error = %e, "Failed to reclaim subdomain");
@@ -217,17 +231,22 @@ pub async fn run_maintenance_once(
                     continue;
                 }
 
-                // Stale device sweep (not registered or seen recently)
+                // Stale device sweep (not registered or seen recently). Both
+                // deletions are conditional on the listed record, so a device
+                // nudged above is swept no earlier than the next pass.
                 if is_stale_device(record, now, stale_threshold) {
                     if let Err(e) = dns.delete_subdomain_records(subdomain).await {
                         warn!(subdomain, error = %e, "Failed to delete DNS records for stale device");
                         report.stale_device_sweep_errors += 1;
                         continue;
                     }
-                    match firestore.delete_device(subdomain).await {
+                    match firestore.delete_device_if(subdomain, *listed_at).await {
                         Ok(()) => {
                             info!(subdomain, "Swept stale device (not seen recently)");
                             report.stale_devices_swept += 1;
+                        }
+                        Err(e) if changed_since_listed(&e) => {
+                            info!(subdomain, "Not swept: device changed since listed");
                         }
                         Err(e) => {
                             warn!(subdomain, error = %e, "Failed to delete stale device record");
@@ -342,6 +361,7 @@ mod tests {
     use crate::fcm::{FcmClient, FcmData, FcmError};
     use crate::firestore::{
         DeviceRecord, FirestoreClient, FirestoreError, PendingCert, SubdomainReservation,
+        UpdateTime,
     };
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime};
@@ -377,6 +397,10 @@ mod tests {
         }
     }
 
+    /// Update time of every record in [`MockFirestore`], which never writes
+    /// device records.
+    const LISTED_AT: UpdateTime = UpdateTime(SystemTime::UNIX_EPOCH);
+
     struct MockFirestore {
         devices: Mutex<Vec<(String, DeviceRecord)>>,
         deleted_devices: Mutex<Vec<String>>,
@@ -410,6 +434,12 @@ mod tests {
                 .map(|(_, r)| r.clone())
                 .ok_or_else(|| FirestoreError::NotFound(subdomain.to_string()))
         }
+        async fn get_device_versioned(
+            &self,
+            subdomain: &str,
+        ) -> Result<(DeviceRecord, UpdateTime), FirestoreError> {
+            Ok((self.get_device(subdomain).await?, LISTED_AT))
+        }
         async fn find_device_by_uid(
             &self,
             _uid: &str,
@@ -436,12 +466,28 @@ mod tests {
         ) -> Result<(), FirestoreError> {
             Ok(())
         }
+        async fn put_device_if(
+            &self,
+            _subdomain: &str,
+            _record: &DeviceRecord,
+            _read_at: UpdateTime,
+        ) -> Result<UpdateTime, FirestoreError> {
+            Ok(LISTED_AT)
+        }
         async fn update_device_fields(
             &self,
             _subdomain: &str,
             _updates: &[crate::firestore::DeviceFieldUpdate],
         ) -> Result<(), FirestoreError> {
             Ok(())
+        }
+        async fn update_device_fields_if(
+            &self,
+            _subdomain: &str,
+            _updates: &[crate::firestore::DeviceFieldUpdate],
+            _read_at: UpdateTime,
+        ) -> Result<UpdateTime, FirestoreError> {
+            Ok(LISTED_AT)
         }
         async fn set_device_last_seen(
             &self,
@@ -457,6 +503,15 @@ mod tests {
                 .push(subdomain.to_string());
             Ok(())
         }
+        async fn delete_device_if(
+            &self,
+            subdomain: &str,
+            read_at: UpdateTime,
+        ) -> Result<(), FirestoreError> {
+            // Nothing here changes a device record, so each is still as listed.
+            assert_eq!(read_at, LISTED_AT);
+            self.delete_device(subdomain).await
+        }
         async fn put_pending_cert(&self, _s: &str, _p: &PendingCert) -> Result<(), FirestoreError> {
             Ok(())
         }
@@ -466,8 +521,14 @@ mod tests {
         async fn delete_pending_cert(&self, _s: &str) -> Result<(), FirestoreError> {
             Ok(())
         }
-        async fn list_devices(&self) -> Result<Vec<(String, DeviceRecord)>, FirestoreError> {
-            Ok(self.devices.lock().unwrap().clone())
+        async fn list_devices(
+            &self,
+        ) -> Result<Vec<(String, DeviceRecord, UpdateTime)>, FirestoreError> {
+            let devices = self.devices.lock().unwrap();
+            Ok(devices
+                .iter()
+                .map(|(s, r)| (s.clone(), r.clone(), LISTED_AT))
+                .collect())
         }
         async fn list_pending_certs(&self) -> Result<Vec<(String, PendingCert)>, FirestoreError> {
             Ok(Vec::new())

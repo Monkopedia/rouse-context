@@ -26,7 +26,40 @@ pub enum FirestoreError {
     /// document with an empty one.
     #[error("no fields to update: {0}")]
     EmptyUpdate(String),
+    /// A conditional write found the document changed since the
+    /// [`UpdateTime`] it was based on (Firestore `FAILED_PRECONDITION`). The
+    /// document is untouched; read it again before deciding what to write.
+    #[error("document changed since it was read: {0}")]
+    PreconditionFailed(String),
 }
+
+/// When a device document was last written: Firestore's `updateTime`.
+///
+/// Every write to a document moves it forward, so it orders the writes to one
+/// document. Read with the record and passed back to a conditional write
+/// (`put_device_if`, `update_device_fields_if`, `delete_device_if`), it makes
+/// that write fail with [`FirestoreError::PreconditionFailed`] instead of
+/// landing over a newer record (#945).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UpdateTime(pub SystemTime);
+
+impl UpdateTime {
+    /// The update time of a write to a document last written at `previous`
+    /// (`None` for a new document), for in-memory clients: the current time,
+    /// but always later than `previous`, as Firestore guarantees.
+    pub fn next(previous: Option<UpdateTime>) -> UpdateTime {
+        let now = SystemTime::now();
+        UpdateTime(match previous {
+            Some(UpdateTime(prev)) if now <= prev => prev + std::time::Duration::from_micros(1),
+            _ => now,
+        })
+    }
+}
+
+/// How many times a handler reads a device record and attempts its
+/// conditional write before giving up because other writes keep landing in
+/// between (#945).
+pub const DEVICE_WRITE_ATTEMPTS: usize = 3;
 
 /// Which push transport the relay uses to wake a device.
 ///
@@ -334,6 +367,13 @@ pub trait FirestoreClient: Send + Sync {
     /// Get a device record by subdomain.
     async fn get_device(&self, subdomain: &str) -> Result<DeviceRecord, FirestoreError>;
 
+    /// Get a device record by subdomain, with when it was last written. Pass
+    /// the [`UpdateTime`] to a conditional write based on this read.
+    async fn get_device_versioned(
+        &self,
+        subdomain: &str,
+    ) -> Result<(DeviceRecord, UpdateTime), FirestoreError>;
+
     /// Find the subdomain registered to a Firebase UID (if any).
     async fn find_device_by_uid(
         &self,
@@ -381,6 +421,29 @@ pub trait FirestoreClient: Send + Sync {
         updates: &[DeviceFieldUpdate],
     ) -> Result<(), FirestoreError>;
 
+    /// [`Self::put_device`], but only if the record was last written at
+    /// `read_at`. Returns the record's new [`UpdateTime`]. A record changed
+    /// since yields [`FirestoreError::PreconditionFailed`] and a missing one
+    /// [`FirestoreError::NotFound`]; neither writes anything.
+    async fn put_device_if(
+        &self,
+        subdomain: &str,
+        record: &DeviceRecord,
+        read_at: UpdateTime,
+    ) -> Result<UpdateTime, FirestoreError>;
+
+    /// [`Self::update_device_fields`], but only if the record was last
+    /// written at `read_at`, for a write whose values derive from that read.
+    /// Returns the record's new [`UpdateTime`]. A record changed since yields
+    /// [`FirestoreError::PreconditionFailed`] and a missing one
+    /// [`FirestoreError::NotFound`]; neither writes anything.
+    async fn update_device_fields_if(
+        &self,
+        subdomain: &str,
+        updates: &[DeviceFieldUpdate],
+        read_at: UpdateTime,
+    ) -> Result<UpdateTime, FirestoreError>;
+
     /// Set only the `last_seen` field of an existing device record, leaving
     /// every other field as stored. Never creates a record: a missing device
     /// yields [`FirestoreError::NotFound`].
@@ -392,6 +455,16 @@ pub trait FirestoreClient: Send + Sync {
 
     /// Delete a device record.
     async fn delete_device(&self, subdomain: &str) -> Result<(), FirestoreError>;
+
+    /// Delete a device record only if it was last written at `read_at`, for
+    /// a deletion decided from that read. A record changed since yields
+    /// [`FirestoreError::PreconditionFailed`] and a missing one
+    /// [`FirestoreError::NotFound`]; neither deletes anything.
+    async fn delete_device_if(
+        &self,
+        subdomain: &str,
+        read_at: UpdateTime,
+    ) -> Result<(), FirestoreError>;
 
     /// Store a pending cert record.
     async fn put_pending_cert(
@@ -406,8 +479,9 @@ pub trait FirestoreClient: Send + Sync {
     /// Delete a pending cert record.
     async fn delete_pending_cert(&self, subdomain: &str) -> Result<(), FirestoreError>;
 
-    /// List all device records. Returns (subdomain, record) pairs.
-    async fn list_devices(&self) -> Result<Vec<(String, DeviceRecord)>, FirestoreError>;
+    /// List all device records, each with when it was last written.
+    async fn list_devices(&self)
+        -> Result<Vec<(String, DeviceRecord, UpdateTime)>, FirestoreError>;
 
     /// List all pending cert records. Returns (subdomain, pending_cert) pairs.
     async fn list_pending_certs(&self) -> Result<Vec<(String, PendingCert)>, FirestoreError>;

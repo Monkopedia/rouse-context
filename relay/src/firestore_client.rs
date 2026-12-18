@@ -5,7 +5,7 @@
 
 use crate::firestore::{
     DeviceFieldUpdate, DeviceRecord, FirestoreClient, FirestoreError, PendingCert,
-    SubdomainReservation,
+    SubdomainReservation, UpdateTime,
 };
 use crate::google_auth::TokenProvider;
 use async_trait::async_trait;
@@ -64,7 +64,10 @@ impl RealFirestoreClient {
     }
 
     /// Map an HTTP response status to a `FirestoreError`, returning `Ok(resp)` on 2xx.
-    fn map_status(resp: reqwest::Response, path: &str) -> Result<reqwest::Response, PendingError> {
+    async fn map_status(
+        resp: reqwest::Response,
+        path: &str,
+    ) -> Result<reqwest::Response, PendingError> {
         let status = resp.status().as_u16();
         match status {
             200..=299 => Ok(resp),
@@ -75,6 +78,18 @@ impl RealFirestoreClient {
                 path.to_string(),
             ))),
             401 | 403 => Err(PendingError::AuthRetry(status)),
+            // A failed `currentDocument` precondition is a 400 whose error
+            // status says so; other 400s are plain errors.
+            400 => {
+                let body = resp.text().await.unwrap_or_default();
+                let failed_precondition = serde_json::from_str::<serde_json::Value>(&body)
+                    .is_ok_and(|v| v["error"]["status"] == "FAILED_PRECONDITION");
+                Err(PendingError::Final(if failed_precondition {
+                    FirestoreError::PreconditionFailed(path.to_string())
+                } else {
+                    FirestoreError::Http(format!("Firestore returned 400 for {path}: {body}"))
+                }))
+            }
             _ => Err(PendingError::Final(FirestoreError::Http(format!(
                 "Firestore returned {status} for {path}"
             )))),
@@ -100,7 +115,7 @@ impl RealFirestoreClient {
             .send()
             .await
             .map_err(|e| FirestoreError::Http(e.to_string()))?;
-        match Self::map_status(resp, path) {
+        match Self::map_status(resp, path).await {
             Ok(r) => Ok(r),
             Err(PendingError::AuthRetry(status)) => {
                 warn!(status, path, "Firestore auth error, retrying");
@@ -109,7 +124,9 @@ impl RealFirestoreClient {
                     .send()
                     .await
                     .map_err(|e| FirestoreError::Http(e.to_string()))?;
-                Self::map_status(resp, path).map_err(PendingError::into_final)
+                Self::map_status(resp, path)
+                    .await
+                    .map_err(PendingError::into_final)
             }
             Err(PendingError::Final(e)) => Err(e),
         }
@@ -163,6 +180,41 @@ impl RealFirestoreClient {
         })
         .await
     }
+
+    /// PATCH `fields` of `devices/{subdomain}` under an update mask naming
+    /// exactly those fields, with the `currentDocument` precondition
+    /// `precondition` (a query parameter name and value).
+    async fn patch_device(
+        &self,
+        subdomain: &str,
+        fields: serde_json::Map<String, serde_json::Value>,
+        precondition: (&str, &str),
+    ) -> Result<reqwest::Response, FirestoreError> {
+        let path = format!("devices/{subdomain}");
+        let mut query: Vec<(&str, &str)> = fields
+            .keys()
+            .map(|k| ("updateMask.fieldPaths", k.as_str()))
+            .collect();
+        query.push(precondition);
+        let body = serde_json::json!({ "fields": fields });
+        self.authenticated_request_with_retry(&path, |url, token| {
+            self.http
+                .patch(url)
+                .query(&query)
+                .bearer_auth(token)
+                .json(&body)
+        })
+        .await
+    }
+
+    /// The new `updateTime` of the document a successful PATCH returned.
+    async fn written_update_time(resp: reqwest::Response) -> Result<UpdateTime, FirestoreError> {
+        let doc: Document = resp
+            .json()
+            .await
+            .map_err(|e| FirestoreError::Serialization(e.to_string()))?;
+        doc.update_time()
+    }
 }
 
 /// Internal enum to distinguish retriable auth errors from final errors
@@ -192,6 +244,35 @@ struct Document {
     name: String,
     #[serde(default)]
     fields: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, rename = "updateTime")]
+    update_time: Option<String>,
+}
+
+impl Document {
+    /// The document's `updateTime`, which Firestore returns on every read
+    /// and write of a stored document.
+    fn update_time(&self) -> Result<UpdateTime, FirestoreError> {
+        let raw = self.update_time.as_deref().ok_or_else(|| {
+            FirestoreError::Serialization(format!("no updateTime on {}", self.name))
+        })?;
+        parse_update_time(raw)
+    }
+}
+
+/// Parse an `updateTime` to the nanosecond: unlike stored timestamp fields,
+/// it is compared exactly when sent back as a precondition.
+fn parse_update_time(s: &str) -> Result<UpdateTime, FirestoreError> {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        .map(|dt| UpdateTime(dt.into()))
+        .map_err(|e| FirestoreError::Serialization(format!("invalid updateTime '{s}': {e}")))
+}
+
+/// Format an [`UpdateTime`] as the RFC 3339 `currentDocument.updateTime`
+/// precondition value, keeping every fractional digit.
+fn format_update_time(t: UpdateTime) -> String {
+    time::OffsetDateTime::from(t.0)
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
 }
 
 /// Wrapper for the structured query response.
@@ -420,6 +501,20 @@ fn device_record_to_fields(record: &DeviceRecord) -> serde_json::Map<String, ser
     fields
 }
 
+/// The Firestore fields `updates` set, as [`device_field_update_to_field`]
+/// encodes them.
+fn device_field_updates_to_fields(
+    updates: &[DeviceFieldUpdate],
+) -> serde_json::Map<String, serde_json::Value> {
+    updates
+        .iter()
+        .map(|update| {
+            let (name, value) = device_field_update_to_field(update);
+            (name.to_string(), value)
+        })
+        .collect()
+}
+
 /// The Firestore field name and value [`device_record_to_fields`] uses for
 /// the field `update` sets.
 fn device_field_update_to_field(update: &DeviceFieldUpdate) -> (&'static str, serde_json::Value) {
@@ -554,6 +649,19 @@ impl FirestoreClient for RealFirestoreClient {
             .await
             .map_err(|e| FirestoreError::Serialization(e.to_string()))?;
         device_record_from_fields(&doc.fields)
+    }
+
+    async fn get_device_versioned(
+        &self,
+        subdomain: &str,
+    ) -> Result<(DeviceRecord, UpdateTime), FirestoreError> {
+        let path = format!("devices/{subdomain}");
+        let resp = self.get_with_retry(&path).await?;
+        let doc: Document = resp
+            .json()
+            .await
+            .map_err(|e| FirestoreError::Serialization(e.to_string()))?;
+        Ok((device_record_from_fields(&doc.fields)?, doc.update_time()?))
     }
 
     async fn find_device_by_uid(
@@ -707,6 +815,25 @@ impl FirestoreClient for RealFirestoreClient {
         Ok(())
     }
 
+    async fn put_device_if(
+        &self,
+        subdomain: &str,
+        record: &DeviceRecord,
+        read_at: UpdateTime,
+    ) -> Result<UpdateTime, FirestoreError> {
+        // As `put_device`, but the `updateTime` precondition makes Firestore
+        // refuse the write if anything changed the record since `read_at`.
+        let read_at = format_update_time(read_at);
+        let resp = self
+            .patch_device(
+                subdomain,
+                device_record_to_fields(record),
+                ("currentDocument.updateTime", &read_at),
+            )
+            .await?;
+        Self::written_update_time(resp).await
+    }
+
     async fn update_device_fields(
         &self,
         subdomain: &str,
@@ -720,27 +847,36 @@ impl FirestoreClient for RealFirestoreClient {
             // With no mask, the PATCH would replace the whole document.
             return Err(FirestoreError::EmptyUpdate(subdomain.to_string()));
         }
-        let path = format!("devices/{subdomain}");
-        let mut fields = serde_json::Map::new();
-        for update in updates {
-            let (name, value) = device_field_update_to_field(update);
-            fields.insert(name.to_string(), value);
-        }
-        let mut query: Vec<(&str, &str)> = fields
-            .keys()
-            .map(|k| ("updateMask.fieldPaths", k.as_str()))
-            .collect();
-        query.push(("currentDocument.exists", "true"));
-        let body = serde_json::json!({ "fields": fields });
-        self.authenticated_request_with_retry(&path, |url, token| {
-            self.http
-                .patch(url)
-                .query(&query)
-                .bearer_auth(token)
-                .json(&body)
-        })
+        self.patch_device(
+            subdomain,
+            device_field_updates_to_fields(updates),
+            ("currentDocument.exists", "true"),
+        )
         .await?;
         Ok(())
+    }
+
+    async fn update_device_fields_if(
+        &self,
+        subdomain: &str,
+        updates: &[DeviceFieldUpdate],
+        read_at: UpdateTime,
+    ) -> Result<UpdateTime, FirestoreError> {
+        // As `update_device_fields`, but the `updateTime` precondition makes
+        // Firestore refuse the write if anything changed the record since
+        // `read_at`; it also implies the record exists.
+        if updates.is_empty() {
+            return Err(FirestoreError::EmptyUpdate(subdomain.to_string()));
+        }
+        let read_at = format_update_time(read_at);
+        let resp = self
+            .patch_device(
+                subdomain,
+                device_field_updates_to_fields(updates),
+                ("currentDocument.updateTime", &read_at),
+            )
+            .await?;
+        Self::written_update_time(resp).await
     }
 
     async fn set_device_last_seen(
@@ -777,6 +913,23 @@ impl FirestoreClient for RealFirestoreClient {
         }
     }
 
+    async fn delete_device_if(
+        &self,
+        subdomain: &str,
+        read_at: UpdateTime,
+    ) -> Result<(), FirestoreError> {
+        let path = format!("devices/{subdomain}");
+        let read_at = format_update_time(read_at);
+        self.authenticated_request_with_retry(&path, |url, token| {
+            self.http
+                .delete(url)
+                .query(&[("currentDocument.updateTime", read_at.as_str())])
+                .bearer_auth(token)
+        })
+        .await?;
+        Ok(())
+    }
+
     async fn put_pending_cert(
         &self,
         subdomain: &str,
@@ -807,7 +960,9 @@ impl FirestoreClient for RealFirestoreClient {
         }
     }
 
-    async fn list_devices(&self) -> Result<Vec<(String, DeviceRecord)>, FirestoreError> {
+    async fn list_devices(
+        &self,
+    ) -> Result<Vec<(String, DeviceRecord, UpdateTime)>, FirestoreError> {
         let mut results = Vec::new();
         let mut page_token: Option<String> = None;
 
@@ -849,8 +1004,10 @@ impl FirestoreClient for RealFirestoreClient {
 
             for doc in &list.documents {
                 let id = doc_id_from_name(&doc.name);
-                match device_record_from_fields(&doc.fields) {
-                    Ok(record) => results.push((id, record)),
+                match device_record_from_fields(&doc.fields)
+                    .and_then(|record| Ok((record, doc.update_time()?)))
+                {
+                    Ok((record, update_time)) => results.push((id, record, update_time)),
                     Err(e) => {
                         warn!(doc_name = %doc.name, "Skipping malformed device document: {e}");
                     }
@@ -1405,6 +1562,149 @@ mod tests {
                 "{update:?} must change the sample record"
             );
         }
+    }
+
+    /// A conditional write sends the record's `updateTime` back as the
+    /// `currentDocument.updateTime` precondition, exactly as Firestore gave
+    /// it, and returns the `updateTime` of the document Firestore answers
+    /// with.
+    #[tokio::test]
+    async fn conditional_device_writes_send_update_time_precondition() {
+        use axum::extract::{RawQuery, State as AxState};
+        use std::sync::Mutex;
+
+        const READ_AT: &str = "2026-12-17T04:15:27.123456Z";
+        const WRITTEN_AT: &str = "2026-12-17T04:15:28.5Z";
+        type Seen = Arc<Mutex<Vec<String>>>;
+        async fn record(
+            AxState(seen): AxState<Seen>,
+            RawQuery(q): RawQuery,
+        ) -> axum::Json<serde_json::Value> {
+            seen.lock()
+                .unwrap()
+                .push(q.unwrap_or_default().replace("%3A", ":"));
+            axum::Json(serde_json::json!({
+                "name": "projects/p/databases/(default)/documents/devices/dev",
+                "fields": {},
+                "updateTime": WRITTEN_AT,
+            }))
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route("/devices/{id}", axum::routing::patch(record).delete(record))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client =
+            RealFirestoreClient::with_base_url(format!("http://{addr}"), Arc::new(StaticToken));
+        let read_at = parse_update_time(READ_AT).unwrap();
+        let written_at = parse_update_time(WRITTEN_AT).unwrap();
+        let update = [DeviceFieldUpdate::FcmToken("tok".to_string())];
+        assert_eq!(
+            client
+                .update_device_fields_if("dev", &update, read_at)
+                .await
+                .unwrap(),
+            written_at
+        );
+        assert_eq!(
+            client
+                .put_device_if("dev", &sample_device_record(), read_at)
+                .await
+                .unwrap(),
+            written_at
+        );
+        client.delete_device_if("dev", read_at).await.unwrap();
+
+        let precondition = format!("currentDocument.updateTime={READ_AT}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        for query in seen.iter() {
+            let params: Vec<&str> = query.split('&').collect();
+            assert!(params.contains(&precondition.as_str()), "{query}");
+            assert!(!query.contains("currentDocument.exists"), "{query}");
+        }
+        assert!(seen[0].contains("updateMask.fieldPaths=fcm_token"));
+        assert!(seen[1].contains("updateMask.fieldPaths=public_key"));
+
+        server.abort();
+    }
+
+    /// A 400 is a failed precondition only when its error status says so.
+    #[tokio::test]
+    async fn failed_precondition_is_told_apart_from_other_400s() {
+        use axum::http::StatusCode;
+
+        async fn failed_precondition() -> (StatusCode, axum::Json<serde_json::Value>) {
+            (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({ "error": {
+                    "code": 400,
+                    "message": "the stored version does not match the required base version",
+                    "status": "FAILED_PRECONDITION",
+                }})),
+            )
+        }
+        async fn invalid_argument() -> (StatusCode, axum::Json<serde_json::Value>) {
+            (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({ "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                }})),
+            )
+        }
+        let app = axum::Router::new()
+            .route(
+                "/devices/changed",
+                axum::routing::patch(failed_precondition),
+            )
+            .route("/devices/bad", axum::routing::patch(invalid_argument));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client =
+            RealFirestoreClient::with_base_url(format!("http://{addr}"), Arc::new(StaticToken));
+        let read_at = UpdateTime(UNIX_EPOCH);
+        let update = [DeviceFieldUpdate::FcmToken("tok".to_string())];
+        let changed = client
+            .update_device_fields_if("changed", &update, read_at)
+            .await;
+        assert!(
+            matches!(changed, Err(FirestoreError::PreconditionFailed(_))),
+            "{changed:?}"
+        );
+        let bad = client
+            .update_device_fields_if("bad", &update, read_at)
+            .await;
+        assert!(matches!(bad, Err(FirestoreError::Http(_))), "{bad:?}");
+
+        server.abort();
+    }
+
+    /// An `updateTime` survives parsing and formatting to the nanosecond, so
+    /// a precondition names exactly the version that was read.
+    #[test]
+    fn update_time_round_trips_exactly() {
+        for raw in [
+            "2026-12-17T04:15:27Z",
+            "2026-12-17T04:15:27.5Z",
+            "2026-12-17T04:15:27.123456Z",
+            "2026-12-17T04:15:27.123456789Z",
+        ] {
+            let parsed = parse_update_time(raw).unwrap();
+            assert_eq!(
+                parse_update_time(&format_update_time(parsed)).unwrap(),
+                parsed
+            );
+        }
+        assert!(
+            parse_update_time("2026-12-17T04:15:27.000001Z").unwrap()
+                > parse_update_time("2026-12-17T04:15:27Z").unwrap()
+        );
     }
 
     /// An empty field list must be refused without a request: a PATCH with

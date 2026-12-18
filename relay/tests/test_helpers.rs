@@ -13,7 +13,7 @@ use rouse_relay::firebase_auth::{FirebaseAuth, FirebaseAuthError, FirebaseClaims
 #[allow(unused_imports)]
 use rouse_relay::firestore::{
     DeviceFieldUpdate, DeviceRecord, FirestoreClient, FirestoreError, PendingCert,
-    SubdomainReservation,
+    SubdomainReservation, UpdateTime,
 };
 #[allow(unused_imports)]
 use std::collections::HashMap;
@@ -24,6 +24,11 @@ use std::sync::{Arc, Mutex};
 #[allow(dead_code)]
 pub struct MockFirestore {
     pub devices: Mutex<HashMap<String, DeviceRecord>>,
+    /// Update time of each record in `devices`, moved forward by every write
+    /// through the trait, and checked by its conditional writes as Firestore
+    /// checks a `currentDocument.updateTime` precondition. Always locked
+    /// after `devices`.
+    pub update_times: Mutex<HashMap<String, UpdateTime>>,
     pub pending_certs: Mutex<HashMap<String, PendingCert>>,
     pub reservations: Mutex<HashMap<String, SubdomainReservation>>,
     /// Every `set_device_last_seen` call, in order, as (subdomain, time).
@@ -74,6 +79,7 @@ impl MockFirestore {
     pub fn new() -> Self {
         Self {
             devices: Mutex::new(HashMap::new()),
+            update_times: Mutex::new(HashMap::new()),
             pending_certs: Mutex::new(HashMap::new()),
             reservations: Mutex::new(HashMap::new()),
             last_seen_writes: Mutex::new(Vec::new()),
@@ -170,7 +176,47 @@ impl MockFirestore {
             .lock()
             .unwrap()
             .insert(subdomain.to_string(), record);
+        self.touch(subdomain);
         self
+    }
+
+    /// Record a write to `subdomain`'s device record; returns its new update
+    /// time. Call with `devices` locked, so the write and its time are one
+    /// atomic step.
+    fn touch(&self, subdomain: &str) -> UpdateTime {
+        let mut times = self.update_times.lock().unwrap();
+        let at = UpdateTime::next(times.get(subdomain).copied());
+        times.insert(subdomain.to_string(), at);
+        at
+    }
+
+    /// The update time of `subdomain`'s record. A record put in `devices`
+    /// directly, without a write through the trait, reads as written at the
+    /// epoch.
+    fn update_time(&self, subdomain: &str) -> UpdateTime {
+        self.update_times
+            .lock()
+            .unwrap()
+            .get(subdomain)
+            .copied()
+            .unwrap_or(UpdateTime(std::time::SystemTime::UNIX_EPOCH))
+    }
+
+    /// Fail unless `subdomain`'s record exists and was last written at
+    /// `read_at`. Call with `devices` locked.
+    fn check_precondition(
+        &self,
+        devices: &HashMap<String, DeviceRecord>,
+        subdomain: &str,
+        read_at: UpdateTime,
+    ) -> Result<(), FirestoreError> {
+        if !devices.contains_key(subdomain) {
+            return Err(FirestoreError::NotFound(subdomain.to_string()));
+        }
+        if self.update_time(subdomain) != read_at {
+            return Err(FirestoreError::PreconditionFailed(subdomain.to_string()));
+        }
+        Ok(())
     }
 
     pub fn with_reservation(self, subdomain: &str, reservation: SubdomainReservation) -> Self {
@@ -185,14 +231,21 @@ impl MockFirestore {
 #[async_trait]
 impl FirestoreClient for MockFirestore {
     async fn get_device(&self, subdomain: &str) -> Result<DeviceRecord, FirestoreError> {
+        Ok(self.get_device_versioned(subdomain).await?.0)
+    }
+
+    async fn get_device_versioned(
+        &self,
+        subdomain: &str,
+    ) -> Result<(DeviceRecord, UpdateTime), FirestoreError> {
         *self.get_device_calls.lock().unwrap() += 1;
-        let record = self
-            .devices
-            .lock()
-            .unwrap()
-            .get(subdomain)
-            .cloned()
-            .ok_or_else(|| FirestoreError::NotFound(subdomain.to_string()));
+        let record = {
+            let devices = self.devices.lock().unwrap();
+            devices
+                .get(subdomain)
+                .map(|r| (r.clone(), self.update_time(subdomain)))
+                .ok_or_else(|| FirestoreError::NotFound(subdomain.to_string()))
+        };
         let gate = self.get_device_gate.lock().unwrap().take();
         if let Some(gate) = gate {
             let _ = gate.read.send(());
@@ -239,6 +292,7 @@ impl FirestoreClient for MockFirestore {
             return Err(FirestoreError::AlreadyExists(subdomain.to_string()));
         }
         devices.insert(subdomain.to_string(), record.clone());
+        self.touch(subdomain);
         Ok(())
     }
 
@@ -254,7 +308,28 @@ impl FirestoreClient for MockFirestore {
         let mut record = record.clone();
         record.last_seen = devices.get(subdomain).and_then(|r| r.last_seen);
         devices.insert(subdomain.to_string(), record);
+        self.touch(subdomain);
         Ok(())
+    }
+
+    async fn put_device_if(
+        &self,
+        subdomain: &str,
+        record: &DeviceRecord,
+        read_at: UpdateTime,
+    ) -> Result<UpdateTime, FirestoreError> {
+        self.count_device_write()?;
+        self.pass_device_write_gate().await;
+        let written_at = {
+            let mut devices = self.devices.lock().unwrap();
+            self.check_precondition(&devices, subdomain, read_at)?;
+            let mut record = record.clone();
+            record.last_seen = devices[subdomain].last_seen;
+            devices.insert(subdomain.to_string(), record);
+            self.touch(subdomain)
+        };
+        self.pass_device_write_committed_gate().await;
+        Ok(written_at)
     }
 
     async fn update_device_fields(
@@ -275,9 +350,34 @@ impl FirestoreClient for MockFirestore {
             for update in updates {
                 update.apply(record);
             }
+            self.touch(subdomain);
         }
         self.pass_device_write_committed_gate().await;
         Ok(())
+    }
+
+    async fn update_device_fields_if(
+        &self,
+        subdomain: &str,
+        updates: &[DeviceFieldUpdate],
+        read_at: UpdateTime,
+    ) -> Result<UpdateTime, FirestoreError> {
+        if updates.is_empty() {
+            return Err(FirestoreError::EmptyUpdate(subdomain.to_string()));
+        }
+        self.count_device_write()?;
+        self.pass_device_write_gate().await;
+        let written_at = {
+            let mut devices = self.devices.lock().unwrap();
+            self.check_precondition(&devices, subdomain, read_at)?;
+            let record = devices.get_mut(subdomain).unwrap();
+            for update in updates {
+                update.apply(record);
+            }
+            self.touch(subdomain)
+        };
+        self.pass_device_write_committed_gate().await;
+        Ok(written_at)
     }
 
     async fn set_device_last_seen(
@@ -290,6 +390,7 @@ impl FirestoreClient for MockFirestore {
             .get_mut(subdomain)
             .ok_or_else(|| FirestoreError::NotFound(subdomain.to_string()))?;
         record.last_seen = Some(last_seen);
+        self.touch(subdomain);
         self.last_seen_writes
             .lock()
             .unwrap()
@@ -298,7 +399,21 @@ impl FirestoreClient for MockFirestore {
     }
 
     async fn delete_device(&self, subdomain: &str) -> Result<(), FirestoreError> {
-        self.devices.lock().unwrap().remove(subdomain);
+        let mut devices = self.devices.lock().unwrap();
+        devices.remove(subdomain);
+        self.update_times.lock().unwrap().remove(subdomain);
+        Ok(())
+    }
+
+    async fn delete_device_if(
+        &self,
+        subdomain: &str,
+        read_at: UpdateTime,
+    ) -> Result<(), FirestoreError> {
+        let mut devices = self.devices.lock().unwrap();
+        self.check_precondition(&devices, subdomain, read_at)?;
+        devices.remove(subdomain);
+        self.update_times.lock().unwrap().remove(subdomain);
         Ok(())
     }
 
@@ -331,11 +446,13 @@ impl FirestoreClient for MockFirestore {
         Ok(())
     }
 
-    async fn list_devices(&self) -> Result<Vec<(String, DeviceRecord)>, FirestoreError> {
+    async fn list_devices(
+        &self,
+    ) -> Result<Vec<(String, DeviceRecord, UpdateTime)>, FirestoreError> {
         let devices = self.devices.lock().unwrap();
         Ok(devices
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| (k.clone(), v.clone(), self.update_time(k)))
             .collect())
     }
 

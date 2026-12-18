@@ -12,6 +12,8 @@ use std::sync::Mutex;
 use std::time::Instant;
 use tokio::sync::broadcast;
 
+use crate::firestore::UpdateTime;
+
 /// Default cap on `valid_secrets_cache` entries. See
 /// `ServerConfig::cache_capacity` for rationale.
 pub const DEFAULT_CACHE_CAPACITY: usize = 10_000;
@@ -70,9 +72,32 @@ struct SecretsCache {
     entries: LruCache<String, CachedSecrets>,
     /// Count of all writes so far.
     writes: u64,
-    /// Subdomains of the last `RECENT_WRITES_CAPACITY` writes, oldest first;
-    /// the back is write number `writes`.
-    recent_writes: VecDeque<String>,
+    /// Subdomains of the last `RECENT_WRITES_CAPACITY` writes, oldest first,
+    /// each with the Firestore update time it cached if known (#945); the
+    /// back is write number `writes`.
+    recent_writes: VecDeque<(String, Option<UpdateTime>)>,
+}
+
+impl SecretsCache {
+    /// Record a write to `subdomain`'s entry in `recent_writes`.
+    fn record_write(&mut self, subdomain: &str, written_at: Option<UpdateTime>) {
+        self.writes += 1;
+        if self.recent_writes.len() == RECENT_WRITES_CAPACITY {
+            self.recent_writes.pop_front();
+        }
+        self.recent_writes
+            .push_back((subdomain.to_string(), written_at));
+    }
+
+    /// The writes recorded since the count was `writes_before`, newest
+    /// first, or `None` if more landed than `recent_writes` still holds.
+    fn writes_since(
+        &self,
+        writes_before: u64,
+    ) -> Option<impl Iterator<Item = &(String, Option<UpdateTime>)>> {
+        let since = usize::try_from(self.writes - writes_before).unwrap_or(usize::MAX);
+        (since <= self.recent_writes.len()).then(|| self.recent_writes.iter().rev().take(since))
+    }
 }
 
 /// Info about an active mux connection for a device.
@@ -141,11 +166,47 @@ impl RelayState {
         cache
             .entries
             .put(subdomain.to_string(), CachedSecrets { valid, stale });
-        cache.writes += 1;
-        if cache.recent_writes.len() == RECENT_WRITES_CAPACITY {
-            cache.recent_writes.pop_front();
+        cache.record_write(subdomain, None);
+    }
+
+    /// [`set_secrets_cache`](Self::set_secrets_cache) for secrets a
+    /// conditional Firestore write stored at `written_at`, so that of two
+    /// writes for one device the cache keeps the later one's secrets, whatever
+    /// order their callers get here in (#945).
+    ///
+    /// `writes_before` is [`secrets_cache_writes`](Self::secrets_cache_writes)
+    /// taken before the Firestore read the write was based on. Any write to
+    /// the device that Firestore stored after this one reached the cache
+    /// after that, so it is among the writes recorded since. If one of them
+    /// is later, the entry is left alone. If more writes landed than are
+    /// remembered, so a later one cannot be ruled out, the entry is dropped:
+    /// the next lookup reads Firestore.
+    pub fn set_written_secrets_cache(
+        &self,
+        subdomain: &str,
+        valid: Vec<String>,
+        stale: Vec<String>,
+        written_at: UpdateTime,
+        writes_before: u64,
+    ) {
+        let mut cache = self
+            .valid_secrets_cache
+            .lock()
+            .expect("valid_secrets_cache mutex poisoned");
+        match cache.writes_since(writes_before).map(|mut writes| {
+            writes.any(|(s, at)| s == subdomain && at.is_some_and(|at| at > written_at))
+        }) {
+            Some(false) => {
+                cache
+                    .entries
+                    .put(subdomain.to_string(), CachedSecrets { valid, stale });
+            }
+            Some(true) => {}
+            None => {
+                cache.entries.pop(subdomain);
+            }
         }
-        cache.recent_writes.push_back(subdomain.to_string());
+        cache.record_write(subdomain, Some(written_at));
     }
 
     /// Count of [`set_secrets_cache`](Self::set_secrets_cache) calls so far.
@@ -182,15 +243,10 @@ impl RelayState {
         if let Some(entry) = cache.entries.get(subdomain) {
             return Some(entry.clone());
         }
-        let since = usize::try_from(cache.writes - writes_before_read).unwrap_or(usize::MAX);
-        if since > cache.recent_writes.len()
-            || cache
-                .recent_writes
-                .iter()
-                .rev()
-                .take(since)
-                .any(|s| s == subdomain)
-        {
+        let written_during_read = cache
+            .writes_since(writes_before_read)
+            .is_none_or(|mut writes| writes.any(|(s, _)| s == subdomain));
+        if written_during_read {
             return None;
         }
         let entry = CachedSecrets { valid, stale };
@@ -414,5 +470,60 @@ mod tests {
             state.set_valid_secrets_cache(&format!("other-{i}"), Vec::new());
         }
         assert!(seed(&state, before).is_none(), "ring overflowed");
+    }
+
+    /// #945: of two conditional writes for one device, the cache keeps the
+    /// one Firestore stored later, whichever caller gets there last, even
+    /// once the later entry was evicted. If too many writes landed to tell,
+    /// the entry is dropped rather than risk keeping an older one.
+    #[test]
+    fn written_cache_keeps_later_firestore_write() {
+        use std::time::{Duration, SystemTime};
+        let at = |micros| UpdateTime(SystemTime::UNIX_EPOCH + Duration::from_micros(micros));
+        let valid = |state: &RelayState| state.get_valid_secrets_cache("dev");
+        let write = |state: &RelayState, secret: &str, written_at, before| {
+            state.set_written_secrets_cache(
+                "dev",
+                vec![secret.to_string()],
+                Vec::new(),
+                written_at,
+                before,
+            )
+        };
+
+        // Both writes read before either reached the cache; the later
+        // Firestore write reaches it first.
+        let state = RelayState::new();
+        state.set_valid_secrets_cache("dev", vec!["old".to_string()]);
+        let before = state.secrets_cache_writes();
+        write(&state, "later", at(2), before);
+        write(&state, "earlier", at(1), before);
+        assert_eq!(valid(&state), Some(vec!["later".to_string()]));
+
+        // The same, with the later entry evicted in between.
+        let state = RelayState::new();
+        let before = state.secrets_cache_writes();
+        write(&state, "later", at(2), before);
+        state.valid_secrets_cache.lock().unwrap().entries.pop("dev");
+        write(&state, "earlier", at(1), before);
+        assert_eq!(valid(&state), None, "the earlier write must not be cached");
+
+        // In order, each write replaces the entry.
+        let state = RelayState::new();
+        let before = state.secrets_cache_writes();
+        write(&state, "earlier", at(1), before);
+        let before = state.secrets_cache_writes();
+        write(&state, "later", at(2), before);
+        assert_eq!(valid(&state), Some(vec!["later".to_string()]));
+
+        // Too many writes to rule out a later one: no entry.
+        let state = RelayState::new();
+        state.set_valid_secrets_cache("dev", vec!["old".to_string()]);
+        let before = state.secrets_cache_writes();
+        for i in 0..=RECENT_WRITES_CAPACITY {
+            state.set_valid_secrets_cache(&format!("other-{i}"), Vec::new());
+        }
+        write(&state, "new", at(1), before);
+        assert_eq!(valid(&state), None, "ring overflowed");
     }
 }

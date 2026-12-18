@@ -10,7 +10,7 @@ use base64::Engine;
 use rouse_relay::api::{build_router, AppState, ClientIp};
 use rouse_relay::firestore::{
     DeviceFieldUpdate, DeviceRecord, FirestoreClient, FirestoreError, PendingCert, PushKind,
-    SubdomainReservation,
+    SubdomainReservation, UpdateTime,
 };
 use rouse_relay::subdomain::SubdomainGenerator;
 use std::collections::HashMap;
@@ -319,6 +319,12 @@ impl FirestoreClient for StaleReadFirestore {
     async fn get_device(&self, subdomain: &str) -> Result<DeviceRecord, FirestoreError> {
         Err(FirestoreError::NotFound(subdomain.to_string()))
     }
+    async fn get_device_versioned(
+        &self,
+        s: &str,
+    ) -> Result<(DeviceRecord, UpdateTime), FirestoreError> {
+        self.0.get_device_versioned(s).await
+    }
     async fn find_device_by_uid(
         &self,
         uid: &str,
@@ -340,6 +346,23 @@ impl FirestoreClient for StaleReadFirestore {
         tokio::task::yield_now().await;
         self.0.put_device(s, r).await
     }
+    async fn put_device_if(
+        &self,
+        s: &str,
+        r: &DeviceRecord,
+        t: UpdateTime,
+    ) -> Result<UpdateTime, FirestoreError> {
+        tokio::task::yield_now().await;
+        self.0.put_device_if(s, r, t).await
+    }
+    async fn update_device_fields_if(
+        &self,
+        s: &str,
+        u: &[DeviceFieldUpdate],
+        t: UpdateTime,
+    ) -> Result<UpdateTime, FirestoreError> {
+        self.0.update_device_fields_if(s, u, t).await
+    }
     async fn update_device_fields(
         &self,
         s: &str,
@@ -357,6 +380,9 @@ impl FirestoreClient for StaleReadFirestore {
     async fn delete_device(&self, s: &str) -> Result<(), FirestoreError> {
         self.0.delete_device(s).await
     }
+    async fn delete_device_if(&self, s: &str, t: UpdateTime) -> Result<(), FirestoreError> {
+        self.0.delete_device_if(s, t).await
+    }
     async fn put_pending_cert(&self, s: &str, p: &PendingCert) -> Result<(), FirestoreError> {
         self.0.put_pending_cert(s, p).await
     }
@@ -366,7 +392,9 @@ impl FirestoreClient for StaleReadFirestore {
     async fn delete_pending_cert(&self, s: &str) -> Result<(), FirestoreError> {
         self.0.delete_pending_cert(s).await
     }
-    async fn list_devices(&self) -> Result<Vec<(String, DeviceRecord)>, FirestoreError> {
+    async fn list_devices(
+        &self,
+    ) -> Result<Vec<(String, DeviceRecord, UpdateTime)>, FirestoreError> {
         self.0.list_devices().await
     }
     async fn list_pending_certs(&self) -> Result<Vec<(String, PendingCert)>, FirestoreError> {
