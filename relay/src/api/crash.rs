@@ -73,7 +73,7 @@ pub async fn handle_crash(
         }
         Filed(_) => accepted("filed"),
         Appended(_) => accepted("appended"),
-        DroppedDuplicate => accepted("deduplicated"),
+        DroppedDuplicate | Throttled => accepted("deduplicated"),
         DroppedCapped => accepted("rate_capped"),
         NoSink => accepted("accepted"),
     }

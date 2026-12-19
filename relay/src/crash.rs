@@ -290,6 +290,13 @@ pub struct CrashLimitsConfig {
     pub global_window: Duration,
     /// Max NEW issues created across all fingerprints per global window.
     pub global_max_new_issues: u32,
+    /// Minimum gap between GitHub posts (the create, or a recurrence comment)
+    /// for one fingerprint. Reports inside the gap are counted and the count
+    /// goes into the next comment (#948).
+    pub recurrence_comment_interval: Duration,
+    /// Upper bound on tracked fingerprints. `/crash` is unauthenticated, so
+    /// distinct fingerprints must not grow the map without limit.
+    pub max_tracked_fingerprints: usize,
 }
 
 impl Default for CrashLimitsConfig {
@@ -299,6 +306,8 @@ impl Default for CrashLimitsConfig {
             per_fingerprint_max_reports: 5,
             global_window: Duration::from_secs(3600),
             global_max_new_issues: 20,
+            recurrence_comment_interval: Duration::from_secs(600),
+            max_tracked_fingerprints: 1024,
         }
     }
 }
@@ -308,8 +317,12 @@ impl Default for CrashLimitsConfig {
 pub enum CrashDecision {
     /// First sighting (this window) — open a new issue.
     CreateIssue,
-    /// Known fingerprint — append to its existing issue.
-    AppendToIssue(u64),
+    /// Known fingerprint — append to its existing issue. `suppressed` is the
+    /// number of reports throttled or spike-capped since the last post.
+    AppendToIssue { issue: u64, suppressed: u32 },
+    /// Posted for this fingerprint less than `recurrence_comment_interval`
+    /// ago (or a post is in flight): counted for the next comment.
+    Throttled,
     /// Spike-capped: too many reports for this fingerprint this window.
     DropSpikeCapped,
     /// Global cap reached: refuse to open another new issue this window.
@@ -321,6 +334,10 @@ struct FingerprintState {
     window_start: Instant,
     reports_in_window: u32,
     last_seen: Instant,
+    /// When we last created the issue or commented on it (or started to).
+    last_post: Option<Instant>,
+    /// Reports since `last_post` that were not posted.
+    suppressed: u32,
 }
 
 struct DedupInner {
@@ -361,6 +378,9 @@ impl CrashDedup {
             inner.global_new_issues = 0;
         }
 
+        if !inner.fingerprints.contains_key(fp) {
+            self.make_room(&mut inner, now);
+        }
         let entry = inner
             .fingerprints
             .entry(fp.to_string())
@@ -369,8 +389,22 @@ impl CrashDedup {
                 window_start: now,
                 reports_in_window: 0,
                 last_seen: now,
+                last_post: None,
+                suppressed: 0,
             });
         entry.last_seen = now;
+
+        // Recurrence throttle (#948): one crash often arrives as several
+        // reports within seconds. Inside the interval since the last post (or
+        // while the first report's search/create is still in flight) just
+        // count it. Checked before the spike cap so a burst doesn't use up the
+        // cap and starve the comment that carries its count.
+        if let Some(last) = entry.last_post {
+            if now.duration_since(last) < self.cfg.recurrence_comment_interval {
+                entry.suppressed = entry.suppressed.saturating_add(1);
+                return CrashDecision::Throttled;
+            }
+        }
 
         // Roll the per-fingerprint window (keep the known issue number so a
         // recurring crash keeps appending to the same issue across windows).
@@ -381,11 +415,16 @@ impl CrashDedup {
 
         entry.reports_in_window += 1;
         if entry.reports_in_window > self.cfg.per_fingerprint_max_reports {
+            entry.suppressed = entry.suppressed.saturating_add(1);
             return CrashDecision::DropSpikeCapped;
         }
 
         if let Some(number) = entry.issue_number {
-            return CrashDecision::AppendToIssue(number);
+            entry.last_post = Some(now);
+            return CrashDecision::AppendToIssue {
+                issue: number,
+                suppressed: std::mem::take(&mut entry.suppressed),
+            };
         }
 
         // Needs a new issue — check the global backstop.
@@ -393,6 +432,11 @@ impl CrashDedup {
             return CrashDecision::DropGlobalCapped;
         }
         inner.global_new_issues += 1;
+        // Mark the post now, not when it completes, so the rest of a burst is
+        // throttled while this report searches/creates.
+        if let Some(entry) = inner.fingerprints.get_mut(fp) {
+            entry.last_post = Some(now);
+        }
         CrashDecision::CreateIssue
     }
 
@@ -406,15 +450,57 @@ impl CrashDedup {
     }
 
     /// Evict fingerprint entries not seen within 2× the per-fingerprint window
-    /// so the map can't grow without bound. Dropping an idle entry only loses
+    /// so the map stays small between floods; `max_tracked_fingerprints` is the
+    /// hard bound. Dropping an idle entry only loses
     /// dedup for a crash that hasn't recurred in a long time (it would open a
     /// fresh issue next time, which is fine).
     pub fn sweep_expired(&self) {
         self.sweep_expired_at(Instant::now());
     }
 
+    /// A create or comment failed: lift the throttle so the next report can
+    /// retry, and put `unposted` reports back into the suppressed count.
+    pub fn post_failed(&self, fp: &str, unposted: u32) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(entry) = inner.fingerprints.get_mut(fp) {
+            entry.last_post = None;
+            entry.suppressed = entry.suppressed.saturating_add(unposted);
+        }
+    }
+
+    /// How long an idle entry is kept (see [`Self::sweep_expired`]).
+    fn entry_ttl(&self) -> Duration {
+        self.cfg.per_fingerprint_window.saturating_mul(2)
+    }
+
+    /// Before inserting a new fingerprint at the cap, drop expired entries and
+    /// then, if still full, the least recently seen ones. A flood of distinct
+    /// fingerprints can evict a real one; that costs at most one extra comment
+    /// (its issue is found again by search), never unbounded memory.
+    fn make_room(&self, inner: &mut DedupInner, now: Instant) {
+        let cap = self.cfg.max_tracked_fingerprints.max(1);
+        if inner.fingerprints.len() < cap {
+            return;
+        }
+        let ttl = self.entry_ttl();
+        inner
+            .fingerprints
+            .retain(|_, st| now.duration_since(st.last_seen) < ttl);
+        while inner.fingerprints.len() >= cap {
+            let Some(oldest) = inner
+                .fingerprints
+                .iter()
+                .min_by_key(|(_, st)| st.last_seen)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            inner.fingerprints.remove(&oldest);
+        }
+    }
+
     pub fn sweep_expired_at(&self, now: Instant) {
-        let ttl = self.cfg.per_fingerprint_window.saturating_mul(2);
+        let ttl = self.entry_ttl();
         let mut inner = self.inner.lock().unwrap();
         inner
             .fingerprints
@@ -609,6 +695,8 @@ pub enum CrashIngestOutcome {
     Appended(u64),
     /// Spike-capped duplicate (same fingerprint, over the per-window cap).
     DroppedDuplicate,
+    /// Within the recurrence-comment interval: counted, not posted (#948).
+    Throttled,
     /// Global new-issue cap reached this window.
     DroppedCapped,
     /// GitHub token not configured: sanitized + logged, nothing filed.
@@ -629,12 +717,16 @@ fn default_ip_rate_config() -> RateLimitConfig {
     }
 }
 
+/// Time source for [`CrashService`]; injectable so tests need no sleeps.
+pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
 /// Owns the crash pipeline: per-IP limiter, dedup/cap registry, and the
 /// (optional) GitHub filer. Lives in [`crate::api::AppState`].
 pub struct CrashService {
     filer: Option<Arc<dyn GitHubIssueFiler>>,
     ip_limiter: RateLimiter,
     dedup: CrashDedup,
+    clock: Clock,
 }
 
 impl CrashService {
@@ -647,7 +739,14 @@ impl CrashService {
             filer,
             ip_limiter: RateLimiter::new(ip_rate),
             dedup: CrashDedup::new(limits),
+            clock: Arc::new(Instant::now),
         }
+    }
+
+    /// Replace the time source (tests).
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// A service with no GitHub sink and default limits — used by tests and as
@@ -695,7 +794,7 @@ impl CrashService {
             None => return CrashIngestOutcome::InvalidReport,
         };
 
-        match self.dedup.decide(&report.fingerprint) {
+        match self.dedup.decide_at(&report.fingerprint, (self.clock)()) {
             CrashDecision::DropSpikeCapped => {
                 info!(fingerprint = %report.fingerprint, "crash report spike-capped");
                 CrashIngestOutcome::DroppedDuplicate
@@ -709,11 +808,23 @@ impl CrashService {
             CrashDecision::CreateIssue => match self.find_open_issue(&report).await {
                 Some(number) => {
                     self.dedup.record_issue_number(&report.fingerprint, number);
-                    self.append(&report, number).await
+                    self.append(&report, number, 0).await
                 }
                 None => self.create(&report).await,
             },
-            CrashDecision::AppendToIssue(number) => self.append(&report, number).await,
+            CrashDecision::Throttled => {
+                // Logged with or without a GitHub sink, so repeats stay
+                // visible in no-sink mode too.
+                info!(
+                    fingerprint = %report.fingerprint,
+                    sink = self.has_sink(),
+                    "crash recurrence throttled"
+                );
+                CrashIngestOutcome::Throttled
+            }
+            CrashDecision::AppendToIssue { issue, suppressed } => {
+                self.append(&report, issue, suppressed).await
+            }
         }
     }
 
@@ -722,10 +833,11 @@ impl CrashService {
     /// search failure falls back to opening a new issue. A just-filed issue may
     /// not be indexed yet; the in-memory map covers that window.
     ///
-    /// Concurrent same-fingerprint reports can each get `CreateIssue` until the
-    /// first records its issue number, so up to the spike cap may search and
-    /// create in parallel. That race predates the search; the search only
-    /// widens its window (by up to the search timeout). Caps still bound it.
+    /// Concurrent same-fingerprint reports don't race here while
+    /// `recurrence_comment_interval > 0`: the first `CreateIssue` marks the
+    /// post inside `decide_at`'s critical section, before this search runs, so
+    /// the others get `Throttled` (#948). With the interval at zero, up to the
+    /// spike cap may still search and create in parallel; the caps bound it.
     async fn find_open_issue(&self, report: &SanitizedReport) -> Option<u64> {
         let filer = self.filer.as_ref()?;
         match filer.find_open_issue(&report.fingerprint).await {
@@ -757,16 +869,31 @@ impl CrashService {
             }
             Err(e) => {
                 warn!(fingerprint = %report.fingerprint, error = %e, "failed to file crash issue");
+                // Count the failed report itself, as a failed append does.
+                self.dedup.post_failed(&report.fingerprint, 1);
                 CrashIngestOutcome::FilingFailed
             }
         }
     }
 
-    async fn append(&self, report: &SanitizedReport, number: u64) -> CrashIngestOutcome {
+    async fn append(
+        &self,
+        report: &SanitizedReport,
+        number: u64,
+        suppressed: u32,
+    ) -> CrashIngestOutcome {
         let Some(filer) = &self.filer else {
             return CrashIngestOutcome::NoSink;
         };
-        let comment = format!("Recurrence of this crash.\n\n```\n{}\n```\n", report.body);
+        let folded = match suppressed {
+            0 => String::new(),
+            1 => " 1 more report of it arrived since the last comment and was not posted separately.".to_string(),
+            n => format!(" {n} more reports of it arrived since the last comment and were not posted separately."),
+        };
+        let comment = format!(
+            "Recurrence of this crash.{folded}\n\n```\n{}\n```\n",
+            report.body
+        );
         match filer.comment_issue(number, &comment).await {
             Ok(()) => {
                 info!(fingerprint = %report.fingerprint, issue = number, "appended crash recurrence");
@@ -774,6 +901,9 @@ impl CrashService {
             }
             Err(e) => {
                 warn!(fingerprint = %report.fingerprint, error = %e, "failed to append crash recurrence");
+                // Fold this report and the ones it carried into the next try.
+                self.dedup
+                    .post_failed(&report.fingerprint, suppressed.saturating_add(1));
                 CrashIngestOutcome::FilingFailed
             }
         }
@@ -977,30 +1107,45 @@ mod tests {
         assert!(report.title.starts_with("[crash] IllegalStateException ("));
     }
 
+    /// Limits with the #948 recurrence throttle off, for tests of the other caps.
+    fn no_throttle() -> CrashLimitsConfig {
+        CrashLimitsConfig {
+            recurrence_comment_interval: Duration::ZERO,
+            ..CrashLimitsConfig::default()
+        }
+    }
+
+    fn append(issue: u64) -> CrashDecision {
+        CrashDecision::AppendToIssue {
+            issue,
+            suppressed: 0,
+        }
+    }
+
     #[test]
     fn dedup_first_creates_then_appends() {
-        let dedup = CrashDedup::new(CrashLimitsConfig::default());
+        let dedup = CrashDedup::new(no_throttle());
         let now = Instant::now();
         assert_eq!(dedup.decide_at("fp1", now), CrashDecision::CreateIssue);
         // Before the issue number is recorded, a second report still wants the
         // issue created (idempotent create intent) — but once recorded it
         // appends.
         dedup.record_issue_number("fp1", 7);
-        assert_eq!(dedup.decide_at("fp1", now), CrashDecision::AppendToIssue(7));
+        assert_eq!(dedup.decide_at("fp1", now), append(7));
     }
 
     #[test]
     fn dedup_spike_caps_per_fingerprint() {
         let cfg = CrashLimitsConfig {
             per_fingerprint_max_reports: 3,
-            ..CrashLimitsConfig::default()
+            ..no_throttle()
         };
         let dedup = CrashDedup::new(cfg);
         let now = Instant::now();
         assert_eq!(dedup.decide_at("fp", now), CrashDecision::CreateIssue);
         dedup.record_issue_number("fp", 1);
-        assert_eq!(dedup.decide_at("fp", now), CrashDecision::AppendToIssue(1));
-        assert_eq!(dedup.decide_at("fp", now), CrashDecision::AppendToIssue(1));
+        assert_eq!(dedup.decide_at("fp", now), append(1));
+        assert_eq!(dedup.decide_at("fp", now), append(1));
         // 4th report in the window is spike-capped.
         assert_eq!(dedup.decide_at("fp", now), CrashDecision::DropSpikeCapped);
     }
@@ -1010,7 +1155,7 @@ mod tests {
         let cfg = CrashLimitsConfig {
             per_fingerprint_max_reports: 1,
             per_fingerprint_window: Duration::from_secs(60),
-            ..CrashLimitsConfig::default()
+            ..no_throttle()
         };
         let dedup = CrashDedup::new(cfg);
         let now = Instant::now();
@@ -1022,7 +1167,10 @@ mod tests {
         let later = now + Duration::from_secs(61);
         assert_eq!(
             dedup.decide_at("fp", later),
-            CrashDecision::AppendToIssue(5)
+            CrashDecision::AppendToIssue {
+                issue: 5,
+                suppressed: 1
+            }
         );
     }
 
@@ -1057,6 +1205,146 @@ mod tests {
         assert_eq!(dedup.tracked_fingerprints(), 0);
     }
 
+    fn throttle_cfg() -> CrashLimitsConfig {
+        CrashLimitsConfig {
+            recurrence_comment_interval: Duration::from_secs(600),
+            ..CrashLimitsConfig::default()
+        }
+    }
+
+    #[test]
+    fn dedup_throttles_recurrence_burst_and_folds_count() {
+        let dedup = CrashDedup::new(throttle_cfg());
+        let t0 = Instant::now();
+        dedup.decide_at("fp", t0);
+        dedup.record_issue_number("fp", 7);
+        let later = t0 + Duration::from_secs(601);
+        assert_eq!(
+            dedup.decide_at("fp", later),
+            CrashDecision::AppendToIssue {
+                issue: 7,
+                suppressed: 0
+            }
+        );
+        for ms in 1..=4 {
+            assert_eq!(
+                dedup.decide_at("fp", later + Duration::from_millis(ms * 300)),
+                CrashDecision::Throttled
+            );
+        }
+        assert_eq!(
+            dedup.decide_at("fp", later + Duration::from_secs(599)),
+            CrashDecision::Throttled
+        );
+        assert_eq!(
+            dedup.decide_at("fp", later + Duration::from_secs(600)),
+            CrashDecision::AppendToIssue {
+                issue: 7,
+                suppressed: 5
+            }
+        );
+    }
+
+    /// The #948 bursts arrived after the fingerprint had been swept, so every
+    /// report was an in-memory miss. While the first report's search/create is
+    /// in flight, the rest must be throttled, not each search and append.
+    #[test]
+    fn dedup_throttles_reports_while_first_create_in_flight() {
+        let dedup = CrashDedup::new(throttle_cfg());
+        let t0 = Instant::now();
+        assert_eq!(dedup.decide_at("fp", t0), CrashDecision::CreateIssue);
+        for _ in 0..4 {
+            assert_eq!(dedup.decide_at("fp", t0), CrashDecision::Throttled);
+        }
+        dedup.record_issue_number("fp", 9);
+        assert_eq!(
+            dedup.decide_at("fp", t0 + Duration::from_secs(600)),
+            CrashDecision::AppendToIssue {
+                issue: 9,
+                suppressed: 4
+            }
+        );
+    }
+
+    #[test]
+    fn dedup_throttled_reports_do_not_use_spike_cap() {
+        let cfg = CrashLimitsConfig {
+            per_fingerprint_max_reports: 2,
+            ..throttle_cfg()
+        };
+        let dedup = CrashDedup::new(cfg);
+        let t0 = Instant::now();
+        assert_eq!(dedup.decide_at("fp", t0), CrashDecision::CreateIssue);
+        dedup.record_issue_number("fp", 3);
+        for _ in 0..10 {
+            assert_eq!(dedup.decide_at("fp", t0), CrashDecision::Throttled);
+        }
+        assert_eq!(
+            dedup.decide_at("fp", t0 + Duration::from_secs(600)),
+            CrashDecision::AppendToIssue {
+                issue: 3,
+                suppressed: 10
+            }
+        );
+    }
+
+    #[test]
+    fn dedup_failed_post_lifts_throttle_and_restores_count() {
+        let dedup = CrashDedup::new(throttle_cfg());
+        let t0 = Instant::now();
+        dedup.decide_at("fp", t0);
+        dedup.record_issue_number("fp", 7);
+        dedup.decide_at("fp", t0 + Duration::from_secs(1));
+        let t1 = t0 + Duration::from_secs(600);
+        assert_eq!(
+            dedup.decide_at("fp", t1),
+            CrashDecision::AppendToIssue {
+                issue: 7,
+                suppressed: 1
+            }
+        );
+        // That comment failed: its folded count plus itself go back.
+        dedup.post_failed("fp", 2);
+        assert_eq!(
+            dedup.decide_at("fp", t1 + Duration::from_secs(1)),
+            CrashDecision::AppendToIssue {
+                issue: 7,
+                suppressed: 2
+            }
+        );
+    }
+
+    /// `/crash` is unauthenticated: distinct fingerprints must not grow the
+    /// map past its cap. The least recently seen entry goes first.
+    #[test]
+    fn dedup_caps_tracked_fingerprints() {
+        let cfg = CrashLimitsConfig {
+            max_tracked_fingerprints: 3,
+            global_max_new_issues: 100,
+            ..throttle_cfg()
+        };
+        let dedup = CrashDedup::new(cfg);
+        let t0 = Instant::now();
+        dedup.decide_at("keep", t0);
+        dedup.record_issue_number("keep", 1);
+        for i in 0..10u64 {
+            let t = t0 + Duration::from_secs(i + 1);
+            dedup.decide_at(&format!("flood{i}"), t);
+            // Keep "keep" the most recently seen.
+            dedup.decide_at("keep", t);
+            assert!(dedup.tracked_fingerprints() <= 3);
+        }
+        assert_eq!(dedup.tracked_fingerprints(), 3);
+        // "keep" survived with its issue number and throttle state.
+        assert_eq!(
+            dedup.decide_at("keep", t0 + Duration::from_secs(1000)),
+            CrashDecision::AppendToIssue {
+                issue: 1,
+                suppressed: 10
+            }
+        );
+    }
+
     // --- CrashService orchestration via a fake filer ---
 
     struct FakeFiler {
@@ -1067,11 +1355,14 @@ mod tests {
         /// What `find_open_issue` returns; `Err` simulates a search failure.
         search_result: Result<Option<u64>, ()>,
         searches: Mutex<Vec<String>>,
+        /// Per-call latency, to hold a GitHub call in flight.
+        delay: Duration,
     }
 
     impl FakeFiler {
         fn new() -> Self {
             Self {
+                delay: Duration::ZERO,
                 creates: Mutex::new(Vec::new()),
                 comments: Mutex::new(Vec::new()),
                 next_number: Mutex::new(100),
@@ -1102,6 +1393,7 @@ mod tests {
             body: &str,
             _labels: &[&str],
         ) -> Result<u64, GitHubError> {
+            tokio::time::sleep(self.delay).await;
             if self.fail {
                 return Err(GitHubError::Http("boom".into()));
             }
@@ -1115,6 +1407,7 @@ mod tests {
             Ok(number)
         }
         async fn comment_issue(&self, number: u64, body: &str) -> Result<(), GitHubError> {
+            tokio::time::sleep(self.delay).await;
             if self.fail {
                 return Err(GitHubError::Http("boom".into()));
             }
@@ -1126,6 +1419,7 @@ mod tests {
         }
         async fn find_open_issue(&self, fingerprint: &str) -> Result<Option<u64>, GitHubError> {
             self.searches.lock().unwrap().push(fingerprint.to_string());
+            tokio::time::sleep(self.delay).await;
             self.search_result
                 .map_err(|()| GitHubError::Api(403, "rate limited".into()))
         }
@@ -1141,9 +1435,11 @@ mod tests {
     #[tokio::test]
     async fn process_files_then_appends_same_fingerprint() {
         let filer = Arc::new(FakeFiler::new());
-        let svc = CrashService::with_filer(Some(filer.clone()));
+        let (now, clock) = manual_clock();
+        let svc = CrashService::with_filer(Some(filer.clone())).with_clock(clock);
         let first = svc.process(&sample_report()).await;
         assert!(matches!(first, CrashIngestOutcome::Filed(_)));
+        advance(&now, Duration::from_secs(600));
         let second = svc.process(&sample_report()).await;
         assert!(matches!(second, CrashIngestOutcome::Appended(_)));
         assert_eq!(filer.creates.lock().unwrap().len(), 1);
@@ -1220,14 +1516,164 @@ mod tests {
     #[tokio::test]
     async fn process_caches_search_hit() {
         let filer = Arc::new(FakeFiler::with_search_result(Ok(Some(42))));
-        let svc = CrashService::with_filer(Some(filer.clone()));
+        let (now, clock) = manual_clock();
+        let svc = CrashService::with_filer(Some(filer.clone())).with_clock(clock);
         svc.process(&sample_report()).await;
+        advance(&now, Duration::from_secs(600));
         assert_eq!(
             svc.process(&sample_report()).await,
             CrashIngestOutcome::Appended(42)
         );
         assert_eq!(filer.searches.lock().unwrap().len(), 1);
         assert_eq!(filer.comments.lock().unwrap().len(), 2);
+    }
+
+    /// A manually advanced clock for `CrashService::with_clock`.
+    fn manual_clock() -> (Arc<Mutex<Instant>>, Clock) {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let handle = now.clone();
+        (now, Arc::new(move || *handle.lock().unwrap()))
+    }
+
+    fn advance(now: &Mutex<Instant>, by: Duration) {
+        let mut t = now.lock().unwrap();
+        *t += by;
+    }
+
+    /// #948: N reports in quick succession make one comment; the suppressed
+    /// count shows up on the next comment after the window.
+    #[tokio::test]
+    async fn process_burst_posts_one_comment_and_folds_count_into_next() {
+        let filer = Arc::new(FakeFiler::with_search_result(Ok(Some(728))));
+        let (now, clock) = manual_clock();
+        let svc = CrashService::with_filer(Some(filer.clone())).with_clock(clock);
+
+        let mut outcomes = Vec::new();
+        for _ in 0..5 {
+            outcomes.push(svc.process(&sample_report()).await);
+            advance(&now, Duration::from_millis(700));
+        }
+        assert_eq!(outcomes[0], CrashIngestOutcome::Appended(728));
+        assert!(outcomes[1..]
+            .iter()
+            .all(|o| *o == CrashIngestOutcome::Throttled));
+        {
+            let comments = filer.comments.lock().unwrap();
+            assert_eq!(comments.len(), 1);
+            assert!(!comments[0].1.contains("more report"), "{}", comments[0].1);
+        }
+        assert_eq!(filer.searches.lock().unwrap().len(), 1);
+
+        advance(&now, Duration::from_secs(10 * 60));
+        assert_eq!(
+            svc.process(&sample_report()).await,
+            CrashIngestOutcome::Appended(728)
+        );
+        let comments = filer.comments.lock().unwrap();
+        assert_eq!(comments.len(), 2);
+        assert!(
+            comments[1].1.contains("4 more reports"),
+            "count missing: {}",
+            comments[1].1
+        );
+    }
+
+    /// A burst that opens the issue: the create counts as the post, so the
+    /// rest of the burst is folded into the first recurrence comment.
+    #[tokio::test]
+    async fn process_burst_after_create_is_throttled() {
+        let filer = Arc::new(FakeFiler::new());
+        let (now, clock) = manual_clock();
+        let svc = CrashService::with_filer(Some(filer.clone())).with_clock(clock);
+        assert_eq!(
+            svc.process(&sample_report()).await,
+            CrashIngestOutcome::Filed(100)
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                svc.process(&sample_report()).await,
+                CrashIngestOutcome::Throttled
+            );
+        }
+        assert!(filer.comments.lock().unwrap().is_empty());
+        advance(&now, Duration::from_secs(10 * 60));
+        assert_eq!(
+            svc.process(&sample_report()).await,
+            CrashIngestOutcome::Appended(100)
+        );
+        let comments = filer.comments.lock().unwrap();
+        assert_eq!(comments.len(), 1);
+        assert!(
+            comments[0].1.contains("3 more reports"),
+            "{}",
+            comments[0].1
+        );
+    }
+
+    /// Fire `n` `process()` calls at once (released together by a barrier)
+    /// for one fingerprint and return their outcomes.
+    async fn concurrent_burst(svc: Arc<CrashService>, n: usize) -> Vec<CrashIngestOutcome> {
+        let barrier = Arc::new(tokio::sync::Barrier::new(n));
+        let tasks: Vec<_> = (0..n)
+            .map(|_| {
+                let svc = svc.clone();
+                let barrier = barrier.clone();
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    svc.process(&sample_report()).await
+                })
+            })
+            .collect();
+        let mut outcomes = Vec::new();
+        for t in tasks {
+            outcomes.push(t.await.unwrap());
+        }
+        outcomes
+    }
+
+    fn slow_filer(search_result: Result<Option<u64>, ()>) -> FakeFiler {
+        FakeFiler {
+            delay: Duration::from_millis(200),
+            ..FakeFiler::with_search_result(search_result)
+        }
+    }
+
+    /// #948 under real concurrency: 8 simultaneous reports against a slow
+    /// GitHub with an existing issue make 1 search and 1 comment. Fails if the
+    /// throttle mark moves after the GitHub call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_burst_existing_issue_one_search_one_comment() {
+        let filer = Arc::new(slow_filer(Ok(Some(728))));
+        let svc = Arc::new(CrashService::with_filer(Some(filer.clone())));
+        let outcomes = concurrent_burst(svc, 8).await;
+        assert_eq!(filer.searches.lock().unwrap().len(), 1, "{outcomes:?}");
+        assert_eq!(filer.comments.lock().unwrap().len(), 1, "{outcomes:?}");
+        assert!(filer.creates.lock().unwrap().is_empty());
+        let appended = outcomes
+            .iter()
+            .filter(|o| **o == CrashIngestOutcome::Appended(728))
+            .count();
+        let throttled = outcomes
+            .iter()
+            .filter(|o| **o == CrashIngestOutcome::Throttled)
+            .count();
+        assert_eq!((appended, throttled), (1, 7), "{outcomes:?}");
+    }
+
+    /// Same burst with no existing issue: exactly 1 issue created.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_burst_new_issue_creates_exactly_one() {
+        let filer = Arc::new(slow_filer(Ok(None)));
+        let svc = Arc::new(CrashService::with_filer(Some(filer.clone())));
+        let outcomes = concurrent_burst(svc, 8).await;
+        assert_eq!(filer.searches.lock().unwrap().len(), 1, "{outcomes:?}");
+        assert_eq!(filer.creates.lock().unwrap().len(), 1, "{outcomes:?}");
+        assert!(filer.comments.lock().unwrap().is_empty(), "{outcomes:?}");
+        let throttled = outcomes
+            .iter()
+            .filter(|o| **o == CrashIngestOutcome::Throttled)
+            .count();
+        assert_eq!(throttled, 7, "{outcomes:?}");
     }
 
     // --- RealGitHubIssueFiler::find_open_issue against a mock search API ---
