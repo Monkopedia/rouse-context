@@ -717,11 +717,11 @@ fn default_ip_rate_config() -> RateLimitConfig {
     }
 }
 
-/// Owns the crash pipeline: per-IP limiter, dedup/cap registry, and the
-/// (optional) GitHub filer. Lives in [`crate::api::AppState`].
 /// Time source for [`CrashService`]; injectable so tests need no sleeps.
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
+/// Owns the crash pipeline: per-IP limiter, dedup/cap registry, and the
+/// (optional) GitHub filer. Lives in [`crate::api::AppState`].
 pub struct CrashService {
     filer: Option<Arc<dyn GitHubIssueFiler>>,
     ip_limiter: RateLimiter,
@@ -813,7 +813,13 @@ impl CrashService {
                 None => self.create(&report).await,
             },
             CrashDecision::Throttled => {
-                info!(fingerprint = %report.fingerprint, "crash recurrence throttled");
+                // Logged with or without a GitHub sink, so repeats stay
+                // visible in no-sink mode too.
+                info!(
+                    fingerprint = %report.fingerprint,
+                    sink = self.has_sink(),
+                    "crash recurrence throttled"
+                );
                 CrashIngestOutcome::Throttled
             }
             CrashDecision::AppendToIssue { issue, suppressed } => {
@@ -827,10 +833,11 @@ impl CrashService {
     /// search failure falls back to opening a new issue. A just-filed issue may
     /// not be indexed yet; the in-memory map covers that window.
     ///
-    /// Concurrent same-fingerprint reports can each get `CreateIssue` until the
-    /// first records its issue number, so up to the spike cap may search and
-    /// create in parallel. That race predates the search; the search only
-    /// widens its window (by up to the search timeout). Caps still bound it.
+    /// Concurrent same-fingerprint reports don't race here while
+    /// `recurrence_comment_interval > 0`: the first `CreateIssue` marks the
+    /// post inside `decide_at`'s critical section, before this search runs, so
+    /// the others get `Throttled` (#948). With the interval at zero, up to the
+    /// spike cap may still search and create in parallel; the caps bound it.
     async fn find_open_issue(&self, report: &SanitizedReport) -> Option<u64> {
         let filer = self.filer.as_ref()?;
         match filer.find_open_issue(&report.fingerprint).await {
@@ -862,7 +869,8 @@ impl CrashService {
             }
             Err(e) => {
                 warn!(fingerprint = %report.fingerprint, error = %e, "failed to file crash issue");
-                self.dedup.post_failed(&report.fingerprint, 0);
+                // Count the failed report itself, as a failed append does.
+                self.dedup.post_failed(&report.fingerprint, 1);
                 CrashIngestOutcome::FilingFailed
             }
         }
@@ -1347,11 +1355,14 @@ mod tests {
         /// What `find_open_issue` returns; `Err` simulates a search failure.
         search_result: Result<Option<u64>, ()>,
         searches: Mutex<Vec<String>>,
+        /// Per-call latency, to hold a GitHub call in flight.
+        delay: Duration,
     }
 
     impl FakeFiler {
         fn new() -> Self {
             Self {
+                delay: Duration::ZERO,
                 creates: Mutex::new(Vec::new()),
                 comments: Mutex::new(Vec::new()),
                 next_number: Mutex::new(100),
@@ -1382,6 +1393,7 @@ mod tests {
             body: &str,
             _labels: &[&str],
         ) -> Result<u64, GitHubError> {
+            tokio::time::sleep(self.delay).await;
             if self.fail {
                 return Err(GitHubError::Http("boom".into()));
             }
@@ -1395,6 +1407,7 @@ mod tests {
             Ok(number)
         }
         async fn comment_issue(&self, number: u64, body: &str) -> Result<(), GitHubError> {
+            tokio::time::sleep(self.delay).await;
             if self.fail {
                 return Err(GitHubError::Http("boom".into()));
             }
@@ -1406,6 +1419,7 @@ mod tests {
         }
         async fn find_open_issue(&self, fingerprint: &str) -> Result<Option<u64>, GitHubError> {
             self.searches.lock().unwrap().push(fingerprint.to_string());
+            tokio::time::sleep(self.delay).await;
             self.search_result
                 .map_err(|()| GitHubError::Api(403, "rate limited".into()))
         }
@@ -1594,6 +1608,72 @@ mod tests {
             "{}",
             comments[0].1
         );
+    }
+
+    /// Fire `n` `process()` calls at once (released together by a barrier)
+    /// for one fingerprint and return their outcomes.
+    async fn concurrent_burst(svc: Arc<CrashService>, n: usize) -> Vec<CrashIngestOutcome> {
+        let barrier = Arc::new(tokio::sync::Barrier::new(n));
+        let tasks: Vec<_> = (0..n)
+            .map(|_| {
+                let svc = svc.clone();
+                let barrier = barrier.clone();
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    svc.process(&sample_report()).await
+                })
+            })
+            .collect();
+        let mut outcomes = Vec::new();
+        for t in tasks {
+            outcomes.push(t.await.unwrap());
+        }
+        outcomes
+    }
+
+    fn slow_filer(search_result: Result<Option<u64>, ()>) -> FakeFiler {
+        FakeFiler {
+            delay: Duration::from_millis(200),
+            ..FakeFiler::with_search_result(search_result)
+        }
+    }
+
+    /// #948 under real concurrency: 8 simultaneous reports against a slow
+    /// GitHub with an existing issue make 1 search and 1 comment. Fails if the
+    /// throttle mark moves after the GitHub call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_burst_existing_issue_one_search_one_comment() {
+        let filer = Arc::new(slow_filer(Ok(Some(728))));
+        let svc = Arc::new(CrashService::with_filer(Some(filer.clone())));
+        let outcomes = concurrent_burst(svc, 8).await;
+        assert_eq!(filer.searches.lock().unwrap().len(), 1, "{outcomes:?}");
+        assert_eq!(filer.comments.lock().unwrap().len(), 1, "{outcomes:?}");
+        assert!(filer.creates.lock().unwrap().is_empty());
+        let appended = outcomes
+            .iter()
+            .filter(|o| **o == CrashIngestOutcome::Appended(728))
+            .count();
+        let throttled = outcomes
+            .iter()
+            .filter(|o| **o == CrashIngestOutcome::Throttled)
+            .count();
+        assert_eq!((appended, throttled), (1, 7), "{outcomes:?}");
+    }
+
+    /// Same burst with no existing issue: exactly 1 issue created.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_burst_new_issue_creates_exactly_one() {
+        let filer = Arc::new(slow_filer(Ok(None)));
+        let svc = Arc::new(CrashService::with_filer(Some(filer.clone())));
+        let outcomes = concurrent_burst(svc, 8).await;
+        assert_eq!(filer.searches.lock().unwrap().len(), 1, "{outcomes:?}");
+        assert_eq!(filer.creates.lock().unwrap().len(), 1, "{outcomes:?}");
+        assert!(filer.comments.lock().unwrap().is_empty(), "{outcomes:?}");
+        let throttled = outcomes
+            .iter()
+            .filter(|o| **o == CrashIngestOutcome::Throttled)
+            .count();
+        assert_eq!(throttled, 7, "{outcomes:?}");
     }
 
     // --- RealGitHubIssueFiler::find_open_issue against a mock search API ---
