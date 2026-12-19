@@ -65,6 +65,9 @@ concurrency:
 jobs:
   upload:
     runs-on: ubuntu-latest
+    # p95 under a minute over the 3 recorded runs; generous for a large AAB
+    # upload (#926). Also bounds release.yml's play-upload call.
+    timeout-minutes: 10
     permissions:
       id-token: write   # OIDC token for Workload Identity Federation
       contents: read    # checkout + gh release download

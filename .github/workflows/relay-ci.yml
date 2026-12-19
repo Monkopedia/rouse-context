@@ -14,6 +14,9 @@ on:
 jobs:
   relay-test:
     runs-on: ubuntu-latest
+    # p95 over 30 runs is ~4.8 minutes, all warm-cache; the cache key is exact,
+    # so a Cargo.lock change builds cold (#926).
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       # No toolchain version here on purpose: `relay/rust-toolchain.toml` is the

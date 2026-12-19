@@ -14,6 +14,9 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    # A stalled Gradle invocation must fail fast instead of holding the runner
+    # to the 360-minute default (#926). p95 over 30 runs is ~3.6 minutes.
+    timeout-minutes: 10
     steps:
       - name: Debounce
         run: sleep 60

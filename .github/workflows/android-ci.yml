@@ -15,6 +15,9 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Job-level backstop for steps without their own limit (#926). p95 over
+    # 30 runs is ~43 minutes.
+    timeout-minutes: 100
     steps:
       - name: Debounce
         run: sleep 60

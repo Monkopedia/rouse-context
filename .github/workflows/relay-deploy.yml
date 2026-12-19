@@ -6,6 +6,8 @@ on:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
+    # p95 over 30 runs is ~6.4 minutes; headroom for a cold cargo build (#926).
+    timeout-minutes: 20
     permissions:
       id-token: write   # OIDC token for Workload Identity Federation (#859)
       contents: read    # checkout
