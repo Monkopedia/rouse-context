@@ -334,6 +334,10 @@ struct FingerprintState {
     window_start: Instant,
     reports_in_window: u32,
     last_seen: Instant,
+    /// When we last created the issue or commented on it (or started to).
+    last_post: Option<Instant>,
+    /// Reports since `last_post` that were not posted.
+    suppressed: u32,
 }
 
 struct DedupInner {
@@ -374,6 +378,9 @@ impl CrashDedup {
             inner.global_new_issues = 0;
         }
 
+        if !inner.fingerprints.contains_key(fp) {
+            self.make_room(&mut inner, now);
+        }
         let entry = inner
             .fingerprints
             .entry(fp.to_string())
@@ -382,8 +389,22 @@ impl CrashDedup {
                 window_start: now,
                 reports_in_window: 0,
                 last_seen: now,
+                last_post: None,
+                suppressed: 0,
             });
         entry.last_seen = now;
+
+        // Recurrence throttle (#948): one crash often arrives as several
+        // reports within seconds. Inside the interval since the last post (or
+        // while the first report's search/create is still in flight) just
+        // count it. Checked before the spike cap so a burst doesn't use up the
+        // cap and starve the comment that carries its count.
+        if let Some(last) = entry.last_post {
+            if now.duration_since(last) < self.cfg.recurrence_comment_interval {
+                entry.suppressed = entry.suppressed.saturating_add(1);
+                return CrashDecision::Throttled;
+            }
+        }
 
         // Roll the per-fingerprint window (keep the known issue number so a
         // recurring crash keeps appending to the same issue across windows).
@@ -394,13 +415,15 @@ impl CrashDedup {
 
         entry.reports_in_window += 1;
         if entry.reports_in_window > self.cfg.per_fingerprint_max_reports {
+            entry.suppressed = entry.suppressed.saturating_add(1);
             return CrashDecision::DropSpikeCapped;
         }
 
         if let Some(number) = entry.issue_number {
+            entry.last_post = Some(now);
             return CrashDecision::AppendToIssue {
                 issue: number,
-                suppressed: 0,
+                suppressed: std::mem::take(&mut entry.suppressed),
             };
         }
 
@@ -409,6 +432,11 @@ impl CrashDedup {
             return CrashDecision::DropGlobalCapped;
         }
         inner.global_new_issues += 1;
+        // Mark the post now, not when it completes, so the rest of a burst is
+        // throttled while this report searches/creates.
+        if let Some(entry) = inner.fingerprints.get_mut(fp) {
+            entry.last_post = Some(now);
+        }
         CrashDecision::CreateIssue
     }
 
@@ -422,7 +450,8 @@ impl CrashDedup {
     }
 
     /// Evict fingerprint entries not seen within 2× the per-fingerprint window
-    /// so the map can't grow without bound. Dropping an idle entry only loses
+    /// so the map stays small between floods; `max_tracked_fingerprints` is the
+    /// hard bound. Dropping an idle entry only loses
     /// dedup for a crash that hasn't recurred in a long time (it would open a
     /// fresh issue next time, which is fine).
     pub fn sweep_expired(&self) {
@@ -431,10 +460,47 @@ impl CrashDedup {
 
     /// A create or comment failed: lift the throttle so the next report can
     /// retry, and put `unposted` reports back into the suppressed count.
-    pub fn post_failed(&self, _fp: &str, _unposted: u32) {}
+    pub fn post_failed(&self, fp: &str, unposted: u32) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(entry) = inner.fingerprints.get_mut(fp) {
+            entry.last_post = None;
+            entry.suppressed = entry.suppressed.saturating_add(unposted);
+        }
+    }
+
+    /// How long an idle entry is kept (see [`Self::sweep_expired`]).
+    fn entry_ttl(&self) -> Duration {
+        self.cfg.per_fingerprint_window.saturating_mul(2)
+    }
+
+    /// Before inserting a new fingerprint at the cap, drop expired entries and
+    /// then, if still full, the least recently seen ones. A flood of distinct
+    /// fingerprints can evict a real one; that costs at most one extra comment
+    /// (its issue is found again by search), never unbounded memory.
+    fn make_room(&self, inner: &mut DedupInner, now: Instant) {
+        let cap = self.cfg.max_tracked_fingerprints.max(1);
+        if inner.fingerprints.len() < cap {
+            return;
+        }
+        let ttl = self.entry_ttl();
+        inner
+            .fingerprints
+            .retain(|_, st| now.duration_since(st.last_seen) < ttl);
+        while inner.fingerprints.len() >= cap {
+            let Some(oldest) = inner
+                .fingerprints
+                .iter()
+                .min_by_key(|(_, st)| st.last_seen)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            inner.fingerprints.remove(&oldest);
+        }
+    }
 
     pub fn sweep_expired_at(&self, now: Instant) {
-        let ttl = self.cfg.per_fingerprint_window.saturating_mul(2);
+        let ttl = self.entry_ttl();
         let mut inner = self.inner.lock().unwrap();
         inner
             .fingerprints
@@ -742,12 +808,17 @@ impl CrashService {
             CrashDecision::CreateIssue => match self.find_open_issue(&report).await {
                 Some(number) => {
                     self.dedup.record_issue_number(&report.fingerprint, number);
-                    self.append(&report, number).await
+                    self.append(&report, number, 0).await
                 }
                 None => self.create(&report).await,
             },
-            CrashDecision::Throttled => CrashIngestOutcome::Throttled,
-            CrashDecision::AppendToIssue { issue, .. } => self.append(&report, issue).await,
+            CrashDecision::Throttled => {
+                info!(fingerprint = %report.fingerprint, "crash recurrence throttled");
+                CrashIngestOutcome::Throttled
+            }
+            CrashDecision::AppendToIssue { issue, suppressed } => {
+                self.append(&report, issue, suppressed).await
+            }
         }
     }
 
@@ -791,16 +862,30 @@ impl CrashService {
             }
             Err(e) => {
                 warn!(fingerprint = %report.fingerprint, error = %e, "failed to file crash issue");
+                self.dedup.post_failed(&report.fingerprint, 0);
                 CrashIngestOutcome::FilingFailed
             }
         }
     }
 
-    async fn append(&self, report: &SanitizedReport, number: u64) -> CrashIngestOutcome {
+    async fn append(
+        &self,
+        report: &SanitizedReport,
+        number: u64,
+        suppressed: u32,
+    ) -> CrashIngestOutcome {
         let Some(filer) = &self.filer else {
             return CrashIngestOutcome::NoSink;
         };
-        let comment = format!("Recurrence of this crash.\n\n```\n{}\n```\n", report.body);
+        let folded = match suppressed {
+            0 => String::new(),
+            1 => " 1 more report of it arrived since the last comment and was not posted separately.".to_string(),
+            n => format!(" {n} more reports of it arrived since the last comment and were not posted separately."),
+        };
+        let comment = format!(
+            "Recurrence of this crash.{folded}\n\n```\n{}\n```\n",
+            report.body
+        );
         match filer.comment_issue(number, &comment).await {
             Ok(()) => {
                 info!(fingerprint = %report.fingerprint, issue = number, "appended crash recurrence");
@@ -808,6 +893,9 @@ impl CrashService {
             }
             Err(e) => {
                 warn!(fingerprint = %report.fingerprint, error = %e, "failed to append crash recurrence");
+                // Fold this report and the ones it carried into the next try.
+                self.dedup
+                    .post_failed(&report.fingerprint, suppressed.saturating_add(1));
                 CrashIngestOutcome::FilingFailed
             }
         }
