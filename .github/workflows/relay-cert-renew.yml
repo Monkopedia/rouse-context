@@ -8,6 +8,9 @@ on:
 jobs:
   renew:
     runs-on: ubuntu-latest
+    # Most runs skip renewal (~0.2 min); the renewal path adds apt + certbot
+    # DNS-01 + deploy, so the limit is sized for that, not the p95 (#926).
+    timeout-minutes: 15
     permissions:
       id-token: write   # OIDC token for Workload Identity Federation (#859)
       contents: read    # checkout

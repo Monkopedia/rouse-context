@@ -25,6 +25,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # p95 under a minute; floor of 5 so runner jitter cannot trip it (#926).
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
@@ -77,6 +79,9 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    # p95 under a minute, but deploy-pages polls the deployment for up to its
+    # own 10-minute default; cut it off no sooner than that (#926).
+    timeout-minutes: 10
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
