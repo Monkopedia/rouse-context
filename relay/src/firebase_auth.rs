@@ -610,11 +610,13 @@ Vzek/LM0aq/Oo1MWw/mmpXIChCk11YkUXTcSlryieAmiCeROq9T938K6KLB0W/V6\n\
 
     #[tokio::test]
     async fn get_keys_errors_on_unreachable_endpoint() {
-        // Point at a TCP port that is (virtually) guaranteed to reject:
-        // bind then immediately drop the listener so nothing is listening.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        // Bind a socket but never listen on it, and keep it alive for the
+        // whole test. The kernel answers connects with RST (connection
+        // refused), and because this socket holds the port no parallel test
+        // can claim it. Bind-then-drop freed the port and raced (#950).
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
         let auth = test_auth(format!("http://{addr}/certs"));
 
         let err = auth
@@ -625,6 +627,7 @@ Vzek/LM0aq/Oo1MWw/mmpXIChCk11YkUXTcSlryieAmiCeROq9T938K6KLB0W/V6\n\
             matches!(err, FirebaseAuthError::KeyFetch(_)),
             "got: {err:?}"
         );
+        drop(socket);
     }
 
     #[tokio::test]
