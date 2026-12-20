@@ -4,7 +4,8 @@
 //!
 //! - `RateLimiter`: Per-subdomain token bucket for the `/wake` HTTP endpoint.
 //! - `FcmWakeThrottle`: Prevents redundant FCM pushes when a device was already
-//!   woken recently (one wake per subdomain within a cooldown window).
+//!   woken recently (one wake per subdomain within a cooldown window), and
+//!   stops waking a device whose recent wakes all failed (#774).
 //! - `ConnectionRateLimiter`: Per-(source IP, subdomain) sliding-window counter
 //!   that rejects scanners hammering the same device from a single IP.
 //! - `WrongSecretThrottle`: Per-(source IP, subdomain) block after repeated
@@ -138,31 +139,114 @@ impl RateLimiter {
 // FCM wake throttle: at most one FCM push per subdomain within a cooldown.
 // ---------------------------------------------------------------------------
 
+/// When repeated wakes fail, the relay stops waking the device for a while (#774).
+///
+/// A *failed wake* is a push the relay actually sent (not a connection that
+/// piggybacked on someone else's push) after which the device did not connect
+/// within `fcm_wakeup_timeout`. That is the one outcome the relay can observe
+/// that says "this device cannot usefully serve wakes right now": it is the
+/// state a phone is in once Android has spent its foreground-service budget
+/// and refuses every start, or when it is off the network. Waking it again
+/// costs a high-priority push and holds the client for the whole timeout, for
+/// nothing.
+///
+/// `strikes_to_trip` failed wakes, each within `strike_window` of the last,
+/// start a cooldown of `base_cooldown`. While it runs, connections for a
+/// device with no live session are closed at once, with no push and no wait.
+/// A connected device is served as usual. The first wake after a cooldown is a
+/// probe: if it fails too, the cooldown restarts at twice the length, up to
+/// `max_cooldown`. The device registering a session (it is reachable) clears
+/// everything, as does a full `strike_window` of quiet after the cooldown.
+///
+/// The defaults are placeholders, not measurements: see [`Default`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeFailurePolicy {
+    pub strikes_to_trip: u32,
+    pub strike_window: Duration,
+    pub base_cooldown: Duration,
+    pub max_cooldown: Duration,
+}
+
+impl Default for WakeFailurePolicy {
+    /// Placeholder thresholds (#774), chosen to be conservative rather than
+    /// measured: three wakes in a row that never brought the device up, each
+    /// within 10 minutes of the last, then 1, 2, 4, 8, 15 minutes of no wakes.
+    /// A device that can be reached clears it the moment it connects.
+    fn default() -> Self {
+        Self {
+            strikes_to_trip: 3,
+            strike_window: Duration::from_secs(10 * 60),
+            base_cooldown: Duration::from_secs(60),
+            max_cooldown: Duration::from_secs(15 * 60),
+        }
+    }
+}
+
+/// Per-subdomain failed-wake record.
+#[derive(Debug, Clone, Copy)]
+struct WakeFailures {
+    /// Failed wakes counted toward the next trip.
+    strikes: u32,
+    /// When the last failed wake was recorded.
+    last_strike: Instant,
+    /// Cooldown length of the most recent trip; zero if never tripped.
+    last_cooldown: Duration,
+    /// End of the current or most recent cooldown, if one has tripped.
+    cooldown_until: Option<Instant>,
+}
+
+impl WakeFailures {
+    /// When this record last saw anything: the later of the last strike and
+    /// the end of the last cooldown.
+    fn quiet_since(&self) -> Instant {
+        match self.cooldown_until {
+            Some(until) if until > self.last_strike => until,
+            _ => self.last_strike,
+        }
+    }
+}
+
 /// Prevents duplicate FCM wakes when a device was already woken recently.
 ///
 /// Each subdomain records the `Instant` of its last FCM wake. A new wake is
 /// only allowed after the cooldown expires.
+///
+/// It also tracks wakes that failed to bring the device online and, under its
+/// [`WakeFailurePolicy`], cools the subdomain down so it is not woken again
+/// for a while (#774). State is in memory and resets on relay restart.
 pub struct FcmWakeThrottle {
     cooldown: Duration,
     last_wake: DashMap<String, Instant>,
+    failure_policy: Option<WakeFailurePolicy>,
+    failures: DashMap<String, WakeFailures>,
 }
 
 impl FcmWakeThrottle {
+    /// A throttle with the default [`WakeFailurePolicy`]. This is what
+    /// production uses.
     pub fn new(cooldown: Duration) -> Self {
+        Self::with_failure_policy(cooldown, Some(WakeFailurePolicy::default()))
+    }
+
+    /// A throttle with an explicit failed-wake policy; `None` disables the
+    /// failed-wake cooldown entirely.
+    pub fn with_failure_policy(cooldown: Duration, policy: Option<WakeFailurePolicy>) -> Self {
         Self {
             cooldown,
             last_wake: DashMap::new(),
+            failure_policy: policy,
+            failures: DashMap::new(),
         }
     }
 
-    /// Number of entries currently held (for tests / metrics).
+    /// Number of entries currently held, both maps (for tests / metrics).
     pub fn len(&self) -> usize {
-        self.last_wake.len()
+        self.last_wake.len() + self.failures.len()
     }
 
-    /// Returns `true` if the underlying map is empty.
+    /// Returns `true` if both underlying maps are empty.
     pub fn is_empty(&self) -> bool {
-        self.last_wake.is_empty()
+        self.last_wake.is_empty() && self.failures.is_empty()
     }
 
     /// Drop entries whose cooldown has expired twice over.
@@ -180,6 +264,19 @@ impl FcmWakeThrottle {
         let ttl = self.cooldown.saturating_mul(2);
         self.last_wake
             .retain(|_, last| now.duration_since(*last) < ttl);
+        // A failure record a full strike_window past its last activity is
+        // forgotten by `record_wake_failed_at` anyway, so dropping it never
+        // changes a decision. One that is still cooling down is kept.
+        match &self.failure_policy {
+            Some(policy) => {
+                let window = policy.strike_window;
+                self.failures.retain(|_, f| {
+                    let quiet = f.quiet_since();
+                    quiet > now || now.duration_since(quiet) <= window
+                });
+            }
+            None => self.failures.clear(),
+        }
     }
 
     /// Returns `true` if an FCM wake should be sent (cooldown expired or first wake).
@@ -198,8 +295,75 @@ impl FcmWakeThrottle {
     /// though the wake it was protecting against has already resolved (#423).
     ///
     /// Removing an entry that doesn't exist is a no-op.
+    ///
+    /// It also lifts any failed-wake cooldown and forgets the strikes: a
+    /// device that registers a session is demonstrably reachable (#774).
     pub fn clear(&self, subdomain: &str) {
         self.last_wake.remove(subdomain);
+        self.failures.remove(subdomain);
+    }
+
+    /// Time left on `subdomain`'s failed-wake cooldown, or `None` if it may be
+    /// woken.
+    pub fn cooldown_remaining(&self, subdomain: &str) -> Option<Duration> {
+        self.cooldown_remaining_at(subdomain, Instant::now())
+    }
+
+    /// Testable version that accepts a specific time instant.
+    pub fn cooldown_remaining_at(&self, subdomain: &str, now: Instant) -> Option<Duration> {
+        let until = self.failures.get(subdomain)?.cooldown_until?;
+        (until > now).then(|| until - now)
+    }
+
+    /// Record that a wake this relay sent for `subdomain` did not bring the
+    /// device online. Returns the new cooldown length if this failure started
+    /// one.
+    pub fn record_wake_failed(&self, subdomain: &str) -> Option<Duration> {
+        self.record_wake_failed_at(subdomain, Instant::now())
+    }
+
+    /// Testable version that accepts a specific time instant.
+    pub fn record_wake_failed_at(&self, subdomain: &str, now: Instant) -> Option<Duration> {
+        let policy = self.failure_policy.as_ref()?;
+        let mut entry = self
+            .failures
+            .entry(subdomain.to_string())
+            .or_insert(WakeFailures {
+                strikes: 0,
+                last_strike: now,
+                last_cooldown: Duration::ZERO,
+                cooldown_until: None,
+            });
+        let f = entry.value_mut();
+
+        let quiet = f.quiet_since();
+        if now > quiet && now.duration_since(quiet) > policy.strike_window {
+            // Quiet for a whole window: start over, escalation included.
+            *f = WakeFailures {
+                strikes: 0,
+                last_strike: now,
+                last_cooldown: Duration::ZERO,
+                cooldown_until: None,
+            };
+        }
+        f.strikes = f.strikes.saturating_add(1);
+        f.last_strike = now;
+
+        // Once tripped, a single failed probe re-trips; before that it takes
+        // `strikes_to_trip`.
+        let tripped_before = !f.last_cooldown.is_zero();
+        if !tripped_before && f.strikes < policy.strikes_to_trip.max(1) {
+            return None;
+        }
+        let next = if tripped_before {
+            f.last_cooldown.saturating_mul(2).min(policy.max_cooldown)
+        } else {
+            policy.base_cooldown.min(policy.max_cooldown)
+        };
+        f.strikes = 0;
+        f.last_cooldown = next;
+        f.cooldown_until = Some(now + next);
+        Some(next)
     }
 
     /// Testable version that accepts a specific time instant.

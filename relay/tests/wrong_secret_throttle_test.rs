@@ -67,8 +67,10 @@ fn offline_ctx(fcm: Arc<MockFcm>, subdomains: &[&str]) -> PassthroughContext {
         relay_hostname: "relay.rousecontext.com".to_string(),
         fcm_wakeup_timeout: Duration::from_millis(50),
         // Zero cooldown: every attempt that reaches the wake path sends a push,
-        // so the push count tells us exactly which attempts got through.
-        fcm_wake_throttle: Arc::new(FcmWakeThrottle::new(Duration::ZERO)),
+        // so the push count tells us exactly which attempts got through. The
+        // failed-wake cooldown (#774) is off for the same reason: these tests
+        // count wrong-secret blocks, and every wake here times out by design.
+        fcm_wake_throttle: Arc::new(FcmWakeThrottle::with_failure_policy(Duration::ZERO, None)),
     }
 }
 

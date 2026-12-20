@@ -1235,3 +1235,193 @@ async fn empty_valid_secrets_without_prefix_rejects_any_label_without_wake() {
         "Firestore fallback should cache the empty set as 'nothing valid'"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #774: failed-wake cooldown. Wakes that keep failing to bring the device
+// online put the subdomain in a cooldown during which connections are closed
+// at once, with no push sent and no wait.
+// ---------------------------------------------------------------------------
+
+use rouse_relay::rate_limit::WakeFailurePolicy;
+
+fn cooldown_ctx(
+    relay_state: Arc<RelayState>,
+    registry: Arc<SessionRegistry>,
+    firestore: Arc<MockFirestore>,
+    fcm: Arc<MockFcm>,
+) -> (PassthroughContext, Arc<FcmWakeThrottle>) {
+    // Zero dedup window so every connection sends its own wake: the cooldown,
+    // not the 10s dedup, is what must stop the pushes.
+    let throttle = Arc::new(FcmWakeThrottle::with_failure_policy(
+        Duration::ZERO,
+        Some(WakeFailurePolicy {
+            strikes_to_trip: 3,
+            strike_window: Duration::from_secs(600),
+            base_cooldown: Duration::from_secs(60),
+            max_cooldown: Duration::from_secs(900),
+        }),
+    ));
+    let ctx = PassthroughContext {
+        relay_state,
+        session_registry: registry,
+        firestore,
+        fcm,
+        unifiedpush: Arc::new(MockUnifiedPush::new()),
+        relay_hostname: "relay.rousecontext.com".to_string(),
+        fcm_wakeup_timeout: Duration::from_millis(50),
+        fcm_wake_throttle: throttle.clone(),
+    };
+    (ctx, throttle)
+}
+
+#[tokio::test]
+async fn repeated_failed_wakes_enter_cooldown_without_further_pushes() {
+    let relay_state = Arc::new(RelayState::new());
+    let registry = Arc::new(SessionRegistry::new());
+    let firestore =
+        Arc::new(MockFirestore::new().with_device("dead-phone", make_device_record("fcm-dead")));
+    let fcm = Arc::new(MockFcm::new());
+    let (ctx, _throttle) = cooldown_ctx(relay_state, registry, firestore, fcm.clone());
+
+    for _ in 0..3 {
+        let r = resolve_device_stream(&ctx, "dead-phone", "dead-phone.rousecontext.com", "").await;
+        assert!(matches!(r, Err(PassthroughError::WakeupTimeout)));
+    }
+    assert_eq!(fcm.sent.lock().unwrap().len(), 3);
+
+    let started = std::time::Instant::now();
+    let r = resolve_device_stream(&ctx, "dead-phone", "dead-phone.rousecontext.com", "").await;
+    assert!(
+        matches!(r, Err(PassthroughError::WakeCooldown)),
+        "fourth connection must be refused by the cooldown, got {:?}",
+        r.err()
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(40),
+        "a cooled-down connection must not wait for the wake timeout"
+    );
+    assert_eq!(
+        fcm.sent.lock().unwrap().len(),
+        3,
+        "no push may be sent during the cooldown"
+    );
+}
+
+#[tokio::test]
+async fn wake_cooldown_does_not_block_a_connected_device() {
+    let relay_state = Arc::new(RelayState::new());
+    let registry = Arc::new(SessionRegistry::new());
+    let firestore =
+        Arc::new(MockFirestore::new().with_device("busy-phone", make_device_record("fcm-busy")));
+    let fcm = Arc::new(MockFcm::new());
+    let (ctx, throttle) = cooldown_ctx(
+        relay_state.clone(),
+        registry.clone(),
+        firestore,
+        fcm.clone(),
+    );
+
+    let now = std::time::Instant::now();
+    for _ in 0..3 {
+        throttle.record_wake_failed_at("busy-phone", now);
+    }
+    assert!(throttle.cooldown_remaining("busy-phone").is_some());
+
+    // The device is connected (it came up on its own): streams still open.
+    let _frame_rx = setup_device(&relay_state, &registry, "busy-phone", 8);
+    let r = resolve_device_stream(&ctx, "busy-phone", "busy-phone.rousecontext.com", "").await;
+    assert!(
+        r.is_ok(),
+        "connected device must be served, got {:?}",
+        r.err()
+    );
+    assert!(fcm.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn device_registering_lifts_wake_cooldown() {
+    let relay_state = Arc::new(RelayState::new());
+    let registry = Arc::new(SessionRegistry::new());
+    let firestore =
+        Arc::new(MockFirestore::new().with_device("back-phone", make_device_record("fcm-back")));
+    let fcm = Arc::new(MockFcm::new());
+    let (ctx, throttle) = cooldown_ctx(
+        relay_state.clone(),
+        registry.clone(),
+        firestore,
+        fcm.clone(),
+    );
+
+    for _ in 0..3 {
+        let _ = resolve_device_stream(&ctx, "back-phone", "back-phone.rousecontext.com", "").await;
+    }
+    assert!(throttle.cooldown_remaining("back-phone").is_some());
+
+    // The device connects on its own (app opened), which is what
+    // handle_mux_session does via clear(), then goes away again.
+    let (open_tx, _open_rx) = mpsc::channel::<OpenStreamRequest>(16);
+    let (kill_tx, _kill_rx) = mpsc::channel::<()>(1);
+    let (frame_tx, _frame_rx) = mpsc::channel::<Frame>(16);
+    let registry_id = registry.insert("back-phone", open_tx, kill_tx, frame_tx);
+    let mux_id = relay_state.register_mux_connection("back-phone");
+    throttle.clear("back-phone");
+    registry.remove("back-phone", registry_id);
+    relay_state.remove_mux_connection("back-phone", mux_id);
+
+    let r = resolve_device_stream(&ctx, "back-phone", "back-phone.rousecontext.com", "").await;
+    assert!(matches!(r, Err(PassthroughError::WakeupTimeout)));
+    assert_eq!(
+        fcm.sent.lock().unwrap().len(),
+        4,
+        "after the device was seen, the next connection wakes it again"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_waiters_on_one_failed_wake_count_as_one_strike() {
+    let relay_state = Arc::new(RelayState::new());
+    let registry = Arc::new(SessionRegistry::new());
+    let firestore =
+        Arc::new(MockFirestore::new().with_device("herd-phone", make_device_record("fcm-herd")));
+    let fcm = Arc::new(MockFcm::new());
+    // 30s dedup window: the five connections share one push.
+    let throttle = Arc::new(FcmWakeThrottle::with_failure_policy(
+        Duration::from_secs(30),
+        Some(WakeFailurePolicy {
+            strikes_to_trip: 3,
+            strike_window: Duration::from_secs(600),
+            base_cooldown: Duration::from_secs(60),
+            max_cooldown: Duration::from_secs(900),
+        }),
+    ));
+    let ctx = Arc::new(PassthroughContext {
+        relay_state,
+        session_registry: registry,
+        firestore,
+        fcm: fcm.clone(),
+        unifiedpush: Arc::new(MockUnifiedPush::new()),
+        relay_hostname: "relay.rousecontext.com".to_string(),
+        fcm_wakeup_timeout: Duration::from_millis(50),
+        fcm_wake_throttle: throttle.clone(),
+    });
+
+    let mut tasks = Vec::new();
+    for _ in 0..5 {
+        let ctx = ctx.clone();
+        tasks.push(tokio::spawn(async move {
+            resolve_device_stream(&ctx, "herd-phone", "herd-phone.rousecontext.com", "").await
+        }));
+    }
+    for t in tasks {
+        assert!(matches!(
+            t.await.unwrap(),
+            Err(PassthroughError::WakeupTimeout)
+        ));
+    }
+    assert_eq!(fcm.sent.lock().unwrap().len(), 1);
+    assert_eq!(
+        throttle.cooldown_remaining("herd-phone"),
+        None,
+        "one failed push is one strike, however many clients waited on it"
+    );
+}

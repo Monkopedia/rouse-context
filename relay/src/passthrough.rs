@@ -49,6 +49,9 @@ pub enum PassthroughError {
     /// Client IP is blocked on this subdomain after repeated invalid secrets
     /// (#811). Closed exactly like `InvalidSecret`; the secret is not checked.
     SecretThrottled,
+    /// Device is offline and its recent wakes all failed, so it is not woken
+    /// again until the cooldown ends (#774). Closed at once, no push sent.
+    WakeCooldown,
     /// I/O error on the client socket.
     Io(std::io::Error),
 }
@@ -63,6 +66,7 @@ impl std::fmt::Display for PassthroughError {
                 write!(f, "client throttled after invalid secrets")
             }
             PassthroughError::StreamRefused => write!(f, "max streams exceeded"),
+            PassthroughError::WakeCooldown => write!(f, "device wake cooling down"),
             PassthroughError::FcmFailed(e) => write!(f, "FCM send failed: {e}"),
             PassthroughError::FirestoreFailed(e) => write!(f, "Firestore failed: {e}"),
             PassthroughError::ChannelClosed => write!(f, "mux channel closed"),
@@ -495,10 +499,23 @@ async fn open_or_wake(
         });
     }
 
-    // Device offline -- check FCM wake throttle before sending.
+    // Device offline. If its recent wakes all failed, do not wake it again
+    // yet: close at once, with no push and no wait (#774). A client retrying
+    // into this costs the phone nothing.
+    if let Some(remaining) = ctx.fcm_wake_throttle.cooldown_remaining(subdomain) {
+        debug!(
+            subdomain,
+            remaining_secs = remaining.as_secs(),
+            "Wake cooling down after failed wakes, refusing"
+        );
+        return Err(PassthroughError::WakeCooldown);
+    }
+
+    // Check FCM wake throttle before sending.
     // If throttled, we still wait for the device (FCM was already sent recently).
     // This lets multiple concurrent clients share a single FCM wake.
-    if ctx.fcm_wake_throttle.should_wake(subdomain) {
+    let sent_wake = ctx.fcm_wake_throttle.should_wake(subdomain);
+    if sent_wake {
         // Look up FCM token and send wake (may already be cached from above,
         // but re-fetch is fine -- Firestore lookups are fast for in-memory/stub).
         let device = ctx
@@ -553,7 +570,20 @@ async fn open_or_wake(
                 Err(PassthroughError::StreamRefused)
             }
         }
-        _ => Err(PassthroughError::WakeupTimeout),
+        _ => {
+            // Only the connection that sent the push counts it: clients that
+            // waited on the same push are one failed wake, not several.
+            if sent_wake {
+                if let Some(cooldown) = ctx.fcm_wake_throttle.record_wake_failed(subdomain) {
+                    info!(
+                        subdomain,
+                        cooldown_secs = cooldown.as_secs(),
+                        "Repeated wakes failed to bring the device online; cooling down"
+                    );
+                }
+            }
+            Err(PassthroughError::WakeupTimeout)
+        }
     }
 }
 
