@@ -34,7 +34,7 @@ jobs:
       # on GitHub runners failed #878's test job (run 47254230415).
       # The jar set is a function of the Robolectric version (catalog entry)
       # and the SDK levels the tests run at: robolectric.properties sdk=33,
-      # @Config sdk 34/35, plus Robolectric's per-module defaults for modules
+      # @Config sdk 24/28/34/35, plus Robolectric's per-module defaults for modules
       # without a robolectric.properties (first run fetched 24 and 36 too).
       # The sdk tag is a label for the configured set: bump it if that changes.
       - name: Robolectric cache key
@@ -51,7 +51,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.m2/repository/org/robolectric
-          key: robolectric-${{ runner.os }}-${{ steps.robolectric-key.outputs.version }}-sdk33-34-35-36
+          key: robolectric-${{ runner.os }}-${{ steps.robolectric-key.outputs.version }}-sdk28-33-34-35-36
           restore-keys: |
             robolectric-${{ runner.os }}-${{ steps.robolectric-key.outputs.version }}-
             robolectric-${{ runner.os }}-

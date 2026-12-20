@@ -24,6 +24,23 @@ subprojects {
         android.set(true)
         outputColorName.set("RED")
     }
+
+    // CI's NewApi gate (#959): `./gradlew lintDebug -PlintNewApiOnly` narrows
+    // Android lint to NewApi in every Android module. minSdk is 24, and an
+    // unguarded API 29 call (AppOpsManager.unsafeCheckOpNoThrow) crashed API
+    // 24-28 phones because nothing in CI ran Android lint. Full lint is not
+    // gated (it has unrelated pre-existing errors, #717); without the
+    // property, local lint behaves as before.
+    val newApiOnly = providers.gradleProperty("lintNewApiOnly").isPresent
+    val configureLint: com.android.build.api.dsl.Lint.() -> Unit = {
+        if (newApiOnly) checkOnly += "NewApi"
+    }
+    pluginManager.withPlugin("com.android.application") {
+        extensions.configure<com.android.build.api.dsl.ApplicationExtension> { lint(configureLint) }
+    }
+    pluginManager.withPlugin("com.android.library") {
+        extensions.configure<com.android.build.api.dsl.LibraryExtension> { lint(configureLint) }
+    }
 }
 
 // Pin the default timezone of every test JVM (issue #633).

@@ -7,7 +7,7 @@ import io.modelcontextprotocol.kotlin.sdk.types.ProgressNotification
 import io.modelcontextprotocol.kotlin.sdk.types.ProgressNotificationParams
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import io.modelcontextprotocol.kotlin.sdk.types.ToolSchema
-import java.util.Base64
+import kotlin.io.encoding.Base64
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.awaitCancellation
@@ -99,7 +99,7 @@ class SampleTools(
             CallToolResult(
                 content = listOf(
                     ImageContent(
-                        data = Base64.getEncoder().encodeToString(png),
+                        data = Base64.encode(png),
                         mimeType = "image/png"
                     )
                 )

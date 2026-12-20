@@ -345,6 +345,7 @@ class TunnelForegroundService : LifecycleService() {
         return true
     }
 
+    @RequiresApi(Build.VERSION_CODES.S)
     private fun startForegroundApi31OrHigher(
         notification: android.app.Notification,
         fgsType: Int

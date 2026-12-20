@@ -4,6 +4,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
+import androidx.annotation.RequiresApi
 
 /**
  * Notification channel definitions and setup.
@@ -29,6 +30,7 @@ object NotificationChannels {
         buildChannels().forEach { manager.createNotificationChannel(it) }
     }
 
+    @RequiresApi(Build.VERSION_CODES.O)
     private fun buildChannels(): List<NotificationChannel> = listOf(
         channel(
             FOREGROUND_CHANNEL_ID,
@@ -81,6 +83,7 @@ object NotificationChannels {
         )
     )
 
+    @RequiresApi(Build.VERSION_CODES.O)
     private fun channel(
         id: String,
         name: String,
