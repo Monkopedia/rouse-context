@@ -137,7 +137,9 @@ impl Harness {
             unifiedpush: Arc::new(MockUnifiedPush::new()),
             relay_hostname: "relay.rousecontext.com".to_string(),
             fcm_wakeup_timeout: Duration::from_millis(50),
-            fcm_wake_throttle: Arc::new(FcmWakeThrottle::new(Duration::ZERO)),
+            // Failed-wake cooldown (#774) off: every wake here times out by
+            // design, and these tests count which attempts reach the wake.
+            fcm_wake_throttle: Arc::new(FcmWakeThrottle::with_failure_policy(Duration::ZERO, None)),
         }
     }
 

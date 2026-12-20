@@ -215,3 +215,215 @@ fn wake_throttle_successive_wakes_reset_cooldown() {
         "Should be allowed 10s after second wake"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Failed-wake cooldown (#774): repeated wakes that never bring the device
+// online put the subdomain in a cooldown during which no wake is sent.
+// ---------------------------------------------------------------------------
+
+use rouse_relay::rate_limit::WakeFailurePolicy;
+
+fn policy() -> WakeFailurePolicy {
+    WakeFailurePolicy {
+        strikes_to_trip: 3,
+        strike_window: Duration::from_secs(600),
+        base_cooldown: Duration::from_secs(60),
+        max_cooldown: Duration::from_secs(900),
+    }
+}
+
+fn throttle_with_policy() -> FcmWakeThrottle {
+    FcmWakeThrottle::with_failure_policy(Duration::from_secs(10), Some(policy()))
+}
+
+#[test]
+fn wake_cooldown_not_active_without_failures() {
+    let throttle = throttle_with_policy();
+    assert_eq!(throttle.cooldown_remaining_at("dev1", Instant::now()), None);
+}
+
+#[test]
+fn wake_cooldown_trips_after_strikes_to_trip_failures() {
+    let throttle = throttle_with_policy();
+    let t0 = Instant::now();
+    assert_eq!(throttle.record_wake_failed_at("dev1", t0), None);
+    assert_eq!(
+        throttle.record_wake_failed_at("dev1", t0 + Duration::from_secs(20)),
+        None
+    );
+    assert_eq!(
+        throttle.cooldown_remaining_at("dev1", t0 + Duration::from_secs(20)),
+        None,
+        "two failures must not trip a three-strike policy"
+    );
+    let tripped = throttle.record_wake_failed_at("dev1", t0 + Duration::from_secs(40));
+    assert_eq!(tripped, Some(Duration::from_secs(60)));
+    assert_eq!(
+        throttle.cooldown_remaining_at("dev1", t0 + Duration::from_secs(70)),
+        Some(Duration::from_secs(30))
+    );
+    assert_eq!(
+        throttle.cooldown_remaining_at("dev1", t0 + Duration::from_secs(100)),
+        None,
+        "cooldown ends after base_cooldown"
+    );
+}
+
+#[test]
+fn wake_cooldown_is_per_subdomain() {
+    let throttle = throttle_with_policy();
+    let t0 = Instant::now();
+    for i in 0..3 {
+        throttle.record_wake_failed_at("dev1", t0 + Duration::from_secs(i));
+    }
+    assert!(throttle
+        .cooldown_remaining_at("dev1", t0 + Duration::from_secs(3))
+        .is_some());
+    assert_eq!(
+        throttle.cooldown_remaining_at("dev2", t0 + Duration::from_secs(3)),
+        None
+    );
+}
+
+#[test]
+fn wake_cooldown_strikes_outside_window_do_not_accumulate() {
+    let throttle = throttle_with_policy();
+    let t0 = Instant::now();
+    throttle.record_wake_failed_at("dev1", t0);
+    throttle.record_wake_failed_at("dev1", t0 + Duration::from_secs(700));
+    assert_eq!(
+        throttle.record_wake_failed_at("dev1", t0 + Duration::from_secs(1400)),
+        None,
+        "failures spread wider than strike_window apart must not trip"
+    );
+}
+
+#[test]
+fn wake_cooldown_doubles_on_failed_probe_and_caps() {
+    let throttle = throttle_with_policy();
+    let mut now = Instant::now();
+    for _ in 0..3 {
+        throttle.record_wake_failed_at("dev1", now);
+    }
+    // Each probe after a cooldown that fails again re-trips at once, with
+    // the cooldown doubled: 120, 240, 480, then capped at 900.
+    let mut expected = 60;
+    for _ in 0..5 {
+        now += Duration::from_secs(expected);
+        expected = (expected * 2).min(900);
+        assert_eq!(
+            throttle.record_wake_failed_at("dev1", now),
+            Some(Duration::from_secs(expected))
+        );
+    }
+    assert_eq!(expected, 900);
+}
+
+#[test]
+fn wake_cooldown_escalation_resets_after_quiet_period() {
+    let throttle = throttle_with_policy();
+    let t0 = Instant::now();
+    for _ in 0..3 {
+        throttle.record_wake_failed_at("dev1", t0);
+    }
+    // Cooldown ends at t0+60; nothing happens for a full strike_window after.
+    let later = t0 + Duration::from_secs(60 + 601);
+    assert_eq!(
+        throttle.record_wake_failed_at("dev1", later),
+        None,
+        "a failure after a quiet period starts counting from scratch"
+    );
+}
+
+#[test]
+fn wake_cooldown_cleared_by_clear() {
+    let throttle = throttle_with_policy();
+    let t0 = Instant::now();
+    for _ in 0..3 {
+        throttle.record_wake_failed_at("dev1", t0);
+    }
+    assert!(throttle.cooldown_remaining_at("dev1", t0).is_some());
+    // The device registered a session: it is demonstrably reachable.
+    throttle.clear("dev1");
+    assert_eq!(throttle.cooldown_remaining_at("dev1", t0), None);
+    assert_eq!(
+        throttle.record_wake_failed_at("dev1", t0),
+        None,
+        "clear() also forgets accumulated strikes"
+    );
+}
+
+#[test]
+fn wake_cooldown_disabled_policy_never_trips() {
+    let throttle = FcmWakeThrottle::with_failure_policy(Duration::from_secs(10), None);
+    let t0 = Instant::now();
+    for i in 0..20 {
+        assert_eq!(
+            throttle.record_wake_failed_at("dev1", t0 + Duration::from_secs(i)),
+            None
+        );
+    }
+    assert_eq!(throttle.cooldown_remaining_at("dev1", t0), None);
+}
+
+#[test]
+fn wake_cooldown_default_policy_is_enabled() {
+    // FcmWakeThrottle::new is what production uses; it must carry the
+    // failed-wake cooldown, not silently opt out of it.
+    let throttle = FcmWakeThrottle::new(Duration::from_secs(10));
+    let t0 = Instant::now();
+    let d = WakeFailurePolicy::default();
+    let mut tripped = None;
+    for _ in 0..d.strikes_to_trip {
+        tripped = throttle.record_wake_failed_at("dev1", t0);
+    }
+    assert_eq!(tripped, Some(d.base_cooldown));
+}
+
+#[test]
+fn wake_cooldown_sweep_keeps_active_and_drops_expired() {
+    let throttle = throttle_with_policy();
+    let t0 = Instant::now();
+    for _ in 0..3 {
+        throttle.record_wake_failed_at("dev1", t0);
+    }
+    throttle.record_wake_failed_at("dev2", t0);
+    throttle.sweep_expired_at(t0 + Duration::from_secs(30));
+    assert!(throttle
+        .cooldown_remaining_at("dev1", t0 + Duration::from_secs(30))
+        .is_some());
+    // Long after everything lapsed, both are gone: dev2's lone strike no
+    // longer counts toward a trip.
+    let late = t0 + Duration::from_secs(5000);
+    throttle.sweep_expired_at(late);
+    assert!(throttle.is_empty());
+}
+
+#[test]
+fn wake_cooldown_ignores_failures_landing_during_cooldown() {
+    // Pushes sent just before the trip fail while the cooldown runs. They are
+    // not probes: they must neither count nor extend or double the cooldown.
+    let throttle = throttle_with_policy();
+    let t0 = Instant::now();
+    for _ in 0..3 {
+        throttle.record_wake_failed_at("dev1", t0);
+    }
+    assert_eq!(
+        throttle.record_wake_failed_at("dev1", t0 + Duration::from_secs(10)),
+        None
+    );
+    assert_eq!(
+        throttle.record_wake_failed_at("dev1", t0 + Duration::from_secs(20)),
+        None
+    );
+    assert_eq!(
+        throttle.cooldown_remaining_at("dev1", t0 + Duration::from_secs(20)),
+        Some(Duration::from_secs(40)),
+        "the cooldown still ends at base_cooldown after the trip"
+    );
+    // The real probe after it ends doubles once: 1 -> 2 minutes.
+    assert_eq!(
+        throttle.record_wake_failed_at("dev1", t0 + Duration::from_secs(60)),
+        Some(Duration::from_secs(120))
+    );
+}
