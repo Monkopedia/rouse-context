@@ -495,10 +495,13 @@ fw8/8IuqJW21qI3USWr5qTU=\n\
 
     #[tokio::test]
     async fn access_token_surfaces_network_error() {
-        // Bind then drop so nothing is actually listening.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        // Bind a socket but never listen on it, and keep it alive for the
+        // whole test. The kernel answers connects with RST (connection
+        // refused), and because this socket holds the port no parallel test
+        // can claim it. Bind-then-drop freed the port and raced (#950).
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
 
         let mgr = GoogleAuthManager::new(
             make_key(&format!("http://{addr}/token")),
@@ -507,6 +510,7 @@ fw8/8IuqJW21qI3USWr5qTU=\n\
 
         let err = mgr.access_token().await.expect_err("expected failure");
         assert!(matches!(err, AuthError::Exchange(_)), "got: {err:?}");
+        drop(socket);
     }
 
     #[test]
