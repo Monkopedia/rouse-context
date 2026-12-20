@@ -2,8 +2,12 @@ package com.rousecontext.mcp.core
 
 import java.security.SecureRandom
 import java.util.UUID
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
@@ -89,6 +93,18 @@ class DeviceCodeManager(
      * render both flows from a single list without polling.
      */
     val pendingCodesFlow: StateFlow<List<PendingDeviceCode>> = _pendingCodesFlow.asStateFlow()
+
+    private val _ownerDecisions = MutableSharedFlow<Unit>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
+    /**
+     * Emits when the owner approves or denies a pending code -- never when a
+     * client creates or polls one, which needs no token (#774). The tunnel's
+     * idle timer counts only this as OAuth activity.
+     */
+    val ownerDecisions: SharedFlow<Unit> = _ownerDecisions.asSharedFlow()
 
     /**
      * Creates a new device code + user code pair for the given integration.
@@ -201,8 +217,11 @@ class DeviceCodeManager(
      */
     fun approve(userCode: String) {
         synchronized(this) {
-            pendingCodes.find { it.userCode == userCode }?.approved = true
+            val code = pendingCodes.find { it.userCode == userCode }
+            val decided = code != null && code.approved == null
+            code?.approved = true
             publishPendingCodesLocked(clock.currentTimeMillis())
+            if (decided) _ownerDecisions.tryEmit(Unit)
         }
     }
 
@@ -212,8 +231,11 @@ class DeviceCodeManager(
      */
     fun deny(userCode: String) {
         synchronized(this) {
-            pendingCodes.find { it.userCode == userCode }?.approved = false
+            val code = pendingCodes.find { it.userCode == userCode }
+            val decided = code != null && code.approved == null
+            code?.approved = false
             publishPendingCodesLocked(clock.currentTimeMillis())
+            if (decided) _ownerDecisions.tryEmit(Unit)
         }
     }
 
