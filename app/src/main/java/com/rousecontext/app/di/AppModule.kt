@@ -156,8 +156,10 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.module.dsl.singleOf
@@ -853,7 +855,20 @@ val appModule = module {
                 gracefulTunnelShutdown(mcpSession, tunnelClient)
             },
             recorder = recorder,
-            activityTracker = get()
+            activityTracker = get(),
+            // OAuth in progress (#774): a device-code client polls /token while
+            // the owner approves on the phone. Neither poll completes an MCP
+            // request, so hold the tunnel while an approval is pending (both
+            // managers drop expired requests) and count the owner's decision
+            // as activity so the code exchange that follows finds it up.
+            authorizationPending = {
+                mcpSession.deviceCodeManager.pendingCodes().isNotEmpty() ||
+                    mcpSession.authorizationCodeManager.pendingRequests().isNotEmpty()
+            },
+            authorizationActivity = merge(
+                mcpSession.deviceCodeManager.pendingCodesFlow.drop(1),
+                mcpSession.authorizationCodeManager.pendingRequestsFlow.drop(1)
+            )
         )
     }
 

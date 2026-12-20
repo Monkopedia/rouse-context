@@ -2,6 +2,7 @@ package com.rousecontext.work
 
 import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
+import android.app.NotificationManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Looper
@@ -39,6 +40,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -978,6 +980,65 @@ class TunnelForegroundServiceLifecycleTest {
         shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(SHORT_STOP_S))
         assertEquals("nor at the window end", SHORT, service.foregroundServiceType)
         assertEquals(null, budgetStore.record.openSegmentStartUptimeMs)
+    }
+
+    // -- #774: no stale "Disconnected" notification once the service lets go --
+
+    @Test
+    @Config(sdk = [Build.VERSION_CODES.VANILLA_ICE_CREAM])
+    fun `tunnel dropping after onTimeout does not re-post the foreground notification`() {
+        // On the owner's phone, "Rouse Context - Disconnected" (id 1, ongoing)
+        // stayed posted next to the limit notification after the service
+        // stopped: the tunnel's DISCONNECTED transition re-rendered id 1 after
+        // stopForeground(REMOVE) had already detached it from the service.
+        mockkObject(FgsLimitNotifier)
+        every { FgsLimitNotifier.postLimitReachedNotification(any()) } returns Unit
+        try {
+            val service = startConnectedService()
+            service.onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            drainMain()
+
+            fakeTunnelClient.stateFlow.value = TunnelState.DISCONNECTED
+            drainMain()
+
+            assertNull(
+                "no notification may be left on the foreground id once it was removed",
+                foregroundNotification(service)
+            )
+        } finally {
+            unmockkObject(FgsLimitNotifier)
+        }
+    }
+
+    @Test
+    fun `idle stop leaves no foreground notification behind after destroy`() {
+        fakeTunnelClient.stateFlow.value = TunnelState.DISCONNECTED
+        val controller = Robolectric.buildService(TunnelForegroundService::class.java)
+        val service = controller.get()
+        controller.create()
+        drainMain()
+        controller.startCommand(0, 1)
+        drainMain()
+        fakeTunnelClient.stateFlow.value = TunnelState.CONNECTED
+        drainMain()
+
+        setTimeoutFired(idleTimeoutManager, true)
+        fakeTunnelClient.stateFlow.value = TunnelState.DISCONNECTED
+        drainMain()
+        assertTrue(shadowOf(service).isStoppedBySelf)
+
+        controller.destroy()
+        drainMain()
+
+        assertNull(
+            "the \"Disconnected\" render must not outlive the service",
+            foregroundNotification(service)
+        )
+    }
+
+    private fun foregroundNotification(service: TunnelForegroundService): Notification? {
+        val manager = service.getSystemService(NotificationManager::class.java)
+        return shadowOf(manager).getNotification(TunnelForegroundService.NOTIFICATION_ID)
     }
 
     private fun startConnectedService(): TunnelForegroundService {

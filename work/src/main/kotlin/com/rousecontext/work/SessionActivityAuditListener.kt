@@ -15,8 +15,8 @@ import com.rousecontext.mcp.core.ToolCallEvent
  * [AuditListener.onToolCall]), which is precisely the "substantive" signal
  * [IdleTimeoutManager] needs to decide between the long idle timeout and the
  * short quick-disconnect timeout. Discovery-only methods (`initialize`,
- * `tools/list`, `resources/read`, …) flow through [onRequest] only and leave the
- * tracker untouched.
+ * `tools/list`, `resources/read`, …) flow through [onRequest] only: they count
+ * as activity that extends the session (#774) but do not make it substantive.
  */
 class SessionActivityAuditListener(
     private val delegate: AuditListener,
@@ -33,6 +33,9 @@ class SessionActivityAuditListener(
     }
 
     override suspend fun onRequest(event: McpRequestEvent) {
+        // Every completed, authenticated MCP request is useful activity that
+        // extends the session (#774); only tools/call makes it substantive.
+        tracker.recordRequest()
         delegate.onRequest(event)
     }
 }

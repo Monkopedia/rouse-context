@@ -3,6 +3,7 @@ package com.rousecontext.work
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 /**
  * Tracks whether the current wake cycle has been *substantive* — i.e. whether
@@ -35,9 +36,24 @@ class SessionActivityTracker {
      */
     val substantiveFlow: StateFlow<Boolean> = substantive.asStateFlow()
 
+    private val activityCount = MutableStateFlow(0L)
+
+    /**
+     * Counts useful activity (#774): completed MCP requests, `tools/call`
+     * included. [IdleTimeoutManager] restarts its deadline on each change;
+     * a stream that completes no request never moves it.
+     */
+    val activity: StateFlow<Long> = activityCount.asStateFlow()
+
+    /** A completed, authenticated MCP request: extends the session (#774). */
+    fun recordRequest() {
+        activityCount.update { it + 1 }
+    }
+
     /** Promotes the current wake cycle to substantive. Idempotent. */
     fun recordToolCall() {
         substantive.value = true
+        activityCount.update { it + 1 }
     }
 
     /** True if a `tools/call` has been recorded since the last [reset]. */

@@ -94,6 +94,15 @@ class TunnelForegroundService : LifecycleService() {
      */
     private var stoppedForTimeLimit = false
 
+    /**
+     * Set once this instance has let go of its foreground notification
+     * (stopForeground(REMOVE) or destruction). After that, a late tunnel state
+     * change must not render [NOTIFICATION_ID] again: it would be a plain
+     * notification nothing owns, the stale ongoing "Disconnected" left behind
+     * on the owner's phone (#774).
+     */
+    private var foregroundReleased = false
+
     override fun onCreate() {
         super.onCreate()
 
@@ -199,7 +208,7 @@ class TunnelForegroundService : LifecycleService() {
         Log.w(TAG, "dataSync budget nearly spent (${dataSyncBudget.usedMs()}ms); stopping early")
         stoppedForTimeLimit = true
         intentionalDisconnect = true
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        releaseForeground()
         stopSelf()
         endBudgetTracking()
         FgsLimitNotifier.postLimitReachedNotification(this)
@@ -295,7 +304,7 @@ class TunnelForegroundService : LifecycleService() {
         Log.w(TAG, "Stopping short wake at the end of its window (budgetSpent=$budgetSpent)")
         stoppedForTimeLimit = true
         intentionalDisconnect = true
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        releaseForeground()
         stopSelf()
         if (budgetSpent) FgsLimitNotifier.postLimitReachedNotification(this)
     }
@@ -588,7 +597,7 @@ class TunnelForegroundService : LifecycleService() {
         val uptimeMs = SystemClock.uptimeMillis()
         stoppedForTimeLimit = true
         intentionalDisconnect = true
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        releaseForeground()
         stopSelf()
         val report = dataSyncBudget.noteOnTimeout(elapsedRealtimeMs, uptimeMs)
         Log.w(TAG, "FGS time limit reached (fgsType=$fgsType); ${report.toBreadcrumb()}")
@@ -606,7 +615,7 @@ class TunnelForegroundService : LifecycleService() {
     private fun onShortServiceTimeout() {
         stoppedForTimeLimit = true
         intentionalDisconnect = true
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        releaseForeground()
         stopSelf()
         Log.w(TAG, "shortService timeout reached; stopped")
         crashReporter.log("fgs_short_onTimeout")
@@ -614,6 +623,10 @@ class TunnelForegroundService : LifecycleService() {
 
     override fun onDestroy() {
         Log.i(TAG, "TunnelForegroundService destroyed")
+        // Nothing may render the foreground id from here on, and anything
+        // already rendered there after the foreground was released goes (#774).
+        foregroundReleased = true
+        getSystemService(android.app.NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
         intentionalDisconnect = true
         reconnectJob?.cancel()
         reconnectJob = null
@@ -650,7 +663,16 @@ class TunnelForegroundService : LifecycleService() {
         TunnelState.DISCONNECTING -> "Disconnecting..."
     }
 
+    /** `stopForeground(REMOVE)`, and no re-rendering of its notification after (#774). */
+    private fun releaseForeground() {
+        foregroundReleased = true
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+    }
+
     private fun updateNotification(state: TunnelState) {
+        // Once released, the id belongs to no service: a render here would be
+        // a stale ongoing notification that outlives us (#774).
+        if (foregroundReleased) return
         val message = stateMessage(state)
         // Update the foreground notification in place via the same id passed to
         // startForeground(). Android treats a NotificationManager.notify() with

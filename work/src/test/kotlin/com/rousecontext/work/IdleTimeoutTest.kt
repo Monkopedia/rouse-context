@@ -3,6 +3,7 @@ package com.rousecontext.work
 import com.rousecontext.tunnel.TunnelState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
@@ -384,6 +385,140 @@ class IdleTimeoutTest {
         // means the second wake re-arms non-substantive.
         assertTrue("first cycle should have armed substantive", armedSubstantive.contains(true))
         assertFalse("second wake must re-arm non-substantive after reset", armedSubstantive.last())
+        job.cancel()
+    }
+
+    // -- #774: only useful work extends the session --
+
+    @Test
+    fun `stream that completes no request does not restart the timer`() = runTest {
+        val disconnected = CompletableDeferred<Unit>()
+        val manager = IdleTimeoutManager(
+            timeoutProvider = { _ -> QUICK },
+            onTimeout = { disconnected.complete(Unit) }
+        )
+
+        val job = launch { manager.observe(stateFlow) }
+
+        stateFlow.value = TunnelState.CONNECTED
+        advanceTimeBy(20_000L)
+        // A retry opens a stream and drops it without completing a request.
+        stateFlow.value = TunnelState.ACTIVE
+        advanceTimeBy(5_000L)
+        stateFlow.value = TunnelState.CONNECTED
+        advanceTimeBy(5_001L)
+
+        assertTrue(
+            "the deadline stays anchored at the cycle start, not the empty stream's end",
+            disconnected.isCompleted
+        )
+        job.cancel()
+    }
+
+    @Test
+    fun `deadline that passed during an empty stream fires when it ends`() = runTest {
+        val disconnected = CompletableDeferred<Unit>()
+        val manager = IdleTimeoutManager(
+            timeoutProvider = { _ -> QUICK },
+            onTimeout = { disconnected.complete(Unit) }
+        )
+
+        val job = launch { manager.observe(stateFlow) }
+
+        stateFlow.value = TunnelState.CONNECTED
+        advanceTimeBy(1_000L)
+        stateFlow.value = TunnelState.ACTIVE
+        advanceTimeBy(40_000L)
+        assertFalse("never fires while a stream is open", disconnected.isCompleted)
+
+        stateFlow.value = TunnelState.CONNECTED
+        advanceTimeBy(1L)
+        assertTrue(
+            "deadline already passed: fire as soon as the stream ends",
+            disconnected.isCompleted
+        )
+        job.cancel()
+    }
+
+    @Test
+    fun `completed request restarts the timer from its completion`() = runTest {
+        val tracker = SessionActivityTracker()
+        val disconnected = CompletableDeferred<Unit>()
+        val manager = IdleTimeoutManager(
+            timeoutProvider = { _ -> QUICK },
+            onTimeout = { disconnected.complete(Unit) },
+            activityTracker = tracker
+        )
+
+        val job = launch { manager.observe(stateFlow) }
+
+        stateFlow.value = TunnelState.CONNECTED
+        advanceTimeBy(20_000L)
+        stateFlow.value = TunnelState.ACTIVE
+        advanceTimeBy(2_000L)
+        tracker.recordRequest() // t = 22s
+        advanceTimeBy(3_000L)
+        stateFlow.value = TunnelState.CONNECTED // t = 25s
+
+        advanceTimeBy(26_000L) // t = 51s
+        assertFalse("30s from the request (52s) has not passed", disconnected.isCompleted)
+        advanceTimeBy(2_000L) // t = 53s
+        assertTrue("fires 30s after the last completed request", disconnected.isCompleted)
+        job.cancel()
+    }
+
+    @Test
+    fun `retry flood of empty streams cannot hold the tunnel up`() = runTest {
+        val disconnected = CompletableDeferred<Unit>()
+        val manager = IdleTimeoutManager(
+            timeoutProvider = { _ -> QUICK },
+            onTimeout = { disconnected.complete(Unit) }
+        )
+
+        val job = launch { manager.observe(stateFlow) }
+
+        stateFlow.value = TunnelState.CONNECTED
+        // A client retrying every 13s; each attempt opens a stream for 1s.
+        repeat(10) {
+            if (disconnected.isCompleted) return@repeat
+            advanceTimeBy(12_000L)
+            stateFlow.value = TunnelState.ACTIVE
+            advanceTimeBy(1_000L)
+            stateFlow.value = TunnelState.CONNECTED
+        }
+        advanceTimeBy(1L)
+
+        assertTrue("empty retries must not keep the tunnel up", disconnected.isCompleted)
+        job.cancel()
+    }
+
+    @Test
+    fun `pending authorization holds the timer until the owner decides`() = runTest {
+        var pending = true
+        val decisions = MutableSharedFlow<Unit>()
+        val disconnected = CompletableDeferred<Unit>()
+        val manager = IdleTimeoutManager(
+            timeoutProvider = { _ -> QUICK },
+            onTimeout = { disconnected.complete(Unit) },
+            authorizationPending = { pending },
+            authorizationActivity = decisions
+        )
+
+        val job = launch { manager.observe(stateFlow) }
+
+        // A device-code client polls /token while the owner approves.
+        stateFlow.value = TunnelState.CONNECTED
+        advanceTimeBy(70_000L)
+        assertFalse("must not drop the tunnel mid-authorization", disconnected.isCompleted)
+
+        // Owner approves at t = 70s: that is activity, the client then has a
+        // full timeout to exchange its code.
+        pending = false
+        decisions.emit(Unit)
+        advanceTimeBy(29_000L)
+        assertFalse("full timeout after the decision", disconnected.isCompleted)
+        advanceTimeBy(2_000L)
+        assertTrue("fires once the decision is a full timeout old", disconnected.isCompleted)
         job.cancel()
     }
 
