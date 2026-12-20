@@ -213,6 +213,38 @@ jobs:
         # scans both the FOSS and Google distribution dirs in one pass (#467).
         run: ./gradlew detekt
 
+  android-lint-newapi:
+    name: Android lint (NewApi)
+    runs-on: ubuntu-latest
+    # minSdk is 24 and nothing in CI ran Android lint, so an unguarded API 29
+    # call (AppOpsManager.unsafeCheckOpNoThrow) shipped and crashed API 24-28
+    # phones (#959). `-PlintNewApiOnly` (root build.gradle.kts) narrows lint to
+    # NewApi; full lint still has unrelated pre-existing errors (#717). Covers
+    # the Android modules only: the JVM :core:* modules are #866.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Generate debug keystore
+        run: |
+          mkdir -p .signing
+          keytool -genkeypair -v \
+            -keystore .signing/debug.keystore \
+            -storepass rousecontext -keypass rousecontext \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias debug \
+            -dname "CN=Debug,O=Debug,L=Debug,S=Debug,C=US"
+      - name: NewApi lint
+        # Distribution is a build flag, not a flavor (#467): the second pass
+        # lints `:app`'s Google distribution sources.
+        run: |
+          ./gradlew lintDebug -PlintNewApiOnly
+          ./gradlew :app:lintDebug -Pgoogle -PlintNewApiOnly
+
   build:
     name: Build & Test
     runs-on: ubuntu-latest
@@ -235,7 +267,7 @@ jobs:
       # on GitHub runners failed #878's test job (run 47254230415).
       # The jar set is a function of the Robolectric version (catalog entry)
       # and the SDK levels the tests run at: robolectric.properties sdk=33,
-      # @Config sdk 34/35, plus Robolectric's per-module defaults for modules
+      # @Config sdk 24/28/34/35, plus Robolectric's per-module defaults for modules
       # without a robolectric.properties (first run fetched 24 and 36 too).
       # The sdk tag is a label for the configured set: bump it if that changes.
       - name: Robolectric cache key
@@ -252,7 +284,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.m2/repository/org/robolectric
-          key: robolectric-${{ runner.os }}-${{ steps.robolectric-key.outputs.version }}-sdk33-34-35-36
+          key: robolectric-${{ runner.os }}-${{ steps.robolectric-key.outputs.version }}-sdk28-33-34-35-36
           restore-keys: |
             robolectric-${{ runner.os }}-${{ steps.robolectric-key.outputs.version }}-
             robolectric-${{ runner.os }}-

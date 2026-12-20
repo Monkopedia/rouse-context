@@ -1,7 +1,9 @@
 package com.rousecontext.app.cert
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
+import androidx.annotation.RequiresApi
 import com.rousecontext.tunnel.CertKeyHistory
 import com.rousecontext.tunnel.CertKeyRecord
 import com.rousecontext.tunnel.CertificateStore
@@ -364,18 +366,13 @@ class FileCertificateStore(private val context: Context) :
             fos.fd.sync()
         }
 
-        val renamed = try {
-            Files.move(
-                tmp.toPath(),
-                target.toPath(),
-                StandardCopyOption.ATOMIC_MOVE,
-                StandardCopyOption.REPLACE_EXISTING
-            )
-            true
-        } catch (_: IOException) {
-            false
-        } catch (_: UnsupportedOperationException) {
-            false
+        // java.nio.file is API 26; minSdk is 24 (#959). Below 26, File.renameTo
+        // is the same rename(2) syscall ATOMIC_MOVE compiles to on Android, so
+        // it is just as atomic, and its false result still reaches the fallback.
+        val renamed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            moveAtomically(tmp, target)
+        } else {
+            tmp.renameTo(target)
         }
 
         if (!renamed) {
@@ -383,6 +380,21 @@ class FileCertificateStore(private val context: Context) :
         }
 
         fsyncDirectory(parent)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun moveAtomically(tmp: File, target: File): Boolean = try {
+        Files.move(
+            tmp.toPath(),
+            target.toPath(),
+            StandardCopyOption.ATOMIC_MOVE,
+            StandardCopyOption.REPLACE_EXISTING
+        )
+        true
+    } catch (_: IOException) {
+        false
+    } catch (_: UnsupportedOperationException) {
+        false
     }
 
     /**
@@ -410,8 +422,12 @@ class FileCertificateStore(private val context: Context) :
      * ext4 / f2fs this is what makes the new dirent survive a crash. Some
      * JVM/filesystem combos do not support opening a directory via
      * FileChannel -- log WARN and continue rather than failing the write.
+     *
+     * Below API 26 there is no SDK way to open a directory for fsync
+     * (FileChannel.open(Path) is API 26), so this is a no-op there (#959).
      */
     private fun fsyncDirectory(dir: File) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         try {
             FileChannel.open(dir.toPath(), StandardOpenOption.READ).use { ch ->
                 ch.force(true)

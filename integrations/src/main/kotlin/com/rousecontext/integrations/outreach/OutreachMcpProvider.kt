@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import com.rousecontext.api.LaunchRequestNotifierApi
 import com.rousecontext.mcp.core.Clock
@@ -550,6 +551,7 @@ internal fun applyClickUrl(
     return null
 }
 
+@RequiresApi(Build.VERSION_CODES.O)
 @Suppress("MagicNumber")
 internal fun buildChannelDto(channel: NotificationChannel): NotificationChannelDto {
     val imp = when (channel.importance) {

@@ -1,7 +1,10 @@
 package com.rousecontext.app.ui.viewmodels
 
+import android.Manifest
 import android.app.AppOpsManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Process
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -43,14 +46,33 @@ class UsageSetupViewModel(
         return true
     }
 
-    private fun isUsageAccessGranted(): Boolean {
+    /**
+     * Mirrors the platform's own usage-access check: the app-op decides, and
+     * MODE_DEFAULT (no explicit user choice) defers to the PACKAGE_USAGE_STATS
+     * permission grant.
+     */
+    private fun isUsageAccessGranted(): Boolean = when (checkUsageStatsOp()) {
+        AppOpsManager.MODE_ALLOWED -> true
+        AppOpsManager.MODE_DEFAULT ->
+            context.checkSelfPermission(Manifest.permission.PACKAGE_USAGE_STATS) ==
+                PackageManager.PERMISSION_GRANTED
+        else -> false
+    }
+
+    /**
+     * `unsafeCheckOpNoThrow` is API 29; minSdk is 24. Below 29 it does not
+     * exist (NoSuchMethodError, #959), so use the older spelling there.
+     */
+    private fun checkUsageStatsOp(): Int {
         val appOps = context.getSystemService(AppOpsManager::class.java)
-        val mode = appOps.unsafeCheckOpNoThrow(
-            AppOpsManager.OPSTR_GET_USAGE_STATS,
-            Process.myUid(),
-            context.packageName
-        )
-        return mode == AppOpsManager.MODE_ALLOWED
+        val uid = Process.myUid()
+        val op = AppOpsManager.OPSTR_GET_USAGE_STATS
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            appOps.unsafeCheckOpNoThrow(op, uid, context.packageName)
+        } else {
+            @Suppress("DEPRECATION")
+            appOps.checkOpNoThrow(op, uid, context.packageName)
+        }
     }
 
     companion object {
