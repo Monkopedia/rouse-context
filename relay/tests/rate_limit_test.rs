@@ -398,3 +398,32 @@ fn wake_cooldown_sweep_keeps_active_and_drops_expired() {
     throttle.sweep_expired_at(late);
     assert!(throttle.is_empty());
 }
+
+#[test]
+fn wake_cooldown_ignores_failures_landing_during_cooldown() {
+    // Pushes sent just before the trip fail while the cooldown runs. They are
+    // not probes: they must neither count nor extend or double the cooldown.
+    let throttle = throttle_with_policy();
+    let t0 = Instant::now();
+    for _ in 0..3 {
+        throttle.record_wake_failed_at("dev1", t0);
+    }
+    assert_eq!(
+        throttle.record_wake_failed_at("dev1", t0 + Duration::from_secs(10)),
+        None
+    );
+    assert_eq!(
+        throttle.record_wake_failed_at("dev1", t0 + Duration::from_secs(20)),
+        None
+    );
+    assert_eq!(
+        throttle.cooldown_remaining_at("dev1", t0 + Duration::from_secs(20)),
+        Some(Duration::from_secs(40)),
+        "the cooldown still ends at base_cooldown after the trip"
+    );
+    // The real probe after it ends doubles once: 1 -> 2 minutes.
+    assert_eq!(
+        throttle.record_wake_failed_at("dev1", t0 + Duration::from_secs(60)),
+        Some(Duration::from_secs(120))
+    );
+}

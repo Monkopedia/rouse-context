@@ -1425,3 +1425,68 @@ async fn concurrent_waiters_on_one_failed_wake_count_as_one_strike() {
         "one failed push is one strike, however many clients waited on it"
     );
 }
+
+/// Review on #957: with the dedup window shorter than the wake timeout,
+/// several pushes are in flight at once. The ones sent just before the trip
+/// fail during the cooldown and must not double it with no probe sent.
+#[tokio::test]
+async fn in_flight_failures_after_a_trip_do_not_escalate_the_cooldown() {
+    let relay_state = Arc::new(RelayState::new());
+    let registry = Arc::new(SessionRegistry::new());
+    let firestore =
+        Arc::new(MockFirestore::new().with_device("storm-phone", make_device_record("fcm-storm")));
+    let fcm = Arc::new(MockFcm::new());
+    let base = Duration::from_secs(60);
+    let throttle = Arc::new(FcmWakeThrottle::with_failure_policy(
+        // Dedup (10ms) shorter than the wake timeout (300ms), as in
+        // production (10s vs 30s).
+        Duration::from_millis(10),
+        Some(WakeFailurePolicy {
+            strikes_to_trip: 3,
+            strike_window: Duration::from_secs(600),
+            base_cooldown: base,
+            max_cooldown: Duration::from_secs(900),
+        }),
+    ));
+    let ctx = Arc::new(PassthroughContext {
+        relay_state,
+        session_registry: registry,
+        firestore,
+        fcm: fcm.clone(),
+        unifiedpush: Arc::new(MockUnifiedPush::new()),
+        relay_hostname: "relay.rousecontext.com".to_string(),
+        fcm_wakeup_timeout: Duration::from_millis(300),
+        fcm_wake_throttle: throttle.clone(),
+    });
+
+    // Five overlapping connections, each past the dedup window, so each
+    // sends its own push before any of them has failed.
+    let mut tasks = Vec::new();
+    for _ in 0..5 {
+        let ctx = ctx.clone();
+        tasks.push(tokio::spawn(async move {
+            resolve_device_stream(&ctx, "storm-phone", "storm-phone.rousecontext.com", "").await
+        }));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    for t in tasks {
+        assert!(matches!(
+            t.await.unwrap(),
+            Err(PassthroughError::WakeupTimeout)
+        ));
+    }
+    assert_eq!(
+        fcm.sent.lock().unwrap().len(),
+        5,
+        "all five pushes went out"
+    );
+
+    let remaining = throttle
+        .cooldown_remaining("storm-phone")
+        .expect("the third failure trips the cooldown");
+    assert!(
+        remaining <= base,
+        "failures 4 and 5 landed during the cooldown and must not escalate it: \
+         {remaining:?} left, base is {base:?}"
+    );
+}

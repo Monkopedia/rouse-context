@@ -155,7 +155,8 @@ impl RateLimiter {
 /// device with no live session are closed at once, with no push and no wait.
 /// A connected device is served as usual. The first wake after a cooldown is a
 /// probe: if it fails too, the cooldown restarts at twice the length, up to
-/// `max_cooldown`. The device registering a session (it is reachable) clears
+/// `max_cooldown`. Failures that land while a cooldown runs (pushes sent
+/// before it tripped) are ignored. The device registering a session (it is reachable) clears
 /// everything, as does a full `strike_window` of quiet after the cooldown.
 ///
 /// The defaults are placeholders, not measurements: see [`Default`].
@@ -335,6 +336,14 @@ impl FcmWakeThrottle {
                 cooldown_until: None,
             });
         let f = entry.value_mut();
+
+        // A failure landing while a cooldown runs comes from a push sent
+        // before the trip (the 10s dedup is shorter than the 30s wake
+        // timeout, so several can be in flight). It is not a probe: ignore it,
+        // or each one would double the cooldown with no probe sent.
+        if f.cooldown_until.is_some_and(|until| until > now) {
+            return None;
+        }
 
         let quiet = f.quiet_since();
         if now > quiet && now.duration_since(quiet) > policy.strike_window {
