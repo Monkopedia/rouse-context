@@ -501,7 +501,7 @@ class IdleTimeoutTest {
             timeoutProvider = { _ -> QUICK },
             onTimeout = { disconnected.complete(Unit) },
             authorizationPending = { pending },
-            authorizationActivity = decisions
+            ownerDecisions = decisions
         )
 
         val job = launch { manager.observe(stateFlow) }
@@ -522,9 +522,99 @@ class IdleTimeoutTest {
         job.cancel()
     }
 
+    @Test
+    fun `unauthenticated authorize every 9 minutes cannot hold the tunnel past the cap`() =
+        runTest {
+            // POST /device/authorize needs no token. A fresh request every 9 min
+            // keeps one pending forever (10 min TTL); nobody decides.
+            val created = mutableListOf<Long>()
+            val disconnected = CompletableDeferred<Unit>()
+            val manager = IdleTimeoutManager(
+                timeoutProvider = { _ -> QUICK },
+                onTimeout = { disconnected.complete(Unit) },
+                authorizationPending = {
+                    val now = testScheduler.currentTime
+                    created.any { now - it <= TEN_MINUTES }
+                }
+            )
+
+            val job = launch { manager.observe(stateFlow) }
+            stateFlow.value = TunnelState.CONNECTED
+            var t = 0L
+            while (t < SIX_HOURS && !disconnected.isCompleted) {
+                created += testScheduler.currentTime
+                advanceTimeBy(9 * 60_000L)
+                t += 9 * 60_000L
+            }
+
+            assertTrue("timeout must fire despite the renewals", disconnected.isCompleted)
+            assertTrue(
+                "within one cap of pending hold plus the timeout",
+                testScheduler.currentTime <= IdleTimeoutManager.MAX_AUTHORIZATION_HOLD_MS + QUICK +
+                    9 * 60_000L
+            )
+            job.cancel()
+        }
+
+    @Test
+    fun `fast unauthenticated authorize requests cannot hold the tunnel past the cap`() = runTest {
+        val disconnected = CompletableDeferred<Unit>()
+        val manager = IdleTimeoutManager(
+            timeoutProvider = { _ -> QUICK },
+            onTimeout = { disconnected.complete(Unit) },
+            // A request every 12s (the /device/authorize rate limit): always pending.
+            authorizationPending = { true }
+        )
+
+        val job = launch { manager.observe(stateFlow) }
+        stateFlow.value = TunnelState.CONNECTED
+        advanceTimeBy(IdleTimeoutManager.MAX_AUTHORIZATION_HOLD_MS + QUICK - 1_000L)
+        assertFalse("held while within the cap", disconnected.isCompleted)
+        advanceTimeBy(2_000L)
+        assertTrue("fires once the cap is spent", disconnected.isCompleted)
+        job.cancel()
+    }
+
+    @Test
+    fun `first-run device-code sign-in completes within the cap`() = runTest {
+        val tracker = SessionActivityTracker()
+        var pending = true
+        val decisions = MutableSharedFlow<Unit>()
+        val disconnected = CompletableDeferred<Unit>()
+        val manager = IdleTimeoutManager(
+            timeoutProvider = { substantive -> if (substantive) LONG else QUICK },
+            onTimeout = { disconnected.complete(Unit) },
+            activityTracker = tracker,
+            authorizationPending = { pending },
+            ownerDecisions = decisions
+        )
+
+        val job = launch { manager.observe(stateFlow) }
+        // Wake: client calls /device/authorize, then polls /token every 5s.
+        stateFlow.value = TunnelState.CONNECTED
+        advanceTimeBy(9 * 60_000L + 30_000L) // owner approves at 9.5 min
+        assertFalse(disconnected.isCompleted)
+        pending = false
+        decisions.emit(Unit)
+
+        // Next /token poll gets the token; the first MCP request follows.
+        advanceTimeBy(5_000L)
+        stateFlow.value = TunnelState.ACTIVE
+        advanceTimeBy(1_000L)
+        tracker.recordRequest() // initialize
+        stateFlow.value = TunnelState.CONNECTED
+        advanceTimeBy(1_000L)
+        assertFalse("sign-in and first request done on the same tunnel", disconnected.isCompleted)
+        advanceTimeBy(QUICK)
+        assertTrue("then the normal timeout applies", disconnected.isCompleted)
+        job.cancel()
+    }
+
     private companion object {
         const val QUICK = 30_000L
         const val LONG = 300_000L
+        const val TEN_MINUTES = 10 * 60_000L
+        const val SIX_HOURS = 6 * 60 * 60_000L
     }
 
     private class FakeSpuriousWakeRecorder : SpuriousWakeRecorder {

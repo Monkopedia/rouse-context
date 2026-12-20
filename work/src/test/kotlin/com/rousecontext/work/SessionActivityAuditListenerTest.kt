@@ -35,4 +35,27 @@ class SessionActivityAuditListenerTest {
         assertEquals(before + 1, tracker.activity.value)
         assertFalse("discovery alone is not substantive (#921)", tracker.isSubstantive())
     }
+
+    @Test
+    fun `ping and notifications are not activity`() = runBlocking {
+        val tracker = SessionActivityTracker()
+        val listener = SessionActivityAuditListener(delegate, tracker)
+        val before = tracker.activity.value
+
+        for (method in listOf("ping", "notifications/initialized", "notifications/cancelled")) {
+            listener.onRequest(
+                McpRequestEvent(
+                    sessionId = "health",
+                    providerId = "health",
+                    timestamp = 0L,
+                    method = method,
+                    params = null,
+                    resultBytes = null,
+                    durationMs = 1L
+                )
+            )
+        }
+
+        assertEquals("keepalives must not extend the session", before, tracker.activity.value)
+    }
 }

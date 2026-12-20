@@ -33,9 +33,16 @@ class SessionActivityAuditListener(
     }
 
     override suspend fun onRequest(event: McpRequestEvent) {
-        // Every completed, authenticated MCP request is useful activity that
+        // A completed, authenticated MCP request is useful activity that
         // extends the session (#774); only tools/call makes it substantive.
-        tracker.recordRequest()
+        // Keepalives and notifications do no work and must not extend it.
+        if (extendsSession(event.method)) tracker.recordRequest()
         delegate.onRequest(event)
+    }
+
+    private companion object {
+        /** `ping` and `notifications/...` carry no work (#774). */
+        fun extendsSession(method: String): Boolean =
+            method != "ping" && !method.startsWith("notifications/")
     }
 }

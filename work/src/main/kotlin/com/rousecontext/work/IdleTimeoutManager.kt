@@ -20,8 +20,8 @@ import kotlinx.coroutines.launch
  * these move it:
  *  - a completed, authenticated MCP request ([SessionActivityTracker.activity],
  *    which `tools/call` also feeds);
- *  - an OAuth authorization changing state ([authorizationActivity]): a client
- *    asking for approval, or the owner deciding.
+ *  - the owner approving or denying an OAuth authorization ([ownerDecisions]).
+ *    A client creating or polling one does not count: that needs no token.
  * A stream that ends without completing a request (a retry that failed the
  * TLS handshake, was refused, or dropped) does not. Before #774 every
  * ACTIVE -> CONNECTED transition re-armed the full timeout, so a client
@@ -31,8 +31,9 @@ import kotlinx.coroutines.launch
  * flight is not cut off. If the deadline passed during the stream, it fires
  * as soon as the tunnel is back at CONNECTED. While an authorization awaits
  * the owner ([authorizationPending]), the deadline is pushed back instead of
- * firing, so a device-code client polling `/token` keeps its tunnel; pending
- * requests expire on their own after 10 minutes, which bounds this.
+ * firing, so a device-code client polling `/token` keeps its tunnel. Creating
+ * an authorization needs no token, so that hold is capped at
+ * [MAX_AUTHORIZATION_HOLD_MS] per wake cycle however many requests are made.
  *
  * When a full wake cycle (CONNECTED -> ... -> DISCONNECTED) completes, the
  * optional [recorder] is notified so the app can track spurious wakes (wake
@@ -53,8 +54,8 @@ import kotlinx.coroutines.launch
  *   when the wake cycle ends.
  * @param authorizationPending True while an OAuth authorization (device code
  *   or authorization code) awaits the owner's decision.
- * @param authorizationActivity Emits when the set of pending authorizations
- *   changes. Must not replay a current value on collection.
+ * @param ownerDecisions Emits when the owner approves or denies an
+ *   authorization. Must not replay on collection.
  */
 class IdleTimeoutManager(
     private val timeoutProvider: suspend (substantive: Boolean) -> Long?,
@@ -62,7 +63,7 @@ class IdleTimeoutManager(
     private val recorder: SpuriousWakeRecorder? = null,
     private val activityTracker: SessionActivityTracker = SessionActivityTracker(),
     private val authorizationPending: () -> Boolean = { false },
-    private val authorizationActivity: Flow<Any?> = emptyFlow()
+    private val ownerDecisions: Flow<Any?> = emptyFlow()
 ) {
 
     /** True after the idle timeout has fired. Reset on each new observe() call. */
@@ -88,7 +89,7 @@ class IdleTimeoutManager(
         coroutineScope {
             val cycle = Cycle(this, stateFlow)
             launch { activityTracker.activity.drop(1).collect { cycle.onUsefulActivity() } }
-            launch { authorizationActivity.collect { cycle.onUsefulActivity() } }
+            launch { ownerDecisions.collect { cycle.onUsefulActivity() } }
 
             stateFlow.collect { state ->
                 when (state) {
@@ -129,6 +130,12 @@ class IdleTimeoutManager(
             private set
         var hasBeenActive = false
 
+        /** Pending-authorization hold spent this cycle; capped, never reset mid-cycle. */
+        private var authorizationHoldMs = 0L
+
+        /** The last deadline check found an authorization pending. */
+        private var authorizationHolding = false
+
         /** The deadline has passed, but a stream was open; fire at CONNECTED. */
         private var due = false
         private var deadlineJob: Job? = null
@@ -150,6 +157,7 @@ class IdleTimeoutManager(
             started = false
             hasBeenActive = false
             due = false
+            authorizationHoldMs = 0L
         }
 
         suspend fun fireIfDue() {
@@ -159,23 +167,52 @@ class IdleTimeoutManager(
             onTimeout()
         }
 
+        /**
+         * How much longer to hold the tunnel at a deadline, or null to let it
+         * fire. Owner still deciding: hold for the polling client. When a hold
+         * ends (decided, or expired), give one more timeout for the code
+         * exchange, in case the decision lands on the same tick as this check.
+         * Both count against the cycle's [MAX_AUTHORIZATION_HOLD_MS].
+         */
+        private fun nextAuthorizationHold(timeoutMillis: Long): Long? {
+            val left = MAX_AUTHORIZATION_HOLD_MS - authorizationHoldMs
+            val pending = authorizationPending()
+            if (left <= 0 || (!pending && !authorizationHolding)) return null
+            authorizationHolding = pending
+            val hold = minOf(timeoutMillis, left)
+            authorizationHoldMs += hold
+            return hold
+        }
+
         private fun restartDeadline() {
             deadlineJob?.cancel()
             due = false
             deadlineJob = scope.launch {
-                while (true) {
-                    // Read fresh each time: a tools/call that just landed
-                    // earns the long timeout. null = disabled: never fire.
-                    val timeoutMillis =
-                        timeoutProvider(activityTracker.isSubstantive()) ?: return@launch
-                    delay(timeoutMillis)
-                    // Owner still deciding on an authorization: wait another
-                    // full timeout rather than drop the polling client.
-                    if (!authorizationPending()) break
+                // Read fresh on each restart: a tools/call that just landed
+                // earns the long timeout. null = disabled: never fire.
+                val timeoutMillis =
+                    timeoutProvider(activityTracker.isSubstantive()) ?: return@launch
+                authorizationHolding = false
+                var wait: Long? = timeoutMillis
+                while (wait != null) {
+                    delay(wait)
+                    wait = nextAuthorizationHold(timeoutMillis)
                 }
                 due = true
                 if (stateFlow.value == TunnelState.CONNECTED) fireIfDue()
             }
         }
+    }
+
+    companion object {
+        /**
+         * Most a wake cycle is held open for pending OAuth authorizations
+         * (#774): one authorization TTL (`AUTH_REQUEST_TTL_MS`, and the device
+         * code's 600s `expires_in`). Creating a request needs no token, so
+         * without a cap a request every few minutes would hold the tunnel
+         * forever. An owner who approves inside it completes sign-in on the
+         * same tunnel; a later approval is picked up on the next wake.
+         */
+        const val MAX_AUTHORIZATION_HOLD_MS = 10 * 60_000L
     }
 }

@@ -6,6 +6,7 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -100,6 +101,18 @@ class AuthorizationCodeManager(
      */
     val pendingRequestsFlow: StateFlow<List<PendingAuthRequest>> =
         _pendingRequestsFlow.asStateFlow()
+
+    private val _ownerDecisions = MutableSharedFlow<Unit>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
+    /**
+     * Emits when the owner approves or denies a pending request -- never when
+     * a client creates one, which needs no token (#774). The tunnel's idle
+     * timer counts only this as OAuth activity.
+     */
+    val ownerDecisions: SharedFlow<Unit> = _ownerDecisions.asSharedFlow()
 
     private data class PendingRequest(
         val requestId: String,
@@ -276,6 +289,7 @@ class AuthorizationCodeManager(
             request.approved = true
             request.authorizationCode = generateAuthorizationCode()
             publishPendingRequestsLocked(now)
+            _ownerDecisions.tryEmit(Unit)
             return true
         }
     }
@@ -293,6 +307,7 @@ class AuthorizationCodeManager(
 
             request.approved = false
             publishPendingRequestsLocked(clock.currentTimeMillis())
+            _ownerDecisions.tryEmit(Unit)
             return true
         }
     }

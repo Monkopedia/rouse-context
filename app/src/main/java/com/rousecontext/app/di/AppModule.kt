@@ -156,7 +156,6 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.merge
@@ -858,16 +857,17 @@ val appModule = module {
             activityTracker = get(),
             // OAuth in progress (#774): a device-code client polls /token while
             // the owner approves on the phone. Neither poll completes an MCP
-            // request, so hold the tunnel while an approval is pending (both
-            // managers drop expired requests) and count the owner's decision
-            // as activity so the code exchange that follows finds it up.
+            // request, so hold the tunnel while an approval is pending (capped
+            // per wake cycle, since creating one needs no token) and count only
+            // the owner's approve/deny as activity, so the code exchange that
+            // follows finds the tunnel up.
             authorizationPending = {
                 mcpSession.deviceCodeManager.pendingCodes().isNotEmpty() ||
                     mcpSession.authorizationCodeManager.pendingRequests().isNotEmpty()
             },
-            authorizationActivity = merge(
-                mcpSession.deviceCodeManager.pendingCodesFlow.drop(1),
-                mcpSession.authorizationCodeManager.pendingRequestsFlow.drop(1)
+            ownerDecisions = merge(
+                mcpSession.deviceCodeManager.ownerDecisions,
+                mcpSession.authorizationCodeManager.ownerDecisions
             )
         )
     }
