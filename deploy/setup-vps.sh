@@ -33,7 +33,8 @@ chmod 600 /etc/rouse-relay/cloudflare.ini
 cat > /etc/rouse-relay/env <<'ENV'
 # Cloudflare API token (DNS edit for rousecontext.com zone)
 CLOUDFLARE_API_TOKEN=
-CLOUDFLARE_ZONE_ID=
+# Cloudflare zone id; overrides [cloudflare].zone_id in relay.toml
+RELAY_CF_ZONE_ID=
 
 # Firebase (not needed if using service account JSON file)
 # FIREBASE_PROJECT_ID=rouse-context

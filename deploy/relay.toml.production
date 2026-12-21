@@ -5,9 +5,17 @@
 # env file and secrets. Only the legacy deploy/deploy.sh copies it, and it
 # would overwrite the box's config, so don't run that against production.
 #
-# Secrets are in /etc/rouse-relay/env as environment variables. zone_id is
-# a placeholder here: the relay reads it from this file (or RELAY_CF_ZONE_ID),
-# not from the CLOUDFLARE_ZONE_ID entry in the env file.
+# Secrets are in /etc/rouse-relay/env as environment variables.
+#
+# Cloudflare zone id: the source of truth is the CLOUDFLARE_ZONE_ID GitHub
+# secret. relay-deploy.yml renders it into the env file as RELAY_CF_ZONE_ID,
+# and the relay applies env overrides after reading this file, so
+# RELAY_CF_ZONE_ID wins over [cloudflare].zone_id below. An empty or unset
+# RELAY_CF_ZONE_ID falls back to the toml value. Precedence, highest first:
+#   1. RELAY_CF_ZONE_ID (non-empty) from /etc/rouse-relay/env
+#   2. [cloudflare].zone_id in /etc/rouse-relay/relay.toml
+# The env file has no CLOUDFLARE_ZONE_ID entry; the relay never read that
+# name. The zone_id below is a placeholder; never commit the real value.
 
 [server]
 bind_addr = "0.0.0.0:443"
@@ -25,7 +33,7 @@ project_id = "rouse-context"
 service_account_path = "/etc/rouse-relay/firebase-sa.json"
 
 [cloudflare]
-zone_id = "<cloudflare-zone-id>"  # placeholder: the box has the real id here
+zone_id = "<cloudflare-zone-id>"  # placeholder; overridden by RELAY_CF_ZONE_ID
 api_token_env = "CLOUDFLARE_API_TOKEN"
 
 [limits]
