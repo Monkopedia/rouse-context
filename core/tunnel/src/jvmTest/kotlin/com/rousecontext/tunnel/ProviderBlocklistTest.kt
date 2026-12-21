@@ -135,6 +135,32 @@ class ProviderBlocklistTest {
         assertNull(store.load())
     }
 
+    // The store moves its temp file with File.renameTo, not java.nio.file
+    // (API 26, minSdk 24, #866). renameTo reports failure as `false`, so these
+    // pin that it still replaces the file and that a failed move still throws.
+
+    @Test
+    fun `save replaces the previous file and leaves no temp file`(): Unit = runBlocking {
+        val store = FileProviderBlocklistStore(file)
+        store.save(ProviderBlocklistSnapshot("v1", emptyList(), 1L))
+        store.save(ProviderBlocklistSnapshot("v2", emptyList(), 2L))
+
+        assertEquals("v2", store.load()?.version)
+        assertEquals(listOf(file.name), dir.list()?.toList())
+    }
+
+    @Test
+    fun `save throws IOException when the file cannot be replaced`(): Unit = runBlocking {
+        // A non-empty directory in the way: no rename can replace it.
+        File(file, "occupied").apply { parentFile.mkdirs() }.writeText("x")
+        val store = FileProviderBlocklistStore(file)
+
+        assertFailsWith<java.io.IOException> {
+            store.save(ProviderBlocklistSnapshot("v1", emptyList(), 1L))
+        }
+        assertEquals(listOf(file.name), dir.list()?.toList(), "temp file must be cleaned up")
+    }
+
     // --- Fail open on fetch errors ---
 
     @Test

@@ -1,0 +1,26 @@
+# References above Android API 24 that `checkAndroidApi` (#866) accepts in the
+# JVM-only :core:* modules, because they are safe in the shipped APK.
+#
+# Format: `<reference>` or `<reference> @ <class>:<line>`, where <reference> is
+# the text after "Undefined reference: " in the Animal Sniffer report. An entry
+# with a site matches only that site.
+#
+# Add an entry only after checking the dexed output, not the source: run D8 the
+# way the app does (`d8 --min-api 24 --desugared-lib <desugar.json from
+# desugar_jdk_libs_configuration>`) over the module's classes, then look for the
+# reference in `dexdump -d`. Every entry below was checked that way.
+
+# Kotlin compiles against JDK 9+, where ByteBuffer overrides these Buffer
+# methods with a covariant return. D8 rewrites the calls back to the
+# Buffer-returning originals: the dex calls `ByteBuffer.flip:()Ljava/nio/Buffer;`.
+java.nio.ByteBuffer java.nio.ByteBuffer.flip()
+java.nio.ByteBuffer java.nio.ByteBuffer.clear()
+
+# Core library desugaring retargets this to `j$.util.DateRetargetClass.toInstant`.
+java.time.Instant java.util.Date.toInstant()
+
+# Android has no NEED_UNWRAP_AGAIN. The only references are in the `$WhenMappings`
+# classes Kotlin generates for `when` over HandshakeStatus (reported at line 1),
+# which catch the NoSuchFieldError per constant. A direct reference elsewhere
+# would throw, so it is not allowed.
+javax.net.ssl.SSLEngineResult.HandshakeStatus javax.net.ssl.SSLEngineResult.HandshakeStatus.NEED_UNWRAP_AGAIN @ com.rousecontext.tunnel.TlsAcceptor:1

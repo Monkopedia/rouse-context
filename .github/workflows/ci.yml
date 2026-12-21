@@ -219,8 +219,9 @@ jobs:
     # minSdk is 24 and nothing in CI ran Android lint, so an unguarded API 29
     # call (AppOpsManager.unsafeCheckOpNoThrow) shipped and crashed API 24-28
     # phones (#959). `-PlintNewApiOnly` (root build.gradle.kts) narrows lint to
-    # NewApi; full lint still has unrelated pre-existing errors (#717). Covers
-    # the Android modules only: the JVM :core:* modules are #866.
+    # NewApi; full lint still has unrelated pre-existing errors (#717). Lint
+    # cannot see the JVM :core:* modules, so `checkAndroidApi` checks their
+    # bytecode against the API 24 signature instead (#866).
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -244,6 +245,8 @@ jobs:
         run: |
           ./gradlew lintDebug -PlintNewApiOnly
           ./gradlew :app:lintDebug -Pgoogle -PlintNewApiOnly
+      - name: Android API check (JVM :core:* modules)
+        run: ./gradlew checkAndroidApi
 
   build:
     name: Build & Test
