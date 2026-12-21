@@ -80,9 +80,12 @@ jobs:
 
           # Verify the zone id before anything touches the box: the API token
           # (which already creates DNS-01 TXT records, so it has Zone DNS read)
-          # must be able to list DNS records in that zone. Only the success
-          # flag is read; the body goes to a 0700 tempdir file and is deleted.
-          # No -v, and the URL is never echoed.
+          # must be able to list DNS records in that zone, and the zone must be
+          # rousecontext.com. Records no longer carry zone_name (Cloudflare
+          # dropped it on 2024-11-30), so check that the first record's FQDN is
+          # in rousecontext.com; the zone always has records, so an empty
+          # result fails too. Only booleans are read; the body goes to a 0700
+          # tempdir file and is deleted. No -v, and the URL is never echoed.
           CF_CHECK="$RENDER_DIR/cf-zone-check.json"
           if ! curl -fsS --max-time 30 -o "$CF_CHECK" \
               -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
@@ -91,13 +94,14 @@ jobs:
             echo "::error::Cloudflare API rejected the CLOUDFLARE_ZONE_ID / CLOUDFLARE_API_TOKEN pair"
             exit 1
           fi
-          if ! jq -e '.success == true' "$CF_CHECK" > /dev/null; then
+          if ! jq -e '.success == true and ((.result[0].name // "") as $n | $n == "rousecontext.com" or ($n | endswith(".rousecontext.com")))' \
+              "$CF_CHECK" > /dev/null 2>&1; then
             rm -f "$CF_CHECK"
-            echo "::error::Cloudflare API did not report success for CLOUDFLARE_ZONE_ID"
+            echo "::error::CLOUDFLARE_ZONE_ID did not verify against the Cloudflare API"
             exit 1
           fi
           rm -f "$CF_CHECK"
-          echo "Cloudflare zone id verified against the API"
+          echo "zone id verified"
 
           {
             printf 'CLOUDFLARE_API_TOKEN=%s\n' "$CLOUDFLARE_API_TOKEN"
