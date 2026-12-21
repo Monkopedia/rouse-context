@@ -2,8 +2,6 @@ package com.rousecontext.tunnel
 
 import java.io.File
 import java.io.IOException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -110,13 +108,14 @@ class FileProviderBlocklistStore(private val file: File) : ProviderBlocklistStor
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile, "${file.name}.tmp")
         tmp.writeText(json.encodeToString(ProviderBlocklistSnapshot.serializer(), snapshot))
-        Files.move(
-            tmp.toPath(),
-            file.toPath(),
-            StandardCopyOption.REPLACE_EXISTING,
-            StandardCopyOption.ATOMIC_MOVE
-        )
-        Unit
+        // Not java.nio.file.Files.move: that is API 26 and minSdk is 24. On API
+        // 24-25 it threw NoSuchMethodError, an Error that escaped refresh() and
+        // the cert-renewal worker that calls it (#866). renameTo is the same
+        // rename(2) as ATOMIC_MOVE, so the replace is still atomic.
+        if (!tmp.renameTo(file)) {
+            tmp.delete()
+            throw IOException("Could not move $tmp to $file")
+        }
     }
 
     private companion object {

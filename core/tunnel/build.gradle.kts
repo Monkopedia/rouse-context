@@ -61,6 +61,9 @@ kotlin {
                 // stack presents them correctly.
                 implementation(libs.ktor.client.okhttp)
                 implementation(libs.okhttp)
+                // @IgnoreJRERequirement marks SDK-guarded calls for
+                // checkAndroidApi (#866). Class-retention; not needed at runtime.
+                compileOnly(libs.animalsniffer.annotations)
             }
         }
         val jvmTest by getting {

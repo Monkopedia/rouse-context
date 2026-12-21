@@ -1,6 +1,7 @@
 package com.rousecontext.tunnel
 
 import javax.net.ssl.SSLEngine
+import org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
 
 /**
  * Advertise ALPN on a server-mode [SSLEngine] across the whole supported
@@ -54,12 +55,19 @@ internal object ServerAlpn {
             return Outcome.BUNDLED_PROVIDER
         }
         if (sdkInt == null || sdkInt >= FIRST_SDK_WITH_SSL_PARAMETERS_ALPN) {
-            val params = engine.sslParameters
-            params.applicationProtocols = protocols
-            engine.sslParameters = params
+            setViaSslParameters(engine, protocols)
             return Outcome.SSL_PARAMETERS
         }
         return Outcome.NOT_ADVERTISED
+    }
+
+    // API 29. Reached only past the sdkInt check in [advertise], which the
+    // bytecode API check (`checkAndroidApi`, #866) cannot see; hence the marker.
+    @IgnoreJRERequirement
+    private fun setViaSslParameters(engine: SSLEngine, protocols: Array<String>) {
+        val params = engine.sslParameters
+        params.applicationProtocols = protocols
+        engine.sslParameters = params
     }
 }
 

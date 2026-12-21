@@ -44,6 +44,10 @@ bouncycastle = "1.78.1"
 # conscrypt-openjdk-uber must move together: JVM tests stand in the openjdk build
 # for the Android AAR, whose native library cannot load off-device.
 conscrypt = "2.10.0"
+# Android API check for the JVM-only :core:* modules (#866).
+animalsniffer-plugin = "2.0.1"
+animalsniffer-annotations = "1.24"
+android-api-signature = "7.0_r2"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -151,6 +155,10 @@ desugar-jdk-libs = { group = "com.android.tools", name = "desugar_jdk_libs", ver
 # Lifecycle ViewModel Compose
 lifecycle-viewmodel-compose = { group = "androidx.lifecycle", name = "lifecycle-viewmodel-compose", version.ref = "lifecycle" }
 
+# Android API 24 (minSdk) signature for the :core:* API check (#866).
+android-signature-api24 = { group = "net.sf.androidscents.signature", name = "android-api-level-24", version.ref = "android-api-signature" }
+animalsniffer-annotations = { group = "org.codehaus.mojo", name = "animal-sniffer-annotations", version.ref = "animalsniffer-annotations" }
+
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
 android-library = { id = "com.android.library", version.ref = "agp" }
@@ -166,4 +174,5 @@ google-services = { id = "com.google.gms.google-services", version = "4.4.4" }
 firebase-crashlytics = { id = "com.google.firebase.crashlytics", version.ref = "firebase-crashlytics-gradle" }
 kover = { id = "org.jetbrains.kotlinx.kover", version.ref = "kover" }
 test-retry = { id = "org.gradle.test-retry", version = "1.6.2" }
+animalsniffer = { id = "ru.vyarus.animalsniffer", version.ref = "animalsniffer-plugin" }
 vanniktech-publish = { id = "com.vanniktech.maven.publish", version.ref = "vanniktech-publish" }

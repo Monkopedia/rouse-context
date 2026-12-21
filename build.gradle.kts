@@ -15,7 +15,17 @@ plugins {
     alias(libs.plugins.firebase.crashlytics) apply false
     alias(libs.plugins.kover)
     alias(libs.plugins.vanniktech.publish) apply false
+    alias(libs.plugins.animalsniffer) apply false
 }
+
+// The JVM-only KMP modules that ship inside the APK (minSdk 24). Android lint
+// cannot cover them (#866): its NewApi detector returns no handler for a
+// project that is not an Android project, and with partial analysis that is
+// the KMP module itself, so `:app`'s `checkDependencies` sees nothing. (Measured
+// on AGP 8.13.2: `com.android.lint` applied to `:core:tunnel`, an unguarded API
+// 29 call added, `:app:lintDebug` with `checkDependencies = true` reported "No
+// issues found".) `:core:testfixtures` is test-only and does not ship.
+val apkJvmModules = setOf(":core:tunnel", ":core:mcp", ":core:bridge")
 
 subprojects {
     apply(plugin = "org.jlleitschuh.gradle.ktlint")
@@ -41,6 +51,93 @@ subprojects {
     pluginManager.withPlugin("com.android.library") {
         extensions.configure<com.android.build.api.dsl.LibraryExtension> { lint(configureLint) }
     }
+
+    if (path in apkJvmModules) {
+        pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform") { configureAndroidApiCheck() }
+    }
+}
+
+/**
+ * `checkAndroidApi` (#866): checks this module's compiled main classes against
+ * the Android API 24 signature with Animal Sniffer, the bytecode counterpart of
+ * lint's NewApi for modules lint cannot see. CI runs it in the "Android lint
+ * (NewApi)" job.
+ *
+ * The APK is dexed by D8 with core library desugaring, so the raw signature
+ * over-reports. Two layers of exemptions, both checked against D8's output
+ * (`d8 --min-api 24 --desugared-lib` + dexdump, see #866):
+ * - `ignore`: classes desugar_jdk_libs supplies whole (`java.time`,
+ *   `java.util.Base64`), so every member is available at API 24.
+ * - `config/animalsniffer/android-api-24-allowlist.txt`: single references D8
+ *   rewrites, or that are safe where they sit. Anything else fails the build.
+ *
+ * A call guarded by an SDK check is invisible to a bytecode checker: mark the
+ * guarded function `@IgnoreJRERequirement` (see `ServerAlpn.setViaSslParameters`).
+ */
+fun Project.configureAndroidApiCheck() {
+    apply(plugin = "ru.vyarus.animalsniffer")
+    configure<ru.vyarus.gradle.plugin.animalsniffer.AnimalSnifferExtension> {
+        // The violations are judged against the allowlist below, not here.
+        isIgnoreFailures = true
+        ignore("java.time.*", "java.util.Base64*")
+    }
+    dependencies {
+        "signature"(rootProject.libs.android.signature.api24) {
+            artifact { type = "signature" }
+        }
+    }
+    val allowlist = rootProject.layout.projectDirectory.file(
+        "config/animalsniffer/android-api-24-allowlist.txt"
+    )
+    // The plugin writes the report only when it finds something and never
+    // deletes it, so a fixed module would keep failing on a stale one.
+    tasks.withType<ru.vyarus.gradle.plugin.animalsniffer.AnimalSniffer>().configureEach {
+        val staleReport = reports.text.outputLocation
+        doFirst { staleReport.get().asFile.delete() }
+    }
+    tasks.register("checkAndroidApi") {
+        group = "verification"
+        description = "Fails on Android API calls above minSdk 24 in this module's main classes (#866)."
+        // Registered by the plugin once the KMP jvm target exists, so look it up here.
+        val sniffer = tasks.named<ru.vyarus.gradle.plugin.animalsniffer.AnimalSniffer>("animalsnifferJvmMain")
+        val report = sniffer.flatMap { it.reports.text.outputLocation }
+        dependsOn(sniffer)
+        inputs.file(allowlist)
+        doLast {
+            val allowed = allowlist.asFile.readLines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.startsWith("#") }
+            val reportFile = report.get().asFile
+            val lines = if (reportFile.isFile) reportFile.readLines().filter { it.isNotBlank() } else emptyList()
+            val violations = lines.filter { "Undefined reference:" in it }
+            // A report this parser cannot read must not pass as clean.
+            if (violations.size != lines.size) {
+                throw GradleException("Unrecognised lines in $reportFile:\n" + (lines - violations.toSet()).joinToString("\n"))
+            }
+            val unexpected = violations.filterNot { line ->
+                allowed.any { entry -> allowlistMatches(entry, line) }
+            }
+            if (unexpected.isNotEmpty()) {
+                throw GradleException(
+                    "Android API calls above minSdk 24 (#866). Guard them, or if D8 " +
+                        "desugars them, add them to $allowlist:\n" +
+                        unexpected.joinToString("\n") { "  $it" }
+                )
+            }
+            logger.lifecycle("checkAndroidApi: ${violations.size} allowlisted, 0 unexpected")
+        }
+    }
+}
+
+/**
+ * An allowlist entry is `<reference>` or `<reference> @ <class>:<line>`, where
+ * `<reference>` is the text after "Undefined reference: " in the report line.
+ */
+fun allowlistMatches(entry: String, reportLine: String): Boolean {
+    val reference = entry.substringBefore(" @ ").trim()
+    val site = entry.substringAfter(" @ ", "").trim()
+    val (lineSite, lineReference) = reportLine.split("Undefined reference:", limit = 2).map { it.trim() }
+    return lineReference == reference && (site.isEmpty() || lineSite == site)
 }
 
 // Pin the default timezone of every test JVM (issue #633).
