@@ -69,14 +69,39 @@ jobs:
           # Using printf with explicit format strings avoids any echo-flag pitfalls.
           # The CLOUDFLARE_ZONE_ID secret is rendered as RELAY_CF_ZONE_ID, the
           # name the relay reads; it overrides zone_id in the box's relay.toml
-          # (#952). Fail rather than ship an empty value.
-          if [ -z "$CLOUDFLARE_ZONE_ID" ]; then
+          # (#952). Whitespace is stripped (zone ids have none), matching the
+          # relay, which ignores an empty or whitespace-only value. Fail rather
+          # than ship an empty value.
+          CF_ZONE_ID="${CLOUDFLARE_ZONE_ID//[[:space:]]/}"
+          if [ -z "$CF_ZONE_ID" ]; then
             echo "::error::CLOUDFLARE_ZONE_ID secret is empty"
             exit 1
           fi
+
+          # Verify the zone id before anything touches the box: the API token
+          # (which already creates DNS-01 TXT records, so it has Zone DNS read)
+          # must be able to list DNS records in that zone. Only the success
+          # flag is read; the body goes to a 0700 tempdir file and is deleted.
+          # No -v, and the URL is never echoed.
+          CF_CHECK="$RENDER_DIR/cf-zone-check.json"
+          if ! curl -fsS --max-time 30 -o "$CF_CHECK" \
+              -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+              "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records?per_page=1"; then
+            rm -f "$CF_CHECK"
+            echo "::error::Cloudflare API rejected the CLOUDFLARE_ZONE_ID / CLOUDFLARE_API_TOKEN pair"
+            exit 1
+          fi
+          if ! jq -e '.success == true' "$CF_CHECK" > /dev/null; then
+            rm -f "$CF_CHECK"
+            echo "::error::Cloudflare API did not report success for CLOUDFLARE_ZONE_ID"
+            exit 1
+          fi
+          rm -f "$CF_CHECK"
+          echo "Cloudflare zone id verified against the API"
+
           {
             printf 'CLOUDFLARE_API_TOKEN=%s\n' "$CLOUDFLARE_API_TOKEN"
-            printf 'RELAY_CF_ZONE_ID=%s\n'     "$CLOUDFLARE_ZONE_ID"
+            printf 'RELAY_CF_ZONE_ID=%s\n'     "$CF_ZONE_ID"
             printf 'RUST_LOG=%s\n'             "$RELAY_RUST_LOG"
             printf 'GTS_EAB_KID=%s\n'          "$RELAY_GTS_EAB_KID"
             printf 'GTS_EAB_HMAC=%s\n'         "$RELAY_GTS_EAB_HMAC"

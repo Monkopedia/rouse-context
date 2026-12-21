@@ -221,8 +221,9 @@ wrong_secret_max_entries = 77
 /// `RELAY_CF_ZONE_ID=` cannot blank the zone id and silently drop the relay to
 /// the stub ACME/DNS clients (#952).
 ///
-/// Both cases live in one test fn because they share the process-global
-/// `RELAY_CF_ZONE_ID` and would race if split across parallel tests.
+/// All four cases (set, empty, whitespace-only, unset) live in one test fn
+/// because they share the process-global `RELAY_CF_ZONE_ID` and would race if
+/// split across parallel tests.
 #[test]
 fn cf_zone_id_env_overrides_toml_and_empty_is_ignored() {
     let f = write_toml(VALID_TOML);
