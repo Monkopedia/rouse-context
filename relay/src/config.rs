@@ -506,8 +506,15 @@ impl RelayConfig {
         if let Ok(val) = std::env::var("RELAY_FIREBASE_PROJECT_ID") {
             self.firebase.project_id = val;
         }
+        // Source of truth in production: relay-deploy.yml renders the
+        // CLOUDFLARE_ZONE_ID secret into /etc/rouse-relay/env as this var.
+        // Empty counts as unset so a missing secret can't blank the toml
+        // value and silently fall back to the stub ACME/DNS clients (#952).
         if let Ok(val) = std::env::var("RELAY_CF_ZONE_ID") {
-            self.cloudflare.zone_id = val;
+            let val = val.trim();
+            if !val.is_empty() {
+                self.cloudflare.zone_id = val.to_string();
+            }
         }
         if let Ok(val) = std::env::var("ACME_DIRECTORY_URL") {
             self.acme.directory_url = val;

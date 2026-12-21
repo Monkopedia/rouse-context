@@ -67,9 +67,16 @@ jobs:
 
           # Env file — systemd KEY=VALUE, no quoting needed (values have no spaces).
           # Using printf with explicit format strings avoids any echo-flag pitfalls.
+          # The CLOUDFLARE_ZONE_ID secret is rendered as RELAY_CF_ZONE_ID, the
+          # name the relay reads; it overrides zone_id in the box's relay.toml
+          # (#952). Fail rather than ship an empty value.
+          if [ -z "$CLOUDFLARE_ZONE_ID" ]; then
+            echo "::error::CLOUDFLARE_ZONE_ID secret is empty"
+            exit 1
+          fi
           {
             printf 'CLOUDFLARE_API_TOKEN=%s\n' "$CLOUDFLARE_API_TOKEN"
-            printf 'CLOUDFLARE_ZONE_ID=%s\n'   "$CLOUDFLARE_ZONE_ID"
+            printf 'RELAY_CF_ZONE_ID=%s\n'     "$CLOUDFLARE_ZONE_ID"
             printf 'RUST_LOG=%s\n'             "$RELAY_RUST_LOG"
             printf 'GTS_EAB_KID=%s\n'          "$RELAY_GTS_EAB_KID"
             printf 'GTS_EAB_HMAC=%s\n'         "$RELAY_GTS_EAB_HMAC"

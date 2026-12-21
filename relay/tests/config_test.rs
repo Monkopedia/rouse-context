@@ -213,3 +213,33 @@ wrong_secret_max_entries = 77
     assert_eq!(cfg.limits.wrong_secret_max_entries, 77);
     assert_eq!(cfg.limits.conn_rate_limit_max, 200);
 }
+
+/// `RELAY_CF_ZONE_ID` (rendered into /etc/rouse-relay/env by relay-deploy.yml
+/// from the `CLOUDFLARE_ZONE_ID` GitHub secret) is the source of truth for the
+/// Cloudflare zone id: it overrides `[cloudflare].zone_id` in relay.toml. An
+/// empty value is treated as unset, so a missing secret rendered as
+/// `RELAY_CF_ZONE_ID=` cannot blank the zone id and silently drop the relay to
+/// the stub ACME/DNS clients (#952).
+///
+/// Both cases live in one test fn because they share the process-global
+/// `RELAY_CF_ZONE_ID` and would race if split across parallel tests.
+#[test]
+fn cf_zone_id_env_overrides_toml_and_empty_is_ignored() {
+    let f = write_toml(VALID_TOML);
+
+    std::env::set_var("RELAY_CF_ZONE_ID", "env-zone-id");
+    let cfg = RelayConfig::from_file_with_env(f.path()).unwrap();
+    assert_eq!(cfg.cloudflare.zone_id, "env-zone-id");
+
+    std::env::set_var("RELAY_CF_ZONE_ID", "");
+    let cfg = RelayConfig::from_file_with_env(f.path()).unwrap();
+    assert_eq!(cfg.cloudflare.zone_id, "test-zone-id");
+
+    std::env::set_var("RELAY_CF_ZONE_ID", "   ");
+    let cfg = RelayConfig::from_file_with_env(f.path()).unwrap();
+    assert_eq!(cfg.cloudflare.zone_id, "test-zone-id");
+
+    std::env::remove_var("RELAY_CF_ZONE_ID");
+    let cfg = RelayConfig::from_file_with_env(f.path()).unwrap();
+    assert_eq!(cfg.cloudflare.zone_id, "test-zone-id");
+}

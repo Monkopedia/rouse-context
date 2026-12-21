@@ -292,7 +292,7 @@ directly by other workflows (e.g. cert renewal), not only at relay runtime.
 | GH secret name | Purpose | Format | Rotated by |
 |---|---|---|---|
 | `CLOUDFLARE_API_TOKEN` | DNS-01 challenges via Cloudflare API (relay runtime + cert renewal workflow) | plain token | Cloudflare dashboard |
-| `CLOUDFLARE_ZONE_ID` | Cloudflare zone id for `rousecontext.com` | hex string | Cloudflare dashboard |
+| `CLOUDFLARE_ZONE_ID` | Cloudflare zone id for `rousecontext.com`. Rendered into the env file as `RELAY_CF_ZONE_ID`, which overrides `zone_id` in relay.toml | hex string | Cloudflare dashboard |
 | `RELAY_RUST_LOG` | `RUST_LOG` value baked into the env file | e.g. `rustls=debug,rouse_relay=debug` | edit repo secret |
 | `RELAY_GTS_EAB_KID` | Google Trust Services ACME EAB key id | plain string | GTS console |
 | `RELAY_GTS_EAB_HMAC` | Google Trust Services ACME EAB HMAC | base64url | GTS console |
