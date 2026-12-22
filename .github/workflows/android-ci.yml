@@ -46,9 +46,14 @@ jobs:
           # Restored files keep their archived mtimes, so anything newer than
           # this marker at the end of the job was fetched during this run.
           touch "$RUNNER_TEMP/robolectric-marker"
-      - name: Cache Robolectric android-all jars
+      # Restore here, save at the end of the job from main only (#971). A PR
+      # that missed used to save its own ~850 MB PR-scoped copy, which no other
+      # ref can read; two of those pushed the repo past its 10 GB cache quota
+      # and main's entry was evicted, so main ran cold. Same policy as
+      # setup-gradle: main writes, PRs read.
+      - name: Restore Robolectric android-all jars
         id: robolectric-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.m2/repository/org/robolectric
           key: robolectric-${{ runner.os }}-${{ steps.robolectric-key.outputs.version }}-sdk28-33-34-35-36
@@ -441,3 +446,11 @@ jobs:
           find "$dir" -name '*.jar' -printf '%TY-%Tm-%Td %TH:%TM %s %P\n' 2>/dev/null | sort || true
           fresh="$(find "$dir" -name '*.jar' -newer "$RUNNER_TEMP/robolectric-marker" 2>/dev/null | wc -l)"
           echo "robolectric jars fetched this run: $fresh"
+      # Only after a fully green job, so a partial jar set never lands under
+      # the full key (a later exact hit would then never re-save it).
+      - name: Save Robolectric android-all jars
+        if: success() && github.ref == 'refs/heads/main' && steps.robolectric-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: ${{ steps.robolectric-cache.outputs.cache-primary-key }}
