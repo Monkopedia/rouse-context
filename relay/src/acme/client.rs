@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn, Level};
 
 use super::account::{ensure_account, load_or_create_account_key, ExternalAccountBinding};
@@ -26,6 +28,9 @@ pub struct RealAcmeClient {
     dns: Arc<dyn DnsChallengeProvider>,
     base_domain: String,
     eab: Option<ExternalAccountBinding>,
+    /// Challenge TXT deletes spawned by a dropped [`TxtGuard`]; relay
+    /// shutdown waits on these (#885).
+    cleanup: TaskTracker,
 }
 
 impl RealAcmeClient {
@@ -45,6 +50,7 @@ impl RealAcmeClient {
             dns,
             base_domain,
             eab: None,
+            cleanup: TaskTracker::new(),
         }
     }
 
@@ -75,6 +81,7 @@ impl RealAcmeClient {
             dns,
             base_domain,
             eab: None,
+            cleanup: TaskTracker::new(),
         }
     }
 
@@ -420,6 +427,7 @@ impl RealAcmeClient {
             dns: self.dns.clone(),
             handle: Some(handle),
             txt_name: txt_name.clone(),
+            cleanup: self.cleanup.clone(),
         };
 
         // Verify DNS propagation by polling public DNS resolvers
@@ -671,11 +679,13 @@ fn cert_matches_csr_key(cert_pem: &str, csr_der: &[u8]) -> bool {
 
 /// Deletes a published challenge TXT record. [`TxtGuard::delete`] removes it
 /// inline; if the guard is dropped first (the issuance future was
-/// cancelled), the delete runs in a spawned task.
+/// cancelled), the delete runs in a task on the client's cleanup tracker,
+/// which [`AcmeClient::shutdown`] waits on (#885).
 struct TxtGuard {
     dns: Arc<dyn DnsChallengeProvider>,
     handle: Option<TxtHandle>,
     txt_name: String,
+    cleanup: TaskTracker,
 }
 
 impl TxtGuard {
@@ -692,18 +702,22 @@ impl Drop for TxtGuard {
         let Some(handle) = self.handle.take() else {
             return;
         };
-        warn!(
-            txt_name = %self.txt_name,
-            "ACME issuance cancelled with the challenge TXT record published; deleting it"
-        );
+        // Only the scheduling is certain here: whether the delete completes
+        // depends on the runtime staying up. Shutdown waits for it (bounded)
+        // and logs if it did not finish.
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
+                warn!(
+                    txt_name = %self.txt_name,
+                    "ACME issuance cancelled with the challenge TXT record published; scheduled its delete"
+                );
                 let dns = self.dns.clone();
-                rt.spawn(async move { dns.delete_txt(&handle).await });
+                self.cleanup
+                    .spawn_on(async move { dns.delete_txt(&handle).await }, &rt);
             }
             Err(_) => warn!(
                 txt_name = %self.txt_name,
-                "No runtime to delete the challenge TXT record; the next issuance's stale cleanup removes it"
+                "ACME issuance cancelled with the challenge TXT record published and no runtime to delete it; the next issuance's stale cleanup removes it"
             ),
         }
     }
@@ -746,6 +760,16 @@ impl AcmeClient for RealAcmeClient {
             error!(subdomain = %subdomain, error = %e, "ACME certificate issuance failed");
         }
         result
+    }
+
+    /// Waits, at most `timeout`, for TXT deletes scheduled by cancelled
+    /// issuances. Issuance itself is cancelled by the caller dropping it
+    /// (see [`super::DetachedAcmeClient`]).
+    async fn shutdown(&self, timeout: Duration) -> bool {
+        self.cleanup.close();
+        tokio::time::timeout(timeout, self.cleanup.wait())
+            .await
+            .is_ok()
     }
 }
 

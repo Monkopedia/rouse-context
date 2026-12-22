@@ -84,4 +84,12 @@ pub trait AcmeClient: Send + Sync {
         subdomain: &str,
         csr_der: Option<&[u8]>,
     ) -> Result<CertificateBundle, AcmeError>;
+
+    /// Relay shutdown (#885): cancel in-flight issuance and wait, at most
+    /// `timeout`, for its cleanup (challenge TXT record deletes) to finish.
+    /// Returns `true` if cleanup finished within the bound. Clients with
+    /// nothing to clean up keep the default.
+    async fn shutdown(&self, _timeout: std::time::Duration) -> bool {
+        true
+    }
 }

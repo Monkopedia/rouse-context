@@ -27,6 +27,10 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
+/// Bound on waiting for ACME issuance cleanup at shutdown (#885), separate
+/// from the connection drain.
+const ACME_SHUTDOWN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[tokio::main]
 async fn main() {
     // Install aws-lc-rs as the process-wide rustls crypto provider. The
@@ -368,6 +372,10 @@ async fn main() {
         },
     )
     .await;
+
+    // Cancel in-flight certificate issuance and wait (bounded) for its
+    // challenge TXT records to be deleted (#885).
+    acme.shutdown(ACME_SHUTDOWN_CLEANUP_TIMEOUT).await;
 
     info!("Relay stopped");
 }
