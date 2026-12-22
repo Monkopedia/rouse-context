@@ -18,6 +18,9 @@
 //! - Issuance is bounded by a timeout; on timeout it is abandoned with a
 //!   WARN naming the subdomain. The inner client's TXT guard removes the
 //!   challenge record when its future is dropped.
+//! - Issuance tasks are tracked. [`AcmeClient::shutdown`] cancels them and
+//!   waits, bounded, for them and for the inner client's TXT cleanup, so a
+//!   relay shutdown does not leave a challenge record behind (#885).
 
 use super::{AcmeClient, AcmeError, CertificateBundle};
 use async_trait::async_trait;
@@ -27,6 +30,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
 
 /// Upper bound on one issuance. Generous against the DNS propagation wait
@@ -53,6 +58,8 @@ pub struct DetachedAcmeClient {
     next_id: AtomicU64,
     timeout: Duration,
     retention: Duration,
+    tasks: TaskTracker,
+    cancel: CancellationToken,
 }
 
 enum Action {
@@ -68,6 +75,8 @@ impl DetachedAcmeClient {
             next_id: AtomicU64::new(1),
             timeout: DEFAULT_ISSUANCE_TIMEOUT,
             retention: DEFAULT_RESULT_RETENTION,
+            tasks: TaskTracker::new(),
+            cancel: CancellationToken::new(),
         }
     }
 
@@ -132,33 +141,51 @@ impl DetachedAcmeClient {
             id,
             finished: false,
         };
-        tokio::spawn(async move {
+        let cancel = self.cancel.clone();
+        self.tasks.spawn(async move {
             let subdomain = guard.subdomain.clone();
-            let outcome = match tokio::time::timeout(
+            let issuance = tokio::time::timeout(
                 timeout,
                 inner.issue_certificate(&subdomain, csr_der.as_deref()),
-            )
-            .await
-            {
-                Ok(outcome) => outcome,
-                Err(_) => {
+            );
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    // Dropping `issuance` here schedules the inner client's
+                    // TXT delete, which shutdown then waits on. Dropping `tx`
+                    // tells waiters the issuance was abandoned.
+                    guard.finish();
                     warn!(
                         subdomain = %subdomain,
-                        timeout_secs = timeout.as_secs(),
-                        "Certificate issuance timed out; abandoned"
+                        "Certificate issuance cancelled by relay shutdown"
                     );
-                    Err(AcmeError::Http(format!(
-                        "certificate issuance timed out after {}s",
-                        timeout.as_secs()
-                    )))
+                    return;
                 }
+                result = issuance => match result {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        warn!(
+                            subdomain = %subdomain,
+                            timeout_secs = timeout.as_secs(),
+                            "Certificate issuance timed out; abandoned"
+                        );
+                        Err(AcmeError::Http(format!(
+                            "certificate issuance timed out after {}s",
+                            timeout.as_secs()
+                        )))
+                    }
+                },
             };
             guard.finish();
             let ok = outcome.is_ok();
             let _ = tx.send(Some(outcome));
             if ok {
                 // Hold the cert for a retry; the guard drops the entry after.
-                tokio::time::sleep(retention).await;
+                // Shutdown ends the hold early.
+                tokio::select! {
+                    _ = tokio::time::sleep(retention) => {}
+                    _ = cancel.cancelled() => {}
+                }
             }
         });
     }
@@ -261,5 +288,29 @@ impl AcmeClient for DetachedAcmeClient {
                 }
             }
         }
+    }
+
+    /// Cancels in-flight issuances, ends held results, and waits, at most
+    /// `timeout` in total, for the tasks to end and for the inner client's
+    /// TXT cleanup.
+    async fn shutdown(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.cancel.cancel();
+        self.tasks.close();
+        let tasks_done = tokio::time::timeout_at(deadline, self.tasks.wait())
+            .await
+            .is_ok();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let inner_done = self.inner.shutdown(remaining).await;
+        let clean = tasks_done && inner_done;
+        if clean {
+            info!("ACME issuance cleanup finished");
+        } else {
+            warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "ACME issuance cleanup did not finish before shutdown; a challenge TXT record may remain until the next issuance's stale cleanup removes it"
+            );
+        }
+        clean
     }
 }

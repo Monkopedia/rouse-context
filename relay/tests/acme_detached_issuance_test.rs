@@ -17,6 +17,7 @@ use mock_acme::{client, spawn, Authz, Mock};
 use rouse_relay::acme::{AcmeClient, DetachedAcmeClient};
 use rouse_relay::dns_challenge::{DnsChallengeProvider, DnsError, TxtHandle};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
@@ -26,6 +27,10 @@ struct GatedDns {
     calls: Mutex<Vec<String>>,
     entered: Notify,
     gate: Semaphore,
+    /// How long `delete_txt` takes before it records the delete.
+    delete_delay: Mutex<Duration>,
+    /// `delete_txt` never returns (a Cloudflare API call that hangs).
+    delete_hangs: AtomicBool,
 }
 
 impl GatedDns {
@@ -34,6 +39,8 @@ impl GatedDns {
             calls: Mutex::new(Vec::new()),
             entered: Notify::new(),
             gate: Semaphore::new(0),
+            delete_delay: Mutex::new(Duration::ZERO),
+            delete_hangs: AtomicBool::new(false),
         })
     }
     fn release(&self) {
@@ -67,6 +74,11 @@ impl DnsChallengeProvider for GatedDns {
         Ok(())
     }
     async fn delete_txt(&self, _handle: &TxtHandle) {
+        if self.delete_hangs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        let delay = *self.delete_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         self.calls.lock().unwrap().push("delete".to_string());
     }
     async fn cleanup_stale(&self, _name: &str) -> Result<(), DnsError> {
@@ -355,6 +367,90 @@ async fn cancelled_issuance_logs_warn_with_subdomain() {
     assert!(task.await.unwrap_err().is_cancelled());
     wait_for_warn("cancel-sub", "cancelled").await;
     eventually("TXT record deleted", || dns.count("delete") == 1).await;
+}
+
+/// Issue #885: relay shutdown during an in-flight issuance cancels it and
+/// waits for the challenge TXT record to be deleted before returning. The
+/// delete is slow, so a delete that is only spawned (not awaited) has not
+/// run when `shutdown` returns.
+#[tokio::test]
+async fn shutdown_during_issuance_awaits_txt_cleanup() {
+    init_logs();
+    let mock = pending_mock().await;
+    let dns = GatedDns::new();
+    *dns.delete_delay.lock().unwrap() = Duration::from_millis(300);
+    let tracked = detached(&mock, dns.clone());
+    let key = rcgen::KeyPair::generate().unwrap();
+
+    let caller = start(&tracked, device_csr(&key));
+    dns.wait_entered().await;
+
+    let started = tokio::time::Instant::now();
+    let clean = tracked.shutdown(Duration::from_secs(5)).await;
+    assert!(clean, "cleanup finished within the bound");
+    assert_eq!(
+        dns.count("delete"),
+        1,
+        "TXT record deleted before shutdown returned"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(dns.count("publish"), 1);
+    assert_eq!(mock.count("cert/"), 0, "issuance was cancelled");
+
+    let result = caller.await.unwrap();
+    assert!(result.is_err(), "waiting caller gets an error: {result:?}");
+    assert_eq!(tracked.tracked_count(), 0);
+    wait_for_warn("sub", "shutdown").await;
+}
+
+/// A finished issuance held for retries does not keep shutdown waiting for
+/// the retention window.
+#[tokio::test]
+async fn shutdown_does_not_wait_out_result_retention() {
+    init_logs();
+    let mock = pending_mock().await;
+    let dns = GatedDns::new();
+    dns.release();
+    let tracked = detached(&mock, dns.clone());
+    let key = rcgen::KeyPair::generate().unwrap();
+    tracked
+        .issue_certificate("sub", Some(&device_csr(&key)))
+        .await
+        .expect("cert");
+    assert_eq!(tracked.tracked_count(), 1, "result held for retries");
+
+    let clean = tokio::time::timeout(
+        Duration::from_secs(2),
+        tracked.shutdown(Duration::from_secs(5)),
+    )
+    .await
+    .expect("shutdown does not wait for the retention window");
+    assert!(clean);
+    assert_eq!(tracked.tracked_count(), 0, "held result's task ended");
+    assert_eq!(dns.count("delete"), 1);
+}
+
+/// A TXT delete that never returns does not hold shutdown past its bound,
+/// and shutdown reports that cleanup did not finish.
+#[tokio::test]
+async fn shutdown_cleanup_wait_is_bounded() {
+    init_logs();
+    let mock = pending_mock().await;
+    let dns = GatedDns::new();
+    dns.delete_hangs.store(true, Ordering::SeqCst);
+    let tracked = detached(&mock, dns.clone());
+    let key = rcgen::KeyPair::generate().unwrap();
+
+    let _caller = start(&tracked, device_csr(&key));
+    dns.wait_entered().await;
+
+    let clean = tokio::time::timeout(
+        Duration::from_secs(3),
+        tracked.shutdown(Duration::from_millis(300)),
+    )
+    .await
+    .expect("shutdown returns once its bound passes");
+    assert!(!clean, "a hung delete is reported as unfinished cleanup");
 }
 
 #[derive(Clone, Default)]

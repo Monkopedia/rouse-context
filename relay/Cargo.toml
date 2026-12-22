@@ -16,6 +16,8 @@ test-mode = []
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
+# TaskTracker for relay-owned ACME issuance tasks awaited on shutdown (#885).
+tokio-util = { version = "0.7", features = ["rt"] }
 # rustls default features select the aws-lc-rs crypto provider, which
 # implements ML-KEM so the relay negotiates the hybrid post-quantum group
 # X25519MLKEM768. Do not re-add the `ring` feature: see src/tls.rs.
