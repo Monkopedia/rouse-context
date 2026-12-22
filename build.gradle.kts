@@ -64,10 +64,16 @@ subprojects {
  * (NewApi)" job.
  *
  * The APK is dexed by D8 with core library desugaring, so the raw signature
- * over-reports. Two layers of exemptions, both checked against D8's output
- * (`d8 --min-api 24 --desugared-lib` + dexdump, see #866):
- * - `ignore`: classes desugar_jdk_libs supplies whole (`java.time`,
- *   `java.util.Base64`), so every member is available at API 24.
+ * over-reports. Three layers of exemptions:
+ * - The signature is API 24 plus the `java.time` classes of the app's
+ *   desugar_jdk_libs (#965). Below API 26 the library's desugar.json rewrites
+ *   every `java.time` type to the library's own copy (`j$.time`), so exactly
+ *   the members that copy has are safe. A later JDK addition it lacks
+ *   (`Duration.isPositive()`, `DateTimeFormatter.localizedBy`, `InstantSource`)
+ *   fails the check.
+ * The other two were checked against D8's output (`d8 --min-api 24
+ * --desugared-lib` + dexdump, see #866):
+ * - `ignore`: `java.util.Base64`, which desugar_jdk_libs supplies whole.
  * - `config/animalsniffer/android-api-24-allowlist.txt`: single references D8
  *   rewrites, or that are safe where they sit. Anything else fails the build.
  *
@@ -79,65 +85,120 @@ fun Project.configureAndroidApiCheck() {
     configure<ru.vyarus.gradle.plugin.animalsniffer.AnimalSnifferExtension> {
         // The violations are judged against the allowlist below, not here.
         isIgnoreFailures = true
-        ignore("java.time.*", "java.util.Base64*")
+        ignore("java.util.Base64*")
+    }
+    val androidSignature = configurations.create("androidApiSignature") {
+        isCanBeConsumed = false
+        isTransitive = false
+    }
+    val desugarLibrary = configurations.create("desugarJdkLibs") {
+        isCanBeConsumed = false
+        isTransitive = false
     }
     dependencies {
-        "signature"(rootProject.libs.android.signature.api24) {
+        androidSignature.name(rootProject.libs.android.signature.api24) {
             artifact { type = "signature" }
         }
+        // The same artifact `:app` passes to coreLibraryDesugaring.
+        desugarLibrary.name(rootProject.libs.desugar.jdk.libs)
+    }
+    val desugaredTime = tasks.register<Sync>("extractDesugaredJavaTime") {
+        from(zipTree(desugarLibrary.elements.map { it.single().asFile })) {
+            include("java/time/**")
+        }
+        into(layout.buildDirectory.dir("animalsniffer/desugared-java-time"))
+    }
+    val signature = tasks.register<ru.vyarus.gradle.plugin.animalsniffer.signature.BuildSignatureTask>(
+        "androidApiDesugaredSignature"
+    ) {
+        signatures(androidSignature)
+        files(desugaredTime)
+        outputName = "android-api-24-desugared"
     }
     val allowlist = rootProject.layout.projectDirectory.file(
         "config/animalsniffer/android-api-24-allowlist.txt"
     )
-    // The plugin writes the report only when it finds something and never
-    // deletes it, so a fixed module would keep failing on a stale one.
     tasks.withType<ru.vyarus.gradle.plugin.animalsniffer.AnimalSniffer>().configureEach {
-        val staleReport = reports.text.outputLocation
-        doFirst { staleReport.get().asFile.delete() }
+        animalsnifferSignatures = files(signature.map { it.outputFiles })
+        // The plugin writes the report only when it finds something and never
+        // deletes it, so a fixed module would keep failing on a stale one.
+        doFirst {
+            (this as ru.vyarus.gradle.plugin.animalsniffer.AnimalSniffer).reports.text.outputLocation
+                .get().asFile.delete()
+        }
     }
-    tasks.register("checkAndroidApi") {
-        group = "verification"
-        description = "Fails on Android API calls above minSdk 24 in this module's main classes (#866)."
+    tasks.register<CheckAndroidApi>("checkAndroidApi") {
         // Registered by the plugin once the KMP jvm target exists, so look it up here.
         val sniffer = tasks.named<ru.vyarus.gradle.plugin.animalsniffer.AnimalSniffer>("animalsnifferJvmMain")
-        val report = sniffer.flatMap { it.reports.text.outputLocation }
         dependsOn(sniffer)
-        inputs.file(allowlist)
-        doLast {
-            val allowed = allowlist.asFile.readLines()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && !it.startsWith("#") }
-            val reportFile = report.get().asFile
-            val lines = if (reportFile.isFile) reportFile.readLines().filter { it.isNotBlank() } else emptyList()
-            val violations = lines.filter { "Undefined reference:" in it }
-            // A report this parser cannot read must not pass as clean.
-            if (violations.size != lines.size) {
-                throw GradleException("Unrecognised lines in $reportFile:\n" + (lines - violations.toSet()).joinToString("\n"))
-            }
-            val unexpected = violations.filterNot { line ->
-                allowed.any { entry -> allowlistMatches(entry, line) }
-            }
-            if (unexpected.isNotEmpty()) {
-                throw GradleException(
-                    "Android API calls above minSdk 24 (#866). Guard them, or if D8 " +
-                        "desugars them, add them to $allowlist:\n" +
-                        unexpected.joinToString("\n") { "  $it" }
-                )
-            }
-            logger.lifecycle("checkAndroidApi: ${violations.size} allowlisted, 0 unexpected")
-        }
+        this.allowlist.set(allowlist)
+        // The report exists only when the sniffer found something.
+        report.from(sniffer.map { it.reports.text.outputLocation.get().asFile })
+        summary.set(layout.buildDirectory.file("reports/animalsniffer/checkAndroidApi.txt"))
     }
 }
 
 /**
- * An allowlist entry is `<reference>` or `<reference> @ <class>:<line>`, where
- * `<reference>` is the text after "Undefined reference: " in the report line.
+ * Judges an Animal Sniffer report against the allowlist (#866). Typed, with
+ * declared inputs and outputs, so it is configuration-cache safe (#965).
  */
-fun allowlistMatches(entry: String, reportLine: String): Boolean {
-    val reference = entry.substringBefore(" @ ").trim()
-    val site = entry.substringAfter(" @ ", "").trim()
-    val (lineSite, lineReference) = reportLine.split("Undefined reference:", limit = 2).map { it.trim() }
-    return lineReference == reference && (site.isEmpty() || lineSite == site)
+abstract class CheckAndroidApi : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val allowlist: RegularFileProperty
+
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val report: ConfigurableFileCollection
+
+    @get:OutputFile
+    abstract val summary: RegularFileProperty
+
+    init {
+        group = "verification"
+        description = "Fails on Android API calls above minSdk 24 in this module's main classes (#866)."
+    }
+
+    @TaskAction
+    fun check() {
+        val allowlistFile = allowlist.get().asFile
+        val allowed = allowlistFile.readLines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+        val lines = report.files.filter { it.isFile }
+            .flatMap { file -> file.readLines().filter { it.isNotBlank() } }
+        val violations = lines.filter { "Undefined reference:" in it }
+        // A report this parser cannot read must not pass as clean.
+        if (violations.size != lines.size) {
+            throw GradleException(
+                "Unrecognised lines in ${report.files}:\n" + (lines - violations.toSet()).joinToString("\n")
+            )
+        }
+        val unexpected = violations.filterNot { line ->
+            allowed.any { entry -> allowlistMatches(entry, line) }
+        }
+        if (unexpected.isNotEmpty()) {
+            throw GradleException(
+                "Android API calls above minSdk 24 (#866). Guard them, or if D8 " +
+                    "desugars them, add them to $allowlistFile:\n" +
+                    unexpected.joinToString("\n") { "  $it" }
+            )
+        }
+        val result = "checkAndroidApi: ${violations.size} allowlisted, 0 unexpected"
+        summary.get().asFile.writeText(result + "\n")
+        logger.lifecycle(result)
+    }
+
+    /**
+     * An allowlist entry is `<reference>` or `<reference> @ <class>:<line>`, where
+     * `<reference>` is the text after "Undefined reference: " in the report line.
+     */
+    private fun allowlistMatches(entry: String, reportLine: String): Boolean {
+        val reference = entry.substringBefore(" @ ").trim()
+        val site = entry.substringAfter(" @ ", "").trim()
+        val (lineSite, lineReference) = reportLine.split("Undefined reference:", limit = 2).map { it.trim() }
+        return lineReference == reference && (site.isEmpty() || lineSite == site)
+    }
 }
 
 // Pin the default timezone of every test JVM (issue #633).
