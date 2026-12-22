@@ -118,6 +118,21 @@ fun Project.configureAndroidApiCheck() {
     val allowlist = rootProject.layout.projectDirectory.file(
         "config/animalsniffer/android-api-24-allowlist.txt"
     )
+    // The positive control (#969): the plugin's worker catches every exception,
+    // logs "Failed to check signatures" and returns, so a broken check reports
+    // nothing and passes. The canary always has a violation, so a report
+    // without it means the check did not run to completion. It is compiled
+    // apart from the module's classes and only added to the sniffer's input.
+    // The sniffer reads its input sorted by absolute path, and an error aborts
+    // the rest, so the directory sorts after build/classes: an error on any
+    // module class also loses the canary.
+    val canary = tasks.register<JavaCompile>("compileAnimalSnifferCanary") {
+        source(rootProject.layout.projectDirectory.dir("config/animalsniffer/canary"))
+        classpath = files()
+        destinationDirectory.set(layout.buildDirectory.dir("zz-animalsniffer-canary"))
+        options.release.set(8)
+        options.compilerArgs.add("-Xlint:-options")
+    }
     tasks.withType<ru.vyarus.gradle.plugin.animalsniffer.AnimalSniffer>().configureEach {
         animalsnifferSignatures = files(signature.map { it.outputFiles })
         // The plugin writes the report only when it finds something and never
@@ -127,13 +142,26 @@ fun Project.configureAndroidApiCheck() {
                 .get().asFile.delete()
         }
     }
+    // After the plugin's registration action, which sets `source`; the task
+    // exists once the module's build script has declared the jvm target.
+    afterEvaluate {
+        tasks.named<ru.vyarus.gradle.plugin.animalsniffer.AnimalSniffer>("animalsnifferJvmMain") {
+            // A file collection: the plugin keeps the raw argument, and a task
+            // cannot be stored in the configuration cache.
+            source(files(canary.flatMap { it.destinationDirectory }))
+            // Reported as `animalsniffer.Canary:<line>`, like the module's classes.
+            sourcesDirs = sourcesDirs + rootProject.files("config/animalsniffer/canary")
+        }
+    }
     tasks.register<CheckAndroidApi>("checkAndroidApi") {
         // Registered by the plugin once the KMP jvm target exists, so look it up here.
         val sniffer = tasks.named<ru.vyarus.gradle.plugin.animalsniffer.AnimalSniffer>("animalsnifferJvmMain")
         dependsOn(sniffer)
         this.allowlist.set(allowlist)
-        // The report exists only when the sniffer found something.
+        // The plugin writes the report only when it finds something, which a
+        // finished run always does: the canary.
         report.from(sniffer.map { it.reports.text.outputLocation.get().asFile })
+        canaryClass.set("animalsniffer.Canary")
         summary.set(layout.buildDirectory.file("reports/animalsniffer/checkAndroidApi.txt"))
     }
 }
@@ -151,6 +179,10 @@ abstract class CheckAndroidApi : DefaultTask() {
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val report: ConfigurableFileCollection
 
+    /** The class whose violations must end the report (#969). */
+    @get:Input
+    abstract val canaryClass: Property<String>
+
     @get:OutputFile
     abstract val summary: RegularFileProperty
 
@@ -165,8 +197,18 @@ abstract class CheckAndroidApi : DefaultTask() {
         val allowed = allowlistFile.readLines()
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("#") }
-        val lines = report.files.filter { it.isFile }
+        val reportLines = report.files.filter { it.isFile }
             .flatMap { file -> file.readLines().filter { it.isNotBlank() } }
+        // The canary is read last, so a run that stopped early lacks it (#969).
+        val isCanary = { line: String -> line.startsWith(canaryClass.get() + ":") }
+        if (reportLines.isEmpty() || !isCanary(reportLines.last())) {
+            throw GradleException(
+                "Animal Sniffer did not finish: its report ${report.files} does not end with the " +
+                    "canary ${canaryClass.get()}, which always has a violation. The plugin logs the " +
+                    "real error as \"Failed to check signatures\" in the animalsnifferJvmMain output (#969)."
+            )
+        }
+        val lines = reportLines.filterNot(isCanary)
         val violations = lines.filter { "Undefined reference:" in it }
         // A report this parser cannot read must not pass as clean.
         if (violations.size != lines.size) {
