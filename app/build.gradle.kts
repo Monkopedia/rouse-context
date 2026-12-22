@@ -535,6 +535,18 @@ tasks.withType<Test>().configureEach {
         maxRetries.set(2)
         failOnPassedAfterRetry.set(false)
     }
+    // Pin JCA's XDH services to SunEC in test JVMs (#971). Robolectric installs
+    // the test classpath's Conscrypt (2.10.0, forced up from Robolectric's own
+    // 2.5.2 by #865) at JCA priority 1 and never removes it. Conscrypt 2.10's
+    // XDH KeyPairGenerator rejects NamedParameterSpec, which is exactly what the
+    // JDK's SunJSSE passes for an X25519 key share -- so once any Robolectric
+    // test has run, Robolectric's own HTTPS fetch of an uncached
+    // android-all-instrumented jar dies with "Could not generate XDH keypair".
+    // Conscrypt's TLS uses BoringSSL directly and never looks these up.
+    // TestJvmXdhProviderTest guards this.
+    jvmArgumentProviders.add(
+        JavaSecurityPropertiesArg(layout.projectDirectory.file("test-jvm.security").asFile)
+    )
     // Roborazzi goldens are an INPUT of the suite that compares them (#636).
     //
     // Without this, `verifyRoborazziDebug` has a false-green mode that is worse
@@ -653,4 +665,18 @@ tasks.register<Test>("integrationTest") {
 // breaks F-Droid reproducible builds.
 tasks.matching { it.name.contains("ArtProfile") }.configureEach {
     enabled = false
+}
+
+/**
+ * Passes `-Djava.security.properties=<file>` to a test JVM, declaring the file
+ * as a content-hashed input (not an absolute-path string) so the test task
+ * stays up-to-date-correct and relocatable.
+ */
+class JavaSecurityPropertiesArg(
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    val file: File
+) : CommandLineArgumentProvider {
+    override fun asArguments(): List<String> =
+        listOf("-Djava.security.properties=${file.absolutePath}")
 }
