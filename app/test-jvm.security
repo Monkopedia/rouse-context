@@ -1,0 +1,8 @@
+# Security-property overrides for :app's test JVMs, appended to the JDK's
+# java.security via -Djava.security.properties (see app/build.gradle.kts, #971).
+#
+# Robolectric leaves Conscrypt 2.10 at JCA priority 1; its XDH KeyPairGenerator
+# rejects the NamedParameterSpec that SunJSSE passes for an X25519 key share,
+# breaking Robolectric's HTTPS download of uncached android-all jars. Route the
+# XDH services SunJSSE looks up to SunEC instead.
+jdk.security.provider.preferred=KeyPairGenerator.XDH:SunEC,KeyAgreement.XDH:SunEC,KeyFactory.XDH:SunEC
