@@ -26,7 +26,11 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
+// Robolectric so the failure path can reach android.util.Log (#756).
+@RunWith(RobolectricTestRunner::class)
 class IntegrationProviderRegistryTest {
 
     private lateinit var scope: CoroutineScope
@@ -224,6 +228,45 @@ class IntegrationProviderRegistryTest {
     }
 
     /** State store whose [observeUserEnabled] flow emits only after [gate] completes. */
+    @Test
+    fun `awaitReady completes with nothing enabled when a state-store flow throws`() = runBlocking {
+        // Issue #756: if any observeUserEnabled flow fails, the registry
+        // must still become ready, with the deny answer (nothing enabled),
+        // rather than hang every awaitReady caller. The timeout turns a
+        // regression into a red test, not a hang.
+        val registry = IntegrationProviderRegistry(
+            listOf(
+                fakeIntegration("health", "/health"),
+                fakeIntegration("usage", "/usage")
+            ),
+            FailingStateStore(failingId = "usage"),
+            scope
+        )
+        withTimeout(TIMEOUT_MS) { registry.awaitReady() }
+        assertTrue(registry.awaitReadyBlocking(TIMEOUT_MS))
+        assertEquals(emptySet<String>(), registry.enabledIds.value)
+        assertNull(registry.providerForPath("health"))
+        assertNull(registry.providerForPath("usage"))
+        assertEquals(emptySet<String>(), registry.enabledPaths())
+    }
+
+    /** Every integration reads as enabled except [failingId], whose read throws. */
+    private class FailingStateStore(private val failingId: String) : IntegrationStateStore {
+        override suspend fun isUserEnabled(integrationId: String): Boolean = true
+        override suspend fun setUserEnabled(integrationId: String, enabled: Boolean) = Unit
+        override fun observeUserEnabled(integrationId: String): Flow<Boolean> = flow {
+            if (integrationId == failingId) {
+                error("state store unreadable")
+            }
+            emit(true)
+        }
+        override suspend fun wasEverEnabled(integrationId: String): Boolean = true
+        override fun observeEverEnabled(integrationId: String): Flow<Boolean> = flow {
+            emit(true)
+        }
+        override fun observeChanges(): Flow<Unit> = flow { emit(Unit) }
+    }
+
     private class SlowFakeStateStore(
         private val gate: CompletableDeferred<Unit>,
         private val initialEnabled: Boolean

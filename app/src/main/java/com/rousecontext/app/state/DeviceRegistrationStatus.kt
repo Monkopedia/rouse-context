@@ -1,6 +1,8 @@
 package com.rousecontext.app.state
 
+import android.util.Log
 import com.rousecontext.mcp.core.ReadinessGate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -97,7 +99,8 @@ class DeviceRegistrationStatus internal constructor(
          * Production factory: launches [initialCheck] in [scope] and signals
          * [awaitReady] once it resolves. If the check returns `true`, marks
          * the status complete; otherwise leaves [complete] at `false` until a
-         * subsequent [markComplete] call.
+         * subsequent [markComplete] call. A check that throws is treated as
+         * "not registered" and still signals [awaitReady] (issue #756).
          *
          * Returns immediately; the returned status is in a "not ready"
          * pre-load window for as long as [initialCheck] takes to suspend
@@ -112,13 +115,25 @@ class DeviceRegistrationStatus internal constructor(
                 initiallyReady = false
             )
             scope.launch {
-                val registered = initialCheck()
-                if (registered) {
-                    status.markComplete()
+                // A check that FAILS must still release the gate (issue
+                // #756), or every awaitReady caller hangs. It releases with
+                // `complete` left at `false`, the conservative pre-load
+                // answer. Cancellation is rethrown and leaves the gate
+                // unsignalled: it is not a resolved check.
+                try {
+                    if (initialCheck()) {
+                        status.markComplete()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "registration check failed; treating as not registered", e)
                 }
                 status.signalReady()
             }
             return status
         }
+
+        private const val TAG = "DeviceRegistrationStatus"
     }
 }
