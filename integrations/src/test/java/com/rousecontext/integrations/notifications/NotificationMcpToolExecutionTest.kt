@@ -514,6 +514,28 @@ class NotificationMcpToolExecutionTest {
     }
 
     @Test
+    fun `search_notification_history treats empty since as absent`() = runBlocking {
+        registerProvider()
+        dao.insert(record(title = "Stored", postedAt = 5_000L))
+
+        val result = call("search_notification_history", mapOf("since" to ""))
+
+        assertFalse(textOf(result), result.isError == true)
+        assertTrue(textOf(result).contains("Stored"))
+    }
+
+    @Test
+    fun `search_notification_history treats whitespace until as absent`() = runBlocking {
+        registerProvider()
+        dao.insert(record(title = "Stored", postedAt = 5_000L))
+
+        val result = call("search_notification_history", mapOf("until" to "  "))
+
+        assertFalse(textOf(result), result.isError == true)
+        assertTrue(textOf(result).contains("Stored"))
+    }
+
+    @Test
     fun `search_notification_history accepts the epoch as since`() = runBlocking {
         registerProvider()
         dao.insert(record(title = "AtEpoch", postedAt = 0L))

@@ -273,12 +273,12 @@ internal class SearchNotificationHistoryTool(
 
     /**
      * #623: a present-but-unparseable bound, or `since` after `until`, is an
-     * argument error, never a silently substituted window. An absent bound is
-     * unbounded on that side.
+     * argument error, never a silently substituted window. An absent or blank
+     * bound (some clients send empty strings) is unbounded on that side.
      */
     private fun resolveWindow(): TimeWindow {
-        val sinceArg = since
-        val untilArg = until
+        val sinceArg = since?.takeIf { it.isNotBlank() }
+        val untilArg = until?.takeIf { it.isNotBlank() }
         val sinceMillis = if (sinceArg == null) {
             0L
         } else {
