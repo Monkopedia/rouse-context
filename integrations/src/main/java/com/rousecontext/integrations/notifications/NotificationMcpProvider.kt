@@ -11,6 +11,7 @@ import io.modelcontextprotocol.kotlin.sdk.server.Server
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.format.DateTimeParseException
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -223,13 +224,15 @@ internal class SearchNotificationHistoryTool(
 
     val query by stringParam("query", "Text in title or body").optional()
     val packageFilter by stringParam("package", "").optional()
-    val since by stringParam("since", "ISO 8601").optional()
-    val until by stringParam("until", "ISO 8601").optional()
+    val since by stringParam("since", TIME_BOUND_DESCRIPTION).optional()
+    val until by stringParam("until", "$TIME_BOUND_DESCRIPTION; inclusive").optional()
     val limit by intParam("limit", "Default 50").optional()
 
     override suspend fun execute(): ToolResult {
-        val sinceMillis = since?.let { parseIsoToMillis(it) } ?: 0L
-        val untilMillis = until?.let { parseIsoToMillis(it) } ?: Long.MAX_VALUE
+        val (sinceMillis, untilMillis) = when (val window = resolveWindow()) {
+            is TimeWindow.Invalid -> return window.error
+            is TimeWindow.Valid -> window.sinceMillis to window.untilMillis
+        }
         val lim = limit ?: NotificationMcpProvider.DEFAULT_SEARCH_LIMIT
         val q = query?.takeIf { it.isNotEmpty() }
 
@@ -261,6 +264,41 @@ internal class SearchNotificationHistoryTool(
             else -> emptyList()
         }
         return ToolResult.Success(result.toString(), extraContent = extra)
+    }
+
+    private sealed interface TimeWindow {
+        class Valid(val sinceMillis: Long, val untilMillis: Long) : TimeWindow
+        class Invalid(val error: ToolResult) : TimeWindow
+    }
+
+    /**
+     * #623: a present-but-unparseable bound, or `since` after `until`, is an
+     * argument error, never a silently substituted window. An absent bound is
+     * unbounded on that side.
+     */
+    private fun resolveWindow(): TimeWindow {
+        val sinceArg = since
+        val untilArg = until
+        val sinceMillis = if (sinceArg == null) {
+            0L
+        } else {
+            parseIsoToMillis(sinceArg)
+                ?: return TimeWindow.Invalid(invalidTimeBound("since", sinceArg))
+        }
+        val untilMillis = if (untilArg == null) {
+            Long.MAX_VALUE
+        } else {
+            parseIsoToMillis(untilArg)
+                ?: return TimeWindow.Invalid(invalidTimeBound("until", untilArg))
+        }
+        if (sinceMillis > untilMillis) {
+            return TimeWindow.Invalid(
+                notificationArgumentError(
+                    "Invalid range: since ($sinceArg) is after until ($untilArg)."
+                )
+            )
+        }
+        return TimeWindow.Valid(sinceMillis, untilMillis)
     }
 
     private class DecryptedRecord(
@@ -431,7 +469,14 @@ internal class GetNotificationStatsTool(private val dao: NotificationDao) : McpT
 
     override suspend fun execute(): ToolResult {
         val periodStr = period ?: "today"
-        val (sinceMillis, untilMillis) = periodToRange(periodStr)
+        // #623: an unknown period is rejected, as the usage and health
+        // providers do, rather than answered with today's counts.
+        val range = PeriodParser.parse(periodStr)
+            ?: return notificationArgumentError(
+                "Invalid period: $periodStr. Must be today, week, or month."
+            )
+        val sinceMillis = range.startMillis
+        val untilMillis = range.endMillis
 
         val total = dao.countInRange(sinceMillis, untilMillis)
         val byApp = dao.countByPackage(sinceMillis, untilMillis)
@@ -513,24 +558,34 @@ private fun recordJson(record: NotificationRecord, title: String?, text: String?
         put("actions_taken", JsonPrimitive(record.actionsTaken ?: "[]"))
     }
 
-@Suppress("TooGenericExceptionCaught", "SwallowedException")
-private fun parseIsoToMillis(iso: String): Long = try {
+/**
+ * Accepted `since` / `until` formats: an ISO 8601 instant, or an ISO date,
+ * which means the start of that day in local time (so a date-only `until`
+ * includes local midnight and nothing later that day).
+ */
+private const val TIME_BOUND_DESCRIPTION =
+    "ISO 8601 instant (2026-08-01T09:00:00Z) or date (2026-08-01 = local midnight)"
+
+/** Epoch millis for [iso], or null when it is neither an ISO instant nor an ISO date. */
+private fun parseIsoToMillis(iso: String): Long? = try {
     Instant.parse(iso).toEpochMilli()
-} catch (_: Exception) {
+} catch (_: DateTimeParseException) {
     try {
         LocalDate.parse(iso)
             .atStartOfDay(ZoneId.systemDefault())
             .toInstant()
             .toEpochMilli()
-    } catch (_: Exception) {
-        0L
+    } catch (_: DateTimeParseException) {
+        null
     }
 }
 
-private fun periodToRange(period: String): Pair<Long, Long> {
-    // Delegate to the shared parser so all MCP providers agree on zone (local)
-    // and anchoring (sliding window from the start of today). Unknown values
-    // fall back to "today" (preserves prior behaviour).
-    val range = PeriodParser.parse(period) ?: PeriodParser.parse("today")!!
-    return range.startMillis to range.endMillis
-}
+private fun invalidTimeBound(argument: String, value: String): ToolResult =
+    notificationArgumentError(
+        "Invalid $argument: $value. Expected an ISO 8601 instant " +
+            "(e.g. 2026-08-01T09:00:00Z) or date (e.g. 2026-08-01)."
+    )
+
+private fun notificationArgumentError(message: String): ToolResult = ToolResult.Error(
+    NotificationJson.encodeToString(NotificationStatusMessage(success = false, message = message))
+)
