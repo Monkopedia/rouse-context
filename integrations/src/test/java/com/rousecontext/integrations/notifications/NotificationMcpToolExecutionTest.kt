@@ -458,19 +458,131 @@ class NotificationMcpToolExecutionTest {
         assertTrue(text.contains("InRange"))
     }
 
+    // ---------- #623: time-window arguments are validated, never substituted ----------
+
+    private fun assertArgumentError(result: CallToolResult, argument: String, value: String) {
+        assertTrue("expected isError for $argument=$value", result.isError == true)
+        val text = textOf(result)
+        assertTrue("error names the argument: $text", text.contains(argument))
+        assertTrue("error echoes the value: $text", text.contains(value))
+    }
+
     @Test
-    fun `search_notification_history falls back to zero for invalid ISO`() = runBlocking {
+    fun `search_notification_history rejects unparseable since`() = runBlocking {
+        registerProvider()
+        dao.insert(record(title = "Stored", postedAt = 5_000L))
+
+        val result = call("search_notification_history", mapOf("since" to "last friday"))
+
+        assertArgumentError(result, "since", "last friday")
+        assertTrue("names accepted formats", textOf(result).contains("ISO 8601"))
+        assertFalse("must not widen to all history", textOf(result).contains("Stored"))
+    }
+
+    @Test
+    fun `search_notification_history rejects unparseable until`() = runBlocking {
+        registerProvider()
+        dao.insert(record(title = "Stored", postedAt = 5_000L))
+
+        val result = call("search_notification_history", mapOf("until" to "last friday"))
+
+        assertArgumentError(result, "until", "last friday")
+        assertTrue("names accepted formats", textOf(result).contains("ISO 8601"))
+    }
+
+    @Test
+    fun `search_notification_history rejects out-of-range calendar date`() = runBlocking {
+        registerProvider()
+        dao.insert(record(title = "Stored", postedAt = 5_000L))
+
+        val result = call("search_notification_history", mapOf("until" to "2026-08-32"))
+
+        assertArgumentError(result, "until", "2026-08-32")
+    }
+
+    @Test
+    fun `search_notification_history rejects unparseable since in text search`() = runBlocking {
         registerProvider()
         dao.insert(record(title = "Stored", postedAt = 5_000L))
 
         val result = call(
             "search_notification_history",
-            mapOf("since" to "not-a-date")
+            mapOf("query" to "Stored", "since" to "not-a-date")
         )
 
-        // Invalid ISO falls back to sinceMillis=0, so the record is included.
+        assertArgumentError(result, "since", "not-a-date")
+    }
+
+    @Test
+    fun `search_notification_history treats empty since as absent`() = runBlocking {
+        registerProvider()
+        dao.insert(record(title = "Stored", postedAt = 5_000L))
+
+        val result = call("search_notification_history", mapOf("since" to ""))
+
+        assertFalse(textOf(result), result.isError == true)
         assertTrue(textOf(result).contains("Stored"))
     }
+
+    @Test
+    fun `search_notification_history treats whitespace until as absent`() = runBlocking {
+        registerProvider()
+        dao.insert(record(title = "Stored", postedAt = 5_000L))
+
+        val result = call("search_notification_history", mapOf("until" to "  "))
+
+        assertFalse(textOf(result), result.isError == true)
+        assertTrue(textOf(result).contains("Stored"))
+    }
+
+    @Test
+    fun `search_notification_history accepts the epoch as since`() = runBlocking {
+        registerProvider()
+        dao.insert(record(title = "AtEpoch", postedAt = 0L))
+
+        val result = call(
+            "search_notification_history",
+            mapOf("since" to "1970-01-01T00:00:00Z", "until" to "1970-01-01T00:00:00Z")
+        )
+
+        assertFalse(textOf(result), result.isError == true)
+        assertTrue(textOf(result).contains("AtEpoch"))
+    }
+
+    @Test
+    fun `search_notification_history rejects since after until`() = runBlocking {
+        registerProvider()
+
+        val result = call(
+            "search_notification_history",
+            mapOf("since" to "2026-08-02T00:00:00Z", "until" to "2026-08-01T00:00:00Z")
+        )
+
+        assertTrue(result.isError == true)
+        val text = textOf(result)
+        assertTrue(text, text.contains("since") && text.contains("until"))
+    }
+
+    @Test
+    fun `search_notification_history date-only until is the start of that local day`() =
+        runBlocking {
+            registerProvider()
+            val zone = ZoneId.systemDefault()
+            val day = LocalDate.of(2026, 8, 1)
+            val midnight = day.atStartOfDay(zone).toInstant().toEpochMilli()
+            dao.insert(record(title = "AtMidnight", postedAt = midnight))
+            dao.insert(record(title = "LaterThatDay", postedAt = midnight + 3_600_000L))
+
+            val result = call(
+                "search_notification_history",
+                mapOf("since" to "2026-07-31", "until" to day.toString())
+            )
+
+            assertFalse(textOf(result), result.isError == true)
+            val text = textOf(result)
+            assertTrue(text.contains("AtMidnight"))
+            assertFalse(text.contains("LaterThatDay"))
+        }
 
     @Test
     fun `search_notification_history decrypts via field encryptor when provided`() = runBlocking {
@@ -547,17 +659,16 @@ class NotificationMcpToolExecutionTest {
     }
 
     @Test
-    fun `get_notification_stats unknown period falls back to today`() = runBlocking {
+    fun `get_notification_stats rejects unknown period`() = runBlocking {
         registerProvider()
-        val now = Instant.now().toEpochMilli()
-        dao.insert(record(packageName = "com.x", postedAt = now))
+        dao.insert(record(packageName = "com.x", postedAt = Instant.now().toEpochMilli()))
 
-        val result = call("get_notification_stats", mapOf("period" to "gibberish"))
+        val result = call("get_notification_stats", mapOf("period" to "yesterday"))
 
+        assertArgumentError(result, "period", "yesterday")
         val text = textOf(result)
-        // Unknown maps to todayStart..now, same as today
-        assertTrue(text.contains("\"total\":1"))
-        assertTrue(text.contains("\"period\":\"gibberish\""))
+        assertTrue("names accepted values: $text", text.contains("today, week, or month"))
+        assertFalse("must not report today's counts", text.contains("\"total\""))
     }
 
     @Test

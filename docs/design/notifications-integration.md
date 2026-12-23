@@ -31,12 +31,12 @@ Dismisses a notification.
 
 ### `search_notification_history`
 Queries Room-backed notification history.
-- **Params**: `query` (text search), `package` (filter), `since` (ISO datetime), `until` (ISO datetime), `limit` (default 50)
+- **Params**: `query` (text search), `package` (filter), `since`, `until` (each an ISO 8601 instant such as `2026-08-01T09:00:00Z`, or a date-only `2026-08-01` meaning local midnight, so a date-only `until` includes midnight only and nothing later that day; `until` is inclusive; an empty or blank value means no bound; an unparseable value, or `since` after `until`, is a tool error), `limit` (default 50)
 - **Returns**: Array of `{id, package, title, text, time, actions_taken: [{label, time}]}`
 
 ### `get_notification_stats`
 Summary of notification patterns.
-- **Params**: `period` (e.g. "today", "week", "month")
+- **Params**: `period` ("today", "week" or "month", default "today"; any other value is a tool error)
 - **Returns**: `{total, by_app: [{package, count}], busiest_hour, most_frequent_app}`
 
 ## Data Model (Room)
