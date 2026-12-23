@@ -1,5 +1,6 @@
 package com.rousecontext.app.registry
 
+import android.util.Log
 import com.rousecontext.api.ExternalIntegrations
 import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.api.McpIntegration
@@ -11,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
@@ -32,6 +34,9 @@ import kotlinx.coroutines.launch
  * returns `emptySet()` — which historically caused FCM wakes during cold-start
  * to be silently dropped. Callers that gate behavior on the snapshot MUST
  * [awaitReady] (or [awaitReadyBlocking]) first.
+ *
+ * A state-store read that fails resolves to "nothing enabled" and still
+ * releases the gate (issue #756), so callers get a refusal rather than a hang.
  */
 class IntegrationProviderRegistry(
     integrations: List<McpIntegration>,
@@ -72,6 +77,15 @@ class IntegrationProviderRegistry(
                         }
                         .toSet()
                 }
+                    // A read that FAILS must refuse by returning, not by never
+                    // becoming ready (issue #756, same shape as #751). Nothing
+                    // enabled is the deny answer. `Flow.catch` rethrows
+                    // cancellation of the collecting scope, so this cannot
+                    // swallow a shutdown.
+                    .catch { e ->
+                        Log.w(TAG, "integration state read failed; treating all as disabled", e)
+                        emit(emptySet())
+                    }
                     .onEach { _enabledIds.value = it }
                     .collect { builtInsLoaded.complete(Unit) }
             }
@@ -103,4 +117,8 @@ class IntegrationProviderRegistry(
 
     override fun awaitReadyBlocking(timeoutMs: Long): Boolean =
         readinessGate.awaitReadyBlocking(timeoutMs)
+
+    private companion object {
+        const val TAG = "IntegrationProviderRegistry"
+    }
 }

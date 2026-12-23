@@ -16,7 +16,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
+// Robolectric so the failure path can reach android.util.Log (#756).
+@RunWith(RobolectricTestRunner::class)
 class DeviceRegistrationStatusTest {
 
     private lateinit var scope: CoroutineScope
@@ -135,6 +139,35 @@ class DeviceRegistrationStatusTest {
         gate.complete(Unit)
         withTimeout(TIMEOUT_MS) { status.awaitReady() }
         assertTrue(status.complete.value)
+    }
+
+    @Test
+    fun `create signals awaitReady with complete false when initialCheck throws`() = runBlocking {
+        // Issue #756: a failed disk read must release the gate with the
+        // conservative "not registered" answer instead of hanging every
+        // awaiter. The timeout turns a regression into a red test, not a hang.
+        val status = DeviceRegistrationStatus.create(scope) {
+            error("cert store unreadable")
+        }
+        withTimeout(TIMEOUT_MS) { status.awaitReady() }
+        assertTrue(status.awaitReadyBlocking(SHORT_TIMEOUT_MS))
+        assertFalse(status.complete.value)
+    }
+
+    @Test
+    fun `create does not signal awaitReady when initialCheck is cancelled`() = runBlocking {
+        // Cancellation is not a failed read: it must propagate, and the gate
+        // must not report a resolved check that never resolved.
+        val started = CompletableDeferred<Unit>()
+        val status = DeviceRegistrationStatus.create(scope) {
+            started.complete(Unit)
+            CompletableDeferred<Boolean>().await()
+        }
+        withTimeout(TIMEOUT_MS) { started.await() }
+        scope.cancel()
+        assertTrue(job.isCancelled)
+        assertFalse(status.awaitReadyBlocking(SHORT_TIMEOUT_MS))
+        assertFalse(status.complete.value)
     }
 
     @Test
