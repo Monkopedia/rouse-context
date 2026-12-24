@@ -341,6 +341,96 @@ class IntegrationProviderRegistryTest {
         )
     }
 
+    @Test
+    fun `a source that always fails is reported once, not on every retry`() = runBlocking {
+        // A retry delay of 0 with Dispatchers.Unconfined spins the retry loop
+        // inside the constructor, so 1ms is the smallest usable delay.
+        val crashReporter = RecordingCrashReporter()
+        val store = RepeatingFailureStore(failingId = "usage", signalAtAttempt = 5)
+        IntegrationProviderRegistry(
+            listOf(fakeIntegration("usage", "/usage")),
+            store,
+            scope,
+            crashReporter = crashReporter,
+            retryDelayMs = { 1L }
+        )
+        withTimeout(TIMEOUT_MS) { store.reachedAttempt.await() }
+        assertEquals(1, crashReporter.caught.size)
+    }
+
+    @Test
+    fun `a source that throws CancellationException itself is neither retried nor reported`() =
+        runBlocking {
+            // #674: a CancellationException is never a failed read, even when
+            // it comes from upstream rather than from the app scope.
+            val crashReporter = RecordingCrashReporter()
+            val store = RepeatingFailureStore(
+                failingId = "usage",
+                failure = { CancellationException("upstream cancelled") }
+            )
+            IntegrationProviderRegistry(
+                listOf(fakeIntegration("usage", "/usage")),
+                store,
+                scope,
+                crashReporter = crashReporter,
+                retryDelayMs = { 1L }
+            )
+            delay(RETRY_DELAY_MS * 5)
+            assertEquals(1, store.attempts.get())
+            assertTrue(crashReporter.caught.isEmpty())
+        }
+
+    @Test
+    fun `a source that loads then fails over and over is reported a bounded number of times`() =
+        runBlocking {
+            // Each successful value resets the failure streak, so a flapping
+            // source would otherwise report on every cycle.
+            val crashReporter = RecordingCrashReporter()
+            val store = RepeatingFailureStore(
+                failingId = "usage",
+                emitBeforeFailing = true,
+                signalAtAttempt = 10
+            )
+            IntegrationProviderRegistry(
+                listOf(fakeIntegration("usage", "/usage")),
+                store,
+                scope,
+                crashReporter = crashReporter,
+                retryDelayMs = { 1L }
+            )
+            withTimeout(TIMEOUT_MS) { store.reachedAttempt.await() }
+            assertEquals(MAX_REPORTS_PER_SOURCE, crashReporter.caught.size)
+        }
+
+    /**
+     * [failingId]'s read throws [failure] on every collection, optionally after
+     * emitting `true` first. [reachedAttempt] completes on attempt [signalAtAttempt].
+     */
+    private class RepeatingFailureStore(
+        private val failingId: String,
+        private val emitBeforeFailing: Boolean = false,
+        private val signalAtAttempt: Int = Int.MAX_VALUE,
+        private val failure: () -> Throwable = { IllegalStateException("state store unreadable") }
+    ) : IntegrationStateStore {
+        val attempts = AtomicInteger(0)
+        val reachedAttempt = CompletableDeferred<Unit>()
+        override suspend fun isUserEnabled(integrationId: String): Boolean = true
+        override suspend fun setUserEnabled(integrationId: String, enabled: Boolean) = Unit
+        override fun observeUserEnabled(integrationId: String): Flow<Boolean> = flow {
+            if (integrationId == failingId) {
+                if (attempts.incrementAndGet() >= signalAtAttempt) reachedAttempt.complete(Unit)
+                if (emitBeforeFailing) emit(true)
+                throw failure()
+            }
+            emit(true)
+        }
+        override suspend fun wasEverEnabled(integrationId: String): Boolean = true
+        override fun observeEverEnabled(integrationId: String): Flow<Boolean> = flow {
+            emit(true)
+        }
+        override fun observeChanges(): Flow<Unit> = flow { emit(Unit) }
+    }
+
     /** Every integration reads as enabled except [failingId], whose read always throws. */
     private class FailingStateStore(private val failingId: String) : IntegrationStateStore {
         val attempts = AtomicInteger(0)
@@ -451,5 +541,8 @@ class IntegrationProviderRegistryTest {
     companion object {
         private const val TIMEOUT_MS = 5_000L
         private const val RETRY_DELAY_MS = 20L
+
+        /** Mirrors the registry's per-source, per-process report cap. */
+        private const val MAX_REPORTS_PER_SOURCE = 3
     }
 }
