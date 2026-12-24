@@ -79,7 +79,10 @@ internal class GetUsageSummaryTool(private val context: Context) : McpTool() {
     override val description = "Screen time totals and top apps for a period."
 
     val period by stringParam("period", UsageMcpProvider.PERIOD_DESCRIPTION).required()
-    val limit by intParam("limit", "Max apps (default 10)").optional()
+    val limit by intParam(
+        "limit",
+        "Max apps listed (default 10); total_minutes always covers all apps"
+    ).optional()
 
     override suspend fun execute(): ToolResult {
         val lim = limit ?: UsageMcpProvider.DEFAULT_LIMIT
@@ -93,13 +96,13 @@ internal class GetUsageSummaryTool(private val context: Context) : McpTool() {
             range.second
         )
 
-        val merged = mergeByPackage(stats)
-        val filtered = merged.entries
-            .filter { (_, ms) -> ms > 0 }
+        val positive = mergeByPackage(stats).entries.filter { (_, ms) -> ms > 0 }
+        // Total covers every app with usage, not just the top-N listed (#624).
+        val totalMs = positive.sumOf { (_, ms) -> ms }
+        val filtered = positive
             .sortedByDescending { (_, ms) -> ms }
             .take(lim)
 
-        val totalMs = filtered.sumOf { (_, ms) -> ms }
         val apps = filtered.map { (pkg, ms) -> appUsageEntry(context, pkg, ms) }
 
         return ToolResult.Success(
