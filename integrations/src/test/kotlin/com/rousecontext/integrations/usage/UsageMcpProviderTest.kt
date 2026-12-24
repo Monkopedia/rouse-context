@@ -12,8 +12,13 @@ import io.mockk.mockk
 import io.modelcontextprotocol.kotlin.sdk.server.ClientConnection
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -294,6 +299,69 @@ class UsageMcpProviderTest {
         )
 
         assertTrue(result.isError == true)
+    }
+
+    @Test
+    fun `get_usage_summary total_minutes covers all apps regardless of limit`() = runBlocking {
+        // Issue #624: 30 apps at 10 minutes each = 300 minutes of screen time.
+        // total_minutes must not shrink to the sum of the top-N listed apps.
+        val stats = (1..30).map { i ->
+            mockUsageStats("com.example.app$i", totalForeground = 10 * 60_000L)
+        }
+        every {
+            usageStatsManager.queryUsageStats(any(), any(), any())
+        } returns stats
+
+        val limits = listOf(3, null, 30)
+        for (lim in limits) {
+            val result = harness.callTool(
+                name = "get_usage_summary",
+                arguments = buildJsonObject {
+                    put("period", JsonPrimitive("week"))
+                    if (lim != null) put("limit", JsonPrimitive(lim))
+                },
+                connection = fakeConnection
+            )
+            assertFalse(result.isError == true)
+            val json = Json.parseToJsonElement(
+                (result.content.first() as TextContent).text!!
+            ).jsonObject
+            assertEquals(
+                "total_minutes for limit=$lim",
+                300L,
+                json["total_minutes"]?.jsonPrimitive?.long
+            )
+            assertEquals(
+                "apps listed for limit=$lim",
+                lim ?: UsageMcpProvider.DEFAULT_LIMIT,
+                json["apps"]?.jsonArray?.size
+            )
+        }
+    }
+
+    @Test
+    fun `compare_usage totals cover all apps regardless of limit`() = runBlocking {
+        val stats = (1..30).map { i ->
+            mockUsageStats("com.example.app$i", totalForeground = 10 * 60_000L)
+        }
+        every {
+            usageStatsManager.queryUsageStats(any(), any(), any())
+        } returns stats
+
+        val result = harness.callTool(
+            name = "compare_usage",
+            arguments = buildJsonObject {
+                put("period1", JsonPrimitive("week"))
+                put("period2", JsonPrimitive("week"))
+                put("limit", JsonPrimitive(3))
+            },
+            connection = fakeConnection
+        )
+        assertFalse(result.isError == true)
+        val text = (result.content.first() as TextContent).text!!
+        val json = Json.parseToJsonElement(text).jsonObject
+        assertEquals(text, 300L, json["total1_minutes"]?.jsonPrimitive?.long)
+        assertEquals(text, 300L, json["total2_minutes"]?.jsonPrimitive?.long)
     }
 
     private fun mockUsageStats(packageName: String, totalForeground: Long): UsageStats {

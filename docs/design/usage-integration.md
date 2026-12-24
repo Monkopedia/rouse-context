@@ -13,8 +13,9 @@ Exposes device usage statistics to AI clients via MCP. Answers questions like "h
 ### `get_usage_summary`
 Overall usage summary for a time period.
 - **Params**: `period` ("today", "yesterday", "week", "month"), `limit` (max apps to return, default 10)
-- **Returns**: `{period_start, period_end, total_screen_time_minutes, apps: [{package, name, foreground_minutes, last_used}]}`
-- Sorted by foreground time descending
+- **Returns**: `{period, total_minutes, apps: [{package, name, foreground_minutes}]}`
+- `total_minutes` is the period's screen time across **all** apps with usage; it does not depend on `limit`
+- `apps` is the top `limit` apps, sorted by foreground time descending
 
 ### `get_app_usage`
 Detailed usage for a specific app.
