@@ -1,5 +1,7 @@
 package com.rousecontext.app.state
 
+import com.rousecontext.api.CrashReporter
+import com.rousecontext.app.testing.RecordingCrashReporter
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CoroutineScope
@@ -73,13 +75,38 @@ class LiveBooleanSettingTest {
         every { observeBoolean(any(), any(), any()) } returns flow { awaitCancellation() }
     }
 
-    private fun setting(store: IntegrationSettingsStore): LiveBooleanSetting = LiveBooleanSetting(
+    private fun setting(
+        store: IntegrationSettingsStore,
+        crashReporter: CrashReporter = CrashReporter.NoOp
+    ): LiveBooleanSetting = LiveBooleanSetting(
         settingsStore = store,
         integrationId = "outreach",
         key = IntegrationSettingsStore.KEY_DIRECT_LAUNCH_ENABLED,
         default = false,
-        appScope = scope
+        appScope = scope,
+        crashReporter = crashReporter
     )
+
+    @Test
+    fun `a failed settings read is reported as a non-fatal`() = runBlocking {
+        // Issue #976: the deny answer must not make the failure invisible.
+        val crashReporter = RecordingCrashReporter()
+        val setting = setting(throwingStore(), crashReporter)
+
+        withTimeout(TIMEOUT_MS) { setting.awaitReady() }
+
+        assertTrue(crashReporter.caught.single() is CorruptStoreException)
+    }
+
+    @Test
+    fun `a successful settings read reports nothing`() = runBlocking {
+        val crashReporter = RecordingCrashReporter()
+        val setting = setting(storeEmitting(true), crashReporter)
+
+        withTimeout(TIMEOUT_MS) { setting.awaitReady() }
+
+        assertTrue(crashReporter.caught.isEmpty())
+    }
 
     @Test
     fun `current returns the deny default when the settings read throws`() = runBlocking {

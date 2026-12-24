@@ -3,17 +3,23 @@ package com.rousecontext.app.registry
 import com.rousecontext.api.ExternalIntegrations
 import com.rousecontext.api.IntegrationStateStore
 import com.rousecontext.api.McpIntegration
+import com.rousecontext.app.testing.RecordingCrashReporter
 import com.rousecontext.mcp.core.McpServerProvider
 import io.modelcontextprotocol.kotlin.sdk.server.Server
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -227,35 +233,122 @@ class IntegrationProviderRegistryTest {
         assertEquals(setOf("health"), registry.enabledPaths())
     }
 
-    /** State store whose [observeUserEnabled] flow emits only after [gate] completes. */
     @Test
-    fun `awaitReady completes with nothing enabled when a state-store flow throws`() = runBlocking {
-        // Issue #756: if any observeUserEnabled flow fails, the registry
-        // must still become ready, with the deny answer (nothing enabled),
-        // rather than hang every awaitReady caller. The timeout turns a
-        // regression into a red test, not a hang.
+    fun `a permanently failing source reads as disabled without disabling the others`() =
+        runBlocking {
+            // Issue #756 made a failed read release the gate with the deny
+            // answer. Issue #976 scopes that answer to the failing source:
+            // "usage" never loads, so it is refused, but "health" loaded fine
+            // and keeps its real state.
+            val registry = IntegrationProviderRegistry(
+                listOf(
+                    fakeIntegration("health", "/health"),
+                    fakeIntegration("usage", "/usage")
+                ),
+                FailingStateStore(failingId = "usage"),
+                scope
+            )
+            withTimeout(TIMEOUT_MS) { registry.awaitReady() }
+            assertTrue(registry.awaitReadyBlocking(TIMEOUT_MS))
+            assertEquals(setOf("health"), registry.enabledIds.value)
+            assertNull(registry.providerForPath("usage"))
+            assertEquals(setOf("health"), registry.enabledPaths())
+        }
+
+    @Test
+    fun `a source that fails once recovers while the others keep tracking toggles`() =
+        runBlocking<Unit> {
+            // Issue #976: a single failed read used to end the combined flow,
+            // so every built-in read as disabled until process restart and
+            // later toggles were ignored.
+            val health = fakeIntegration("health", "/health")
+            val usage = fakeIntegration("usage", "/usage")
+            val store = FlakyStateStore(failingId = "usage")
+            store.enabledFor("health").value = true
+            store.enabledFor("usage").value = true
+            val registry = IntegrationProviderRegistry(
+                listOf(health, usage),
+                store,
+                scope,
+                retryDelayMs = { 0L }
+            )
+
+            // While "usage" is failing it reads as disabled; "health" is real.
+            withTimeout(TIMEOUT_MS) { registry.awaitReady() }
+            withTimeout(TIMEOUT_MS) { registry.enabledIds.first { it == setOf("health") } }
+            assertNull(registry.providerForPath("usage"))
+
+            // A healthy integration's toggles still land after the failure.
+            store.enabledFor("health").value = false
+            withTimeout(TIMEOUT_MS) { registry.enabledIds.first { it.isEmpty() } }
+            store.enabledFor("health").value = true
+            withTimeout(TIMEOUT_MS) { registry.enabledIds.first { it == setOf("health") } }
+
+            // The failed source recovers on its next successful read...
+            store.recover.complete(Unit)
+            withTimeout(TIMEOUT_MS) {
+                registry.enabledIds.first { it == setOf("health", "usage") }
+            }
+            assertSame(usage.provider, registry.providerForPath("usage"))
+
+            // ...and then tracks its own toggles again.
+            store.enabledFor("usage").value = false
+            withTimeout(TIMEOUT_MS) { registry.enabledIds.first { it == setOf("health") } }
+        }
+
+    @Test
+    fun `a failed read is reported once per failure streak as a non-fatal`() = runBlocking {
+        val crashReporter = RecordingCrashReporter()
+        val store = FlakyStateStore(failingId = "usage")
+        store.enabledFor("usage").value = true
         val registry = IntegrationProviderRegistry(
-            listOf(
-                fakeIntegration("health", "/health"),
-                fakeIntegration("usage", "/usage")
-            ),
-            FailingStateStore(failingId = "usage"),
-            scope
+            listOf(fakeIntegration("usage", "/usage")),
+            store,
+            scope,
+            crashReporter = crashReporter,
+            retryDelayMs = { 0L }
         )
         withTimeout(TIMEOUT_MS) { registry.awaitReady() }
-        assertTrue(registry.awaitReadyBlocking(TIMEOUT_MS))
-        assertEquals(emptySet<String>(), registry.enabledIds.value)
-        assertNull(registry.providerForPath("health"))
-        assertNull(registry.providerForPath("usage"))
-        assertEquals(emptySet<String>(), registry.enabledPaths())
+        assertEquals(1, crashReporter.caught.size)
+        assertEquals("state store unreadable", crashReporter.caught.single().message)
+
+        store.recover.complete(Unit)
+        withTimeout(TIMEOUT_MS) { registry.enabledIds.first { "usage" in it } }
+        assertEquals(1, crashReporter.caught.size)
     }
 
-    /** Every integration reads as enabled except [failingId], whose read throws. */
+    @Test
+    fun `cancelling the app scope stops retrying a failing source`() = runBlocking {
+        // Cancellation must propagate out of the retry loop (#674): once the
+        // scope is gone, nothing re-collects the failing source.
+        val crashReporter = RecordingCrashReporter()
+        val store = FailingStateStore(failingId = "usage")
+        val registry = IntegrationProviderRegistry(
+            listOf(fakeIntegration("usage", "/usage")),
+            store,
+            scope,
+            crashReporter = crashReporter,
+            retryDelayMs = { RETRY_DELAY_MS }
+        )
+        withTimeout(TIMEOUT_MS) { registry.awaitReady() }
+        scope.cancel()
+        val attemptsAtCancel = store.attempts.get()
+        delay(RETRY_DELAY_MS * 5)
+        assertEquals(attemptsAtCancel, store.attempts.get())
+        assertTrue(
+            "cancellation must not be reported as a failure",
+            crashReporter.caught.none { it is CancellationException }
+        )
+    }
+
+    /** Every integration reads as enabled except [failingId], whose read always throws. */
     private class FailingStateStore(private val failingId: String) : IntegrationStateStore {
+        val attempts = AtomicInteger(0)
         override suspend fun isUserEnabled(integrationId: String): Boolean = true
         override suspend fun setUserEnabled(integrationId: String, enabled: Boolean) = Unit
         override fun observeUserEnabled(integrationId: String): Flow<Boolean> = flow {
             if (integrationId == failingId) {
+                attempts.incrementAndGet()
                 error("state store unreadable")
             }
             emit(true)
@@ -267,6 +360,30 @@ class IntegrationProviderRegistryTest {
         override fun observeChanges(): Flow<Unit> = flow { emit(Unit) }
     }
 
+    /**
+     * Backed by [FakeStateStore], except [failingId]'s first read throws and
+     * every later read waits for [recover] before reading normally.
+     */
+    private class FlakyStateStore(
+        private val failingId: String,
+        private val delegate: FakeStateStore = FakeStateStore()
+    ) : IntegrationStateStore by delegate {
+        val recover = CompletableDeferred<Unit>()
+        private val failed = AtomicBoolean(false)
+
+        fun enabledFor(id: String): MutableStateFlow<Boolean> = delegate.enabledFor(id)
+
+        override fun observeUserEnabled(integrationId: String): Flow<Boolean> {
+            if (integrationId != failingId) return delegate.observeUserEnabled(integrationId)
+            return flow {
+                if (failed.compareAndSet(false, true)) error("state store unreadable")
+                recover.await()
+                emitAll(delegate.observeUserEnabled(integrationId))
+            }
+        }
+    }
+
+    /** State store whose [observeUserEnabled] flow emits only after [gate] completes. */
     private class SlowFakeStateStore(
         private val gate: CompletableDeferred<Unit>,
         private val initialEnabled: Boolean
@@ -333,5 +450,6 @@ class IntegrationProviderRegistryTest {
 
     companion object {
         private const val TIMEOUT_MS = 5_000L
+        private const val RETRY_DELAY_MS = 20L
     }
 }

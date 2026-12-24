@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.provider.Settings
 import android.service.notification.StatusBarNotification
+import com.rousecontext.api.CrashReporter
 import com.rousecontext.api.McpIntegration
 import com.rousecontext.app.state.IntegrationSettingsStore
 import com.rousecontext.app.state.LiveBooleanSetting
@@ -35,7 +36,8 @@ class NotificationIntegration(
     dao: NotificationDao,
     settingsStore: IntegrationSettingsStore,
     appScope: CoroutineScope,
-    fieldEncryptor: FieldEncryptor? = null
+    fieldEncryptor: FieldEncryptor? = null,
+    crashReporter: CrashReporter = CrashReporter.NoOp
 ) : McpIntegration {
 
     override val id = "notifications"
@@ -49,7 +51,8 @@ class NotificationIntegration(
         settingsStore = settingsStore,
         integrationId = id,
         key = IntegrationSettingsStore.KEY_ALLOW_ACTIONS,
-        appScope = appScope
+        appScope = appScope,
+        crashReporter = crashReporter
     )
 
     /** Live view of the user's "allow AI to act on notifications" consent. */

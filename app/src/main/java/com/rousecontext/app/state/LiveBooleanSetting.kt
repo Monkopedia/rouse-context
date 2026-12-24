@@ -1,6 +1,7 @@
 package com.rousecontext.app.state
 
 import android.util.Log
+import com.rousecontext.api.CrashReporter
 import com.rousecontext.mcp.core.ReadinessGate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,7 +38,8 @@ class LiveBooleanSetting(
     integrationId: String,
     key: String,
     private val default: Boolean = false,
-    appScope: CoroutineScope
+    appScope: CoroutineScope,
+    private val crashReporter: CrashReporter = CrashReporter.NoOp
 ) {
 
     private val _value = MutableStateFlow(default)
@@ -59,6 +61,7 @@ class LiveBooleanSetting(
                 // so this cannot swallow a shutdown.
                 .catch { e ->
                     Log.w(TAG, "settings read failed for $integrationId/$key; denying", e)
+                    crashReporter.logCaughtException(e)
                     emit(default)
                 }
                 .onEach { _value.value = it }

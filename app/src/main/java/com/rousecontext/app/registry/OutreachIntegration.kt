@@ -3,6 +3,7 @@ package com.rousecontext.app.registry
 import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
+import com.rousecontext.api.CrashReporter
 import com.rousecontext.api.LaunchRequestNotifierApi
 import com.rousecontext.api.McpIntegration
 import com.rousecontext.app.state.IntegrationSettingsStore
@@ -41,7 +42,8 @@ class OutreachIntegration(
     private val context: Context,
     settingsStore: IntegrationSettingsStore,
     private val launchNotifier: LaunchRequestNotifierApi,
-    appScope: CoroutineScope
+    appScope: CoroutineScope,
+    crashReporter: CrashReporter = CrashReporter.NoOp
 ) : McpIntegration {
 
     override val id = "outreach"
@@ -56,14 +58,16 @@ class OutreachIntegration(
         settingsStore = settingsStore,
         integrationId = id,
         key = IntegrationSettingsStore.KEY_DIRECT_LAUNCH_ENABLED,
-        appScope = appScope
+        appScope = appScope,
+        crashReporter = crashReporter
     )
 
     private val dndSetting = LiveBooleanSetting(
         settingsStore = settingsStore,
         integrationId = id,
         key = IntegrationSettingsStore.KEY_DND_TOGGLED,
-        appScope = appScope
+        appScope = appScope,
+        crashReporter = crashReporter
     )
 
     /**

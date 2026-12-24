@@ -1,6 +1,7 @@
 package com.rousecontext.app.state
 
 import android.util.Log
+import com.rousecontext.api.CrashReporter
 import com.rousecontext.mcp.core.ReadinessGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -100,7 +101,8 @@ class DeviceRegistrationStatus internal constructor(
          * [awaitReady] once it resolves. If the check returns `true`, marks
          * the status complete; otherwise leaves [complete] at `false` until a
          * subsequent [markComplete] call. A check that throws is treated as
-         * "not registered" and still signals [awaitReady] (issue #756).
+         * "not registered" and still signals [awaitReady] (issue #756), and is
+         * reported to [crashReporter] as a non-fatal (issue #976).
          *
          * Returns immediately; the returned status is in a "not ready"
          * pre-load window for as long as [initialCheck] takes to suspend
@@ -108,6 +110,7 @@ class DeviceRegistrationStatus internal constructor(
          */
         fun create(
             scope: CoroutineScope,
+            crashReporter: CrashReporter = CrashReporter.NoOp,
             initialCheck: suspend () -> Boolean
         ): DeviceRegistrationStatus {
             val status = DeviceRegistrationStatus(
@@ -128,6 +131,7 @@ class DeviceRegistrationStatus internal constructor(
                     throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "registration check failed; treating as not registered", e)
+                    crashReporter.logCaughtException(e)
                 }
                 status.signalReady()
             }

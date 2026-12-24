@@ -5,16 +5,23 @@ import com.rousecontext.app.state.AppStatePreferences
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import java.util.Collections
 import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
- * [CrashReporter] that records what collection state it was told to apply, so
- * a test can assert the concrete value instead of "was called".
+ * [CrashReporter] that records what collection state it was told to apply, and
+ * which caught exceptions it was handed, so a test can assert the concrete
+ * value instead of "was called".
  */
 class RecordingCrashReporter : CrashReporter {
     val collectionEnabledCalls = mutableListOf<Boolean>()
 
-    override fun logCaughtException(throwable: Throwable) = Unit
+    /** Exceptions passed to [logCaughtException], in order. */
+    val caught: MutableList<Throwable> = Collections.synchronizedList(mutableListOf())
+
+    override fun logCaughtException(throwable: Throwable) {
+        caught += throwable
+    }
 
     override fun log(message: String) = Unit
 

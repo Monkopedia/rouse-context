@@ -1,5 +1,6 @@
 package com.rousecontext.app.state
 
+import com.rousecontext.app.testing.RecordingCrashReporter
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -152,6 +153,31 @@ class DeviceRegistrationStatusTest {
         withTimeout(TIMEOUT_MS) { status.awaitReady() }
         assertTrue(status.awaitReadyBlocking(SHORT_TIMEOUT_MS))
         assertFalse(status.complete.value)
+    }
+
+    @Test
+    fun `create reports a failed initialCheck as a non-fatal`() = runBlocking {
+        // Issue #976: before #756 this failure escaped `launch` and crashed,
+        // which the crash pipeline saw. It must stay visible now it is handled.
+        val crashReporter = RecordingCrashReporter()
+        val status = DeviceRegistrationStatus.create(scope, crashReporter) {
+            error("cert store unreadable")
+        }
+        withTimeout(TIMEOUT_MS) { status.awaitReady() }
+        assertEquals("cert store unreadable", crashReporter.caught.single().message)
+    }
+
+    @Test
+    fun `create does not report a cancelled initialCheck`() = runBlocking {
+        val crashReporter = RecordingCrashReporter()
+        val started = CompletableDeferred<Unit>()
+        DeviceRegistrationStatus.create(scope, crashReporter) {
+            started.complete(Unit)
+            CompletableDeferred<Boolean>().await()
+        }
+        withTimeout(TIMEOUT_MS) { started.await() }
+        scope.cancel()
+        assertTrue(crashReporter.caught.isEmpty())
     }
 
     @Test
