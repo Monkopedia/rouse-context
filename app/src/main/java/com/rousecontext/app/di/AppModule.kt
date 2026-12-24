@@ -249,7 +249,7 @@ val appModule = module {
 
     // --- Crash reporting (CrashReporter) ---
     // Bound per-flavor in `distributionModule` (Firebase Crashlytics for
-    // `google`, NoOp for `foss`). Issue #233 / #461.
+    // `google`, ACRA for `foss`). Issue #233 / #461 / #464.
 
     // --- Certificate store ---
     single {
@@ -271,7 +271,7 @@ val appModule = module {
     single {
         val certStore: CertificateStore = get()
         val appScope: CoroutineScope = get(named("appScope"))
-        DeviceRegistrationStatus.create(scope = appScope) {
+        DeviceRegistrationStatus.create(scope = appScope, crashReporter = get()) {
             certStore.getSubdomain() != null
         }
     }
@@ -408,7 +408,8 @@ val appModule = module {
             context = androidContext(),
             settingsStore = get(),
             launchNotifier = get(),
-            appScope = get(named("appScope"))
+            appScope = get(named("appScope")),
+            crashReporter = get()
         )
     }
     single<McpIntegration>(named("notifications")) {
@@ -417,7 +418,8 @@ val appModule = module {
             dao = get(),
             settingsStore = get(),
             appScope = get(named("appScope")),
-            fieldEncryptor = get()
+            fieldEncryptor = get(),
+            crashReporter = get()
         )
     }
     single<McpIntegration>(named("usage")) { UsageIntegration(androidContext()) }
@@ -438,7 +440,8 @@ val appModule = module {
             integrations = get(),
             stateStore = get(),
             appScope = get(named("appScope")),
-            external = get()
+            external = get(),
+            crashReporter = get()
         )
     }
 
