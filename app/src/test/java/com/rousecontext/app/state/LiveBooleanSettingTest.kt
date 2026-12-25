@@ -4,12 +4,19 @@ import com.rousecontext.api.CrashReporter
 import com.rousecontext.app.testing.RecordingCrashReporter
 import io.mockk.every
 import io.mockk.mockk
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
@@ -17,6 +24,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -75,17 +83,110 @@ class LiveBooleanSettingTest {
         every { observeBoolean(any(), any(), any()) } returns flow { awaitCancellation() }
     }
 
+    /** A store whose first read fails, after which it follows [state]. */
+    private fun failOnceStore(state: MutableStateFlow<Boolean>): IntegrationSettingsStore {
+        val attempts = AtomicInteger(0)
+        return mockk {
+            every { observeBoolean(any(), any(), any()) } returns flow {
+                if (attempts.incrementAndGet() == 1) throw CorruptStoreException()
+                emitAll(state)
+            }
+        }
+    }
+
+    /**
+     * A store whose read throws [failure] on every collection, optionally
+     * after emitting `true` first. [reachedAttempt] completes on attempt
+     * [signalAtAttempt].
+     */
+    private class RepeatingFailureStore(
+        private val emitBeforeFailing: Boolean = false,
+        private val signalAtAttempt: Int = Int.MAX_VALUE,
+        private val failure: () -> Throwable = { CorruptStoreException() }
+    ) {
+        val attempts = AtomicInteger(0)
+        val reachedAttempt = CompletableDeferred<Unit>()
+        val store: IntegrationSettingsStore = mockk {
+            every { observeBoolean(any(), any(), any()) } returns flow {
+                if (attempts.incrementAndGet() >= signalAtAttempt) reachedAttempt.complete(Unit)
+                if (emitBeforeFailing) emit(true)
+                throw failure()
+            }
+        }
+    }
+
     private fun setting(
         store: IntegrationSettingsStore,
-        crashReporter: CrashReporter = CrashReporter.NoOp
+        crashReporter: CrashReporter = CrashReporter.NoOp,
+        // 0ms with Dispatchers.Unconfined spins the retry loop inside the
+        // constructor, so 1ms is the smallest usable delay (#978).
+        retryDelayMs: (Int) -> Long = { 1L }
     ): LiveBooleanSetting = LiveBooleanSetting(
         settingsStore = store,
         integrationId = "outreach",
         key = IntegrationSettingsStore.KEY_DIRECT_LAUNCH_ENABLED,
         default = false,
         appScope = scope,
-        crashReporter = crashReporter
+        crashReporter = crashReporter,
+        retryDelayMs = retryDelayMs
     )
+
+    @Test
+    fun `a read that fails once recovers and then follows later toggles`() = runBlocking<Unit> {
+        // Issue #979: `Flow.catch` ended collection after the first failure,
+        // so a user who re-enabled consent stayed refused until restart.
+        val state = MutableStateFlow(true)
+        val setting = setting(failOnceStore(state))
+
+        withTimeout(TIMEOUT_MS) { setting.awaitReady() }
+        withTimeout(TIMEOUT_MS) { setting.value.first { it } }
+        assertTrue(withTimeout(TIMEOUT_MS) { setting.current() })
+
+        state.value = false
+        withTimeout(TIMEOUT_MS) { setting.value.first { !it } }
+        state.value = true
+        withTimeout(TIMEOUT_MS) { setting.value.first { it } }
+    }
+
+    @Test
+    fun `a read that always fails is reported once, not on every retry`() = runBlocking {
+        val crashReporter = RecordingCrashReporter()
+        val failing = RepeatingFailureStore(signalAtAttempt = 5)
+        val setting = setting(failing.store, crashReporter)
+
+        withTimeout(TIMEOUT_MS) { failing.reachedAttempt.await() }
+
+        assertEquals(1, crashReporter.caught.size)
+        assertFalse("a failing read must keep denying", setting.value.value)
+    }
+
+    @Test
+    fun `a read that loads then fails over and over is reported a bounded number of times`() =
+        runBlocking {
+            // Each successful value resets the failure streak, so a flapping
+            // store would otherwise report on every cycle.
+            val crashReporter = RecordingCrashReporter()
+            val failing = RepeatingFailureStore(emitBeforeFailing = true, signalAtAttempt = 10)
+            setting(failing.store, crashReporter)
+
+            withTimeout(TIMEOUT_MS) { failing.reachedAttempt.await() }
+
+            assertEquals(MAX_REPORTS, crashReporter.caught.size)
+        }
+
+    @Test
+    fun `an upstream CancellationException is neither retried nor reported`() = runBlocking {
+        // #674: a CancellationException is never a failed read, even when it
+        // comes from upstream rather than from the app scope.
+        val crashReporter = RecordingCrashReporter()
+        val failing = RepeatingFailureStore(failure = { CancellationException("upstream") })
+        setting(failing.store, crashReporter)
+
+        delay(PENDING_MS)
+
+        assertEquals(1, failing.attempts.get())
+        assertTrue(crashReporter.caught.isEmpty())
+    }
 
     @Test
     fun `a failed settings read is reported as a non-fatal`() = runBlocking {
@@ -154,5 +255,6 @@ class LiveBooleanSettingTest {
     private companion object {
         const val TIMEOUT_MS = 5_000L
         const val PENDING_MS = 250L
+        const val MAX_REPORTS = 3
     }
 }
