@@ -60,7 +60,7 @@ jobs:
           # secret exists.
           RELAY_GITHUB_CRASH_TOKEN: ${{ secrets.RELAY_GITHUB_CRASH_TOKEN }}
         run: |
-          set -u -o pipefail
+          set -euo pipefail
           RENDER_DIR=$(mktemp -d)
           chmod 700 "$RENDER_DIR"
           echo "RENDER_DIR=$RENDER_DIR" >> "$GITHUB_ENV"
@@ -152,7 +152,7 @@ jobs:
           RELAY_INSTANCE: relay
           RELAY_ZONE: us-central1-a
         run: |
-          set -u -o pipefail
+          set -euo pipefail
           gscp() {
             gcloud compute scp --zone="$RELAY_ZONE" --tunnel-through-iap \
               --ssh-key-expire-after=1h --quiet "$@"
@@ -179,7 +179,13 @@ jobs:
 
           gcloud compute ssh "$RELAY_INSTANCE" --zone="$RELAY_ZONE" --tunnel-through-iap \
             --ssh-key-expire-after=1h --quiet --command='bash -s' <<'EOF'
-          set -u -o pipefail
+          # Every failure here must fail the step (#622): the ssh exit status is
+          # this script's. Trace each command so the log shows which one broke;
+          # nothing secret is expanded in this body (the heredoc is quoted and
+          # the secret files are only moved, never read).
+          set -euo pipefail
+          PS4='+ [remote:${LINENO}] '
+          set -x
 
           # Binary
           sudo mv /tmp/rouse-relay.new /opt/rouse-relay/rouse-relay
@@ -205,9 +211,38 @@ jobs:
           fi
           rm -f /tmp/rouse-relay.provider-blocklist.toml.new
 
-          sudo systemctl restart rouse-relay || echo "Service not fully configured yet"
-          sleep 2
-          sudo systemctl is-active rouse-relay || echo "Service not active (may need TLS cert)"
+          # No "not installed yet" tolerance here: setup-vps.sh installs the
+          # unit and the TLS cert before the first deploy, and this step has
+          # just installed the binary, so a failed restart is a failed deploy.
+          sudo systemctl restart rouse-relay
+          # Baseline after the restart: a manual restart resets NRestarts to 0,
+          # so a pre-restart read would fail a healthy relay that had ever
+          # auto-restarted (review of #982).
+          restarts_before=$(sudo systemctl show -p NRestarts --value rouse-relay)
+
+          # Real health gate: active on 4 consecutive polls 2s apart, i.e. 6s
+          # of uptime (the spacing is shorter than RestartSec=5, so a crash
+          # loop is caught in its auto-restart gap), within ~20s, with no
+          # automatic restarts since the restart above.
+          set +x
+          streak=0
+          for _ in $(seq 1 10); do
+            if sudo systemctl is-active --quiet rouse-relay; then
+              streak=$((streak + 1))
+            else
+              streak=0
+            fi
+            [ "$streak" -ge 4 ] && break
+            sleep 2
+          done
+          restarts_after=$(sudo systemctl show -p NRestarts --value rouse-relay)
+          if [ "$streak" -lt 4 ] || [ "$restarts_after" != "$restarts_before" ]; then
+            echo "::error::rouse-relay is not healthy after restart (stable polls: $streak/4, NRestarts: $restarts_before -> $restarts_after)"
+            sudo systemctl status rouse-relay --no-pager || true
+            sudo journalctl -u rouse-relay -n 50 --no-pager || true
+            exit 1
+          fi
+          echo "rouse-relay active"
           EOF
 
       - name: Shred render tempdir

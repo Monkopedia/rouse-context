@@ -103,6 +103,7 @@ jobs:
           RELAY_TLS_CERT: ${{ secrets.RELAY_TLS_CERT }}
           RELAY_TLS_KEY: ${{ secrets.RELAY_TLS_KEY }}
         run: |
+          set -euo pipefail
           # Use freshly issued cert or existing secret
           if [ -f /tmp/relay-cert.pem ]; then
             CERT_FILE=/tmp/relay-cert.pem
@@ -124,10 +125,56 @@ jobs:
 
           gcloud compute ssh "$RELAY_INSTANCE" --zone="$RELAY_ZONE" --tunnel-through-iap \
             --ssh-key-expire-after=1h --quiet --command='bash -s' <<'EOF'
+          # Every failure here must fail the step (#622): the ssh exit status is
+          # this script's. Trace each command so the log shows which one broke;
+          # the key is only moved and chmodded here, never read or expanded.
+          set -euo pipefail
+          PS4='+ [remote:${LINENO}] '
+          set -x
+
           sudo mv /tmp/relay.pem /etc/rouse-relay/tls/relay.pem
           sudo mv /tmp/relay-key.pem /etc/rouse-relay/tls/relay-key.pem
           sudo chown root:relay /etc/rouse-relay/tls/*
           sudo chmod 640 /etc/rouse-relay/tls/*
-          sudo systemctl restart rouse-relay 2>/dev/null || echo "Relay not installed yet"
-          echo "Cert deployed"
+
+          # The one expected first-run state: setup-vps.sh has run (unit
+          # installed, enabled) and the cert is placed before the first binary
+          # deploy, as its next-steps list orders it. Then there is nothing to
+          # restart yet; relay-deploy.yml starts it and gates on its health.
+          # Any other restart failure (unit missing, bad cert) fails the step.
+          if ! sudo test -x /opt/rouse-relay/rouse-relay; then
+            set +x
+            echo "::warning::relay binary not installed yet; cert placed, restart skipped"
+            exit 0
+          fi
+
+          sudo systemctl restart rouse-relay
+          # Baseline after the restart: a manual restart resets NRestarts to 0,
+          # so a pre-restart read would fail a healthy relay that had ever
+          # auto-restarted (review of #982).
+          restarts_before=$(sudo systemctl show -p NRestarts --value rouse-relay)
+
+          # Real health gate: active on 4 consecutive polls 2s apart, i.e. 6s
+          # of uptime (the spacing is shorter than RestartSec=5, so a crash
+          # loop is caught in its auto-restart gap), within ~20s, with no
+          # automatic restarts since the restart above.
+          set +x
+          streak=0
+          for _ in $(seq 1 10); do
+            if sudo systemctl is-active --quiet rouse-relay; then
+              streak=$((streak + 1))
+            else
+              streak=0
+            fi
+            [ "$streak" -ge 4 ] && break
+            sleep 2
+          done
+          restarts_after=$(sudo systemctl show -p NRestarts --value rouse-relay)
+          if [ "$streak" -lt 4 ] || [ "$restarts_after" != "$restarts_before" ]; then
+            echo "::error::rouse-relay is not healthy after cert restart (stable polls: $streak/4, NRestarts: $restarts_before -> $restarts_after)"
+            sudo systemctl status rouse-relay --no-pager || true
+            sudo journalctl -u rouse-relay -n 50 --no-pager || true
+            exit 1
+          fi
+          echo "Cert deployed; rouse-relay active"
           EOF
