@@ -32,7 +32,9 @@ Dismisses a notification.
 ### `search_notification_history`
 Queries Room-backed notification history.
 - **Params**: `query` (text search), `package` (filter), `since`, `until` (each an ISO 8601 instant such as `2026-08-01T09:00:00Z`, or a date-only `2026-08-01` meaning local midnight, so a date-only `until` includes midnight only and nothing later that day; `until` is inclusive; an empty or blank value means no bound; an unparseable value, or `since` after `until`, is a tool error), `limit` (default 50)
-- **Returns**: Array of `{id, package, title, text, time, actions_taken: [{label, time}]}`
+- **Returns**: Array of `{id, package, title, text, time, actions_taken: [{label, time}]}`, newest first, as the first content block. When the result was cut short, a second text content block holds a JSON object with `"truncated": true` and a `note`; the array itself is unchanged, so a caller that reads only the first block still parses it:
+  - Without `query`: `{truncated, limit, note}` when more than `limit` notifications match the other filters (the tool reads `limit + 1` rows to tell). Exactly `limit` matches, or fewer, gives no second block.
+  - With `query`: `{truncated, scanned, note}` when the text scan stopped at its candidate cap (5,000) or its 20 s deadline before filling `limit`. A text search that fills `limit` stops there and does not report whether more matches exist.
 
 ### `get_notification_stats`
 Summary of notification patterns.
