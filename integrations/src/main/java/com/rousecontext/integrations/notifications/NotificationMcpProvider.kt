@@ -205,6 +205,10 @@ internal class DismissNotificationTool(
  * short, a second content block reports it so a partial result is never
  * silent. The first block stays the JSON array of records.
  *
+ * Without a text query, the newest [limit] rows come straight from SQL. One
+ * extra row is requested, and when it comes back the same second block
+ * reports `truncated` with the `limit` that cut the result short (#974).
+ *
  * Rows that fail to decrypt are skipped (#847): never matched on ciphertext.
  *
  * The scan also stops at [deadlineMs] (#844), well inside the 30 s hard cap
@@ -237,16 +241,23 @@ internal class SearchNotificationHistoryTool(
         val q = query?.takeIf { it.isNotEmpty() }
 
         if (q == null) {
-            val records = dao.search(
+            // #974: ask for one row past the limit, so a returned extra row
+            // shows the limit cut the result short. A negative limit is
+            // SQLite's "no limit" and cannot truncate; MAX_VALUE cannot grow.
+            val canTruncate = lim in 0 until Int.MAX_VALUE
+            val rows = dao.search(
                 sinceMillis = sinceMillis,
                 untilMillis = untilMillis,
                 packageFilter = packageFilter,
-                limit = lim
+                limit = if (canTruncate) lim + 1 else lim
             )
+            val truncated = canTruncate && rows.size > lim
+            val records = if (truncated) rows.take(lim) else rows
             val result = buildJsonArray {
                 for (record in records) add(recordToJson(record, fieldEncryptor))
             }
-            return ToolResult.Success(result.toString())
+            val extra = if (truncated) listOf(limitNotice(lim)) else emptyList()
+            return ToolResult.Success(result.toString(), extraContent = extra)
         }
 
         val outcome = scanPages(
@@ -439,6 +450,19 @@ internal class SearchNotificationHistoryTool(
                         "checked the $scanned most recent notifications matching the other " +
                         "filters. Older matches may exist; narrow with since, until or " +
                         "package to search further back."
+                )
+            )
+        }.toString()
+
+        private fun limitNotice(limit: Int): String = buildJsonObject {
+            put("truncated", JsonPrimitive(true))
+            put("limit", JsonPrimitive(limit))
+            put(
+                "note",
+                JsonPrimitive(
+                    "Only the $limit most recent notifications matching the filters " +
+                        "were returned; older ones exist. Raise limit, or narrow with " +
+                        "since, until or package."
                 )
             )
         }.toString()
