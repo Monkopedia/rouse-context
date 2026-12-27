@@ -337,6 +337,28 @@ class NotificationHistoryPagedSearchTest {
     }
 
     @Test
+    fun `limit 0 with candidates gives the limit notice from a one-row probe`() = runBlocking {
+        register(scanCap = 20)
+        repeat(5) { insert(title = "Bank $it", postedAt = 1_000L + it) }
+
+        val result = search("query" to "Bank", "limit" to 0)
+
+        assertEquals(emptyList<String>(), titlesOf(result))
+        assertLimitNotice(result, limit = 0)
+        assertEquals("one one-row probe", listOf(1), recording.limits)
+    }
+
+    @Test
+    fun `limit 0 with no candidates gives no notice`() = runBlocking {
+        register(scanCap = 20)
+
+        val result = search("query" to "Bank", "limit" to 0)
+
+        assertEquals(emptyList<String>(), titlesOf(result))
+        assertEquals(1, result.content.size)
+    }
+
+    @Test
     fun `stops reading once limit matches are found`() = runBlocking {
         register(scanCap = 5000)
         repeat(50) { insert(title = "noise $it", postedAt = 1_000L + it) }

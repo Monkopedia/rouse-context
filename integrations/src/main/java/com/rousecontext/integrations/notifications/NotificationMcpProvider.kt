@@ -361,8 +361,15 @@ internal class SearchNotificationHistoryTool(
      * The last row of every full page is that lookahead, not only at the cap
      * (#983): it is not checked in that page, and the next page starts from
      * it. So when [limit] fills, an unchecked row in hand means older
-     * candidates exist, and none means none do, with no extra read or
-     * decrypt. That sets [MatchOutcome.limitFilledWithMore].
+     * candidates exist, and none means none do. That sets
+     * [MatchOutcome.limitFilledWithMore]. It costs no extra decrypt, but each
+     * full page re-reads that one ciphertext row, and some candidate counts
+     * need one more query than before (with 500-row pages, 999 rows take three
+     * queries instead of two). The worst case stays 11 queries at the default
+     * cap, as before, because the cap already had its one-row probe.
+     *
+     * A [limit] of 0 fills before any row is checked, so it reads a single row
+     * as that lookahead: the same notice as the no-query path, no decrypt.
      *
      * The clock is read before each row; once [deadlineMs] has passed with
      * more rows to check, the scan stops and reports [MatchOutcome.timedOut].
@@ -376,9 +383,11 @@ internal class SearchNotificationHistoryTool(
         var beforePostedAt = Long.MAX_VALUE
         var beforeId = Long.MAX_VALUE
         var exhausted = false
-        while (!scan.done && !exhausted) {
+        var probe = limit == 0
+        while (probe || (!scan.done && !exhausted)) {
             ensureActive()
-            val request = minOf(pageSize, scanCap - scan.scanned + 1)
+            val request = if (probe) 1 else minOf(pageSize, scanCap - scan.scanned + 1)
+            probe = false
             val page = dao.searchPage(
                 sinceMillis = filter.sinceMillis,
                 untilMillis = filter.untilMillis,
