@@ -214,17 +214,128 @@ class NotificationHistoryPagedSearchTest {
     }
 
     @Test
-    fun `limit filled on the last row inside the cap is not truncated`() = runBlocking {
-        register(scanCap = 7)
-        insert(title = "Bank beyond cap", postedAt = 1_000L)
-        insert(title = "Bank at cap", postedAt = 2_000L)
-        repeat(6) { insert(title = "noise $it", postedAt = 10_000L + it) }
+    fun `limit filled on the last row inside the cap, rows beyond it, gives only the limit notice`() =
+        runBlocking {
+            // #983: this used to pin "no notice". The limit and the cap stop
+            // the scan on the same row; a candidate past the cap is unchecked,
+            // so the hedged limit notice fires, and the cap notice (which
+            // means "fewer than limit found") does not.
+            register(scanCap = 7)
+            insert(title = "Bank beyond cap", postedAt = 1_000L)
+            insert(title = "Bank at cap", postedAt = 2_000L)
+            repeat(6) { insert(title = "noise $it", postedAt = 10_000L + it) }
 
-        val result = search("query" to "Bank", "limit" to 1)
+            val result = search("query" to "Bank", "limit" to 1)
 
-        assertEquals(listOf("Bank at cap"), titlesOf(result))
-        assertNull(truncationNotice(result))
+            assertEquals(listOf("Bank at cap"), titlesOf(result))
+            assertLimitNotice(result, limit = 1)
+            assertPageSized()
+        }
+
+    @Test
+    fun `limit filled on the last row inside the cap with nothing beyond it gives no notice`() =
+        runBlocking {
+            register(scanCap = 7)
+            insert(title = "Bank at cap", postedAt = 2_000L)
+            repeat(6) { insert(title = "noise $it", postedAt = 10_000L + it) }
+
+            val result = search("query" to "Bank", "limit" to 1)
+
+            assertEquals(listOf("Bank at cap"), titlesOf(result))
+            assertEquals(1, result.content.size)
+            assertPageSized()
+        }
+
+    @Test
+    fun `limit filled mid-page with rows left in that page gives the limit notice`() =
+        runBlocking {
+            register(scanCap = 20)
+            // Newest first: Bank a, Bank b, noise (same page of 3).
+            insert(title = "noise", postedAt = 1_000L)
+            insert(title = "Bank b", postedAt = 2_000L)
+            insert(title = "Bank a", postedAt = 3_000L)
+
+            val result = search("query" to "Bank", "limit" to 2)
+
+            assertEquals(listOf("Bank a", "Bank b"), titlesOf(result))
+            assertLimitNotice(result, limit = 2)
+            assertPageSized()
+        }
+
+    @Test
+    fun `limit filled on the last row of a page with another page left gives the limit notice`() =
+        runBlocking {
+            register(scanCap = 20)
+            // Older rows exist on a later page only.
+            repeat(4) { insert(title = "noise $it", postedAt = 1_000L + it) }
+            for (i in 0 until PAGE) insert(title = "Bank $i", postedAt = 10_000L + i)
+
+            val result = search("query" to "Bank", "limit" to PAGE)
+
+            assertEquals((PAGE - 1 downTo 0).map { "Bank $it" }, titlesOf(result))
+            assertLimitNotice(result, limit = PAGE)
+            assertPageSized()
+        }
+
+    @Test
+    fun `limit filled on exactly the last candidate gives no notice`() = runBlocking {
+        register(scanCap = 20)
+        insert(title = "Bank old", postedAt = 1_000L)
+        insert(title = "noise", postedAt = 2_000L)
+        insert(title = "Bank new", postedAt = 3_000L)
+
+        val result = search("query" to "Bank", "limit" to 2)
+
+        assertEquals(listOf("Bank new", "Bank old"), titlesOf(result))
+        assertEquals(1, result.content.size)
         assertPageSized()
+    }
+
+    @Test
+    fun `limit filled on the last candidate at a whole-page boundary gives no notice`() =
+        runBlocking {
+            register(scanCap = 20)
+            // Exactly two pages' worth of candidates; the last one fills the limit.
+            for (i in 0 until 2 * PAGE) {
+                val title = if (i == 0 || i == 2 * PAGE - 1) "Bank $i" else "noise $i"
+                insert(title = title, postedAt = 1_000L + i)
+            }
+
+            val result = search("query" to "Bank", "limit" to 2)
+
+            assertEquals(listOf("Bank ${2 * PAGE - 1}", "Bank 0"), titlesOf(result))
+            assertEquals(1, result.content.size)
+            assertPageSized()
+        }
+
+    @Test
+    fun `limit not filled gives no notice`() = runBlocking {
+        register(scanCap = 20)
+        for (i in 0 until 7) {
+            val title = if (i in setOf(2, 5)) "Bank $i" else "noise $i"
+            insert(title = title, postedAt = 1_000L + i)
+        }
+
+        val result = search("query" to "Bank", "limit" to 3)
+
+        assertEquals(listOf("Bank 5", "Bank 2"), titlesOf(result))
+        assertEquals(1, result.content.size)
+        assertPageSized()
+    }
+
+    @Test
+    fun `limit filled before the deadline gives only the limit notice`() = runBlocking {
+        // 1 s per clock read, 5.5 s deadline: about five rows fit before it.
+        registerWithClock(deadlineMs = 5_500, stepMs = 1_000)
+        for (i in 0 until 20) {
+            val title = if (i in setOf(19, 17)) "Bank $i" else "noise $i"
+            insert(title = title, postedAt = 1_000L + i)
+        }
+
+        val result = search("query" to "Bank", "limit" to 2)
+
+        assertEquals(listOf("Bank 19", "Bank 17"), titlesOf(result))
+        assertLimitNotice(result, limit = 2)
     }
 
     @Test
@@ -237,7 +348,9 @@ class NotificationHistoryPagedSearchTest {
         val result = search("query" to "Bank", "limit" to 2)
 
         assertEquals(listOf("Bank one", "Bank two"), titlesOf(result))
-        assertNull(truncationNotice(result))
+        // #983: older candidates are left unchecked, so the hedged notice
+        // fires; it costs no extra read or decrypt.
+        assertLimitNotice(result, limit = 2)
         assertEquals("one page read", 1, recording.limits.size)
         assertTrue("at most one page of rows read", recording.rowsRead <= PAGE)
         assertPageSized()
@@ -274,7 +387,20 @@ class NotificationHistoryPagedSearchTest {
         )
     }
 
+    /** #983: exactly one extra block, the hedged `{truncated, limit, note}` notice. */
+    private fun assertLimitNotice(result: CallToolResult, limit: Int) {
+        assertEquals("one notice block", 2, result.content.size)
+        val notice = truncationNotice(result)
+        assertTrue("limit notice present", notice != null)
+        assertTrue(notice!!["truncated"]!!.jsonPrimitive.boolean)
+        assertEquals(limit, notice["limit"]!!.jsonPrimitive.content.toInt())
+        assertNull("not the scan-cap or deadline notice", notice["scanned"])
+        val note = notice["note"]!!.jsonPrimitive.content
+        assertTrue(note, note.contains("may exist"))
+    }
+
     private fun assertTruncated(result: CallToolResult, scanned: Int) {
+        assertEquals("one notice block", 2, result.content.size)
         val notice = truncationNotice(result)
         assertTrue("truncation notice present", notice != null)
         assertTrue(notice!!["truncated"]!!.jsonPrimitive.boolean)
