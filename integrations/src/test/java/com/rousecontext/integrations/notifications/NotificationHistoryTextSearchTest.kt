@@ -154,17 +154,25 @@ class NotificationHistoryTextSearchTest {
     }
 
     @Test
-    fun `no truncation flag when limit is filled within the cap`() = runBlocking {
-        register(scanCap = 3)
-        insert(title = "Bank old", postedAt = 1_000L)
-        repeat(4) { insert(title = "noise $it", postedAt = 10_000L + it) }
-        insert(title = "Bank new", postedAt = 20_000L)
+    fun `limit filled within the cap with candidates left gives the hedged limit notice`() =
+        runBlocking {
+            // #983: this used to pin "no notice". Unchecked candidates remain
+            // after the limit fills, so the result now says more may exist.
+            register(scanCap = 3)
+            insert(title = "Bank old", postedAt = 1_000L)
+            repeat(4) { insert(title = "noise $it", postedAt = 10_000L + it) }
+            insert(title = "Bank new", postedAt = 20_000L)
 
-        val result = search("query" to "Bank", "limit" to 1)
+            val result = search("query" to "Bank", "limit" to 1)
 
-        assertEquals(listOf("Bank new"), titlesOf(result))
-        assertNull(truncationNotice(result))
-    }
+            assertEquals(listOf("Bank new"), titlesOf(result))
+            assertEquals(2, result.content.size)
+            val notice = truncationNotice(result)!!
+            assertTrue(notice["truncated"]!!.jsonPrimitive.boolean)
+            assertEquals(1, notice["limit"]!!.jsonPrimitive.content.toInt())
+            assertTrue(notice.containsKey("note"))
+            assertNull(notice["scanned"])
+        }
 
     @Test
     fun `non-decryptable row is skipped and never matched on ciphertext`() = runBlocking {
