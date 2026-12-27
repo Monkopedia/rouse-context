@@ -203,7 +203,9 @@ internal class DismissNotificationTool(
  * Each page is decrypted and matched in memory; [limit] applies to the
  * matches, and reading stops once it is reached. When the cap cut the scan
  * short, a second content block reports it so a partial result is never
- * silent. The first block stays the JSON array of records.
+ * silent. The first block stays the JSON array of records. When the limit
+ * stopped the scan with unchecked candidates left, the same block holds a
+ * hedged `{truncated, limit, note}`: more matches may exist (#983).
  *
  * Without a text query, the newest [limit] rows come straight from SQL. One
  * extra row is requested, and when it comes back the same second block
@@ -223,6 +225,12 @@ internal class SearchNotificationHistoryTool(
     private val deadlineMs: Long = DEFAULT_SEARCH_DEADLINE_MS,
     private val nowMs: () -> Long = { System.nanoTime() / NANOS_PER_MILLI }
 ) : McpTool() {
+    init {
+        // A full page's last row is a lookahead, never checked in that page,
+        // so a page of one row would make no progress.
+        require(pageSize >= 2) { "pageSize must be at least 2, was $pageSize" }
+    }
+
     override val name = "search_notification_history"
     override val description = "Search notification history by text, package, or time range."
 
@@ -269,12 +277,18 @@ internal class SearchNotificationHistoryTool(
         val result = buildJsonArray {
             for (match in outcome.matches) add(decryptedToJson(match))
         }
-        val extra = when {
-            outcome.timedOut -> listOf(deadlineNotice(outcome.scanned, deadlineMs))
-            outcome.truncated -> listOf(truncationNotice(scanCap))
-            else -> emptyList()
-        }
-        return ToolResult.Success(result.toString(), extraContent = extra)
+        return ToolResult.Success(
+            result.toString(),
+            extraContent = listOfNotNull(notice(outcome, lim))
+        )
+    }
+
+    /** At most one notice: the three outcomes cannot coincide. */
+    private fun notice(outcome: MatchOutcome, limit: Int): String? = when {
+        outcome.timedOut -> deadlineNotice(outcome.scanned, deadlineMs)
+        outcome.truncated -> truncationNotice(scanCap)
+        outcome.limitFilledWithMore -> textLimitNotice(limit)
+        else -> null
     }
 
     private sealed interface TimeWindow {
@@ -322,7 +336,8 @@ internal class SearchNotificationHistoryTool(
         val matches: List<DecryptedRecord>,
         val truncated: Boolean,
         val timedOut: Boolean = false,
-        val scanned: Int = 0
+        val scanned: Int = 0,
+        val limitFilledWithMore: Boolean = false
     )
 
     private class CandidateFilter(
@@ -342,6 +357,12 @@ internal class SearchNotificationHistoryTool(
      * shows that older candidates exist. That sets [MatchOutcome.truncated]
      * exactly as the single-load version did: fewer than [limit] matches and
      * more than [scanCap] candidates.
+     *
+     * The last row of every full page is that lookahead, not only at the cap
+     * (#983): it is not checked in that page, and the next page starts from
+     * it. So when [limit] fills, an unchecked row in hand means older
+     * candidates exist, and none means none do, with no extra read or
+     * decrypt. That sets [MatchOutcome.limitFilledWithMore].
      *
      * The clock is read before each row; once [deadlineMs] has passed with
      * more rows to check, the scan stops and reports [MatchOutcome.timedOut].
@@ -367,17 +388,22 @@ internal class SearchNotificationHistoryTool(
                 limit = request
             )
             exhausted = page.size < request
-            scanPage(scan, page.iterator(), needle)
-            page.lastOrNull()?.let {
+            val checkable = if (exhausted) page.size else page.size - 1
+            val checked = scanPage(scan, page, checkable, needle)
+            scan.unchecked = checked < page.size
+            scan.moreBeyondCap = scan.scanned == scanCap && scan.unchecked
+            page.getOrNull(checked - 1)?.let {
                 beforePostedAt = it.postedAt
                 beforeId = it.id
             }
         }
+        val limitFilled = scan.matches.size >= limit
         MatchOutcome(
             scan.matches,
-            truncated = scan.timedOut || (scan.matches.size < limit && scan.moreBeyondCap),
+            truncated = scan.timedOut || (!limitFilled && scan.moreBeyondCap),
             timedOut = scan.timedOut,
-            scanned = scan.scanned
+            scanned = scan.scanned,
+            limitFilledWithMore = limitFilled && scan.unchecked
         )
     }
 
@@ -386,24 +412,35 @@ internal class SearchNotificationHistoryTool(
         val matches = mutableListOf<DecryptedRecord>()
         var scanned = 0
         var moreBeyondCap = false
+
+        /** The last page read holds rows the scan did not check. */
+        var unchecked = false
         var timedOut = false
         val done: Boolean get() = matches.size >= limit || moreBeyondCap || timedOut
     }
 
-    /** Decrypts and matches one page's rows, stopping at the limit, cap or deadline. */
-    private suspend fun scanPage(scan: Scan, rows: Iterator<NotificationRecord>, needle: String) {
-        while (scan.matches.size < scan.limit && scan.scanned < scanCap && rows.hasNext()) {
+    /**
+     * Decrypts and matches the first [checkable] rows of [page], stopping at
+     * the limit, cap or deadline. Returns how many rows it checked.
+     */
+    private suspend fun scanPage(
+        scan: Scan,
+        page: List<NotificationRecord>,
+        checkable: Int,
+        needle: String
+    ): Int {
+        var checked = 0
+        while (scan.matches.size < scan.limit && scan.scanned < scanCap && checked < checkable) {
             currentCoroutineContext().ensureActive()
             if (nowMs() >= scan.deadline) {
                 scan.timedOut = true
-                return
+                break
             }
             scan.scanned++
-            val decrypted = decryptOrNull(rows.next())
+            val decrypted = decryptOrNull(page[checked++])
             if (decrypted != null && decrypted.contains(needle)) scan.matches += decrypted
         }
-        // A row left over once the cap is reached is the one past it.
-        scan.moreBeyondCap = scan.scanned == scanCap && rows.hasNext()
+        return checked
     }
 
     /**
@@ -463,6 +500,19 @@ internal class SearchNotificationHistoryTool(
                     "Only the $limit most recent notifications matching the filters " +
                         "were returned; older ones exist. Raise limit, or narrow with " +
                         "since, until or package."
+                )
+            )
+        }.toString()
+
+        private fun textLimitNotice(limit: Int): String = buildJsonObject {
+            put("truncated", JsonPrimitive(true))
+            put("limit", JsonPrimitive(limit))
+            put(
+                "note",
+                JsonPrimitive(
+                    "Text search stopped at limit ($limit matches); older notifications " +
+                        "were not checked, so more matches may exist. Narrow the query, " +
+                        "or raise limit."
                 )
             )
         }.toString()

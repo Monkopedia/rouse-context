@@ -214,23 +214,22 @@ class NotificationHistoryPagedSearchTest {
     }
 
     @Test
-    fun `limit filled on the last row inside the cap, rows beyond it, gives only the limit notice`() =
-        runBlocking {
-            // #983: this used to pin "no notice". The limit and the cap stop
-            // the scan on the same row; a candidate past the cap is unchecked,
-            // so the hedged limit notice fires, and the cap notice (which
-            // means "fewer than limit found") does not.
-            register(scanCap = 7)
-            insert(title = "Bank beyond cap", postedAt = 1_000L)
-            insert(title = "Bank at cap", postedAt = 2_000L)
-            repeat(6) { insert(title = "noise $it", postedAt = 10_000L + it) }
+    fun `limit filled at the cap with rows beyond it gives only the limit notice`() = runBlocking {
+        // #983: this used to pin "no notice". The limit and the cap stop
+        // the scan on the same row; a candidate past the cap is unchecked,
+        // so the hedged limit notice fires, and the cap notice (which
+        // means "fewer than limit found") does not.
+        register(scanCap = 7)
+        insert(title = "Bank beyond cap", postedAt = 1_000L)
+        insert(title = "Bank at cap", postedAt = 2_000L)
+        repeat(6) { insert(title = "noise $it", postedAt = 10_000L + it) }
 
-            val result = search("query" to "Bank", "limit" to 1)
+        val result = search("query" to "Bank", "limit" to 1)
 
-            assertEquals(listOf("Bank at cap"), titlesOf(result))
-            assertLimitNotice(result, limit = 1)
-            assertPageSized()
-        }
+        assertEquals(listOf("Bank at cap"), titlesOf(result))
+        assertLimitNotice(result, limit = 1)
+        assertPageSized()
+    }
 
     @Test
     fun `limit filled on the last row inside the cap with nothing beyond it gives no notice`() =
@@ -247,20 +246,19 @@ class NotificationHistoryPagedSearchTest {
         }
 
     @Test
-    fun `limit filled mid-page with rows left in that page gives the limit notice`() =
-        runBlocking {
-            register(scanCap = 20)
-            // Newest first: Bank a, Bank b, noise (same page of 3).
-            insert(title = "noise", postedAt = 1_000L)
-            insert(title = "Bank b", postedAt = 2_000L)
-            insert(title = "Bank a", postedAt = 3_000L)
+    fun `limit filled mid-page with rows left in that page gives the limit notice`() = runBlocking {
+        register(scanCap = 20)
+        // Newest first: Bank a, Bank b, noise (same page of 3).
+        insert(title = "noise", postedAt = 1_000L)
+        insert(title = "Bank b", postedAt = 2_000L)
+        insert(title = "Bank a", postedAt = 3_000L)
 
-            val result = search("query" to "Bank", "limit" to 2)
+        val result = search("query" to "Bank", "limit" to 2)
 
-            assertEquals(listOf("Bank a", "Bank b"), titlesOf(result))
-            assertLimitNotice(result, limit = 2)
-            assertPageSized()
-        }
+        assertEquals(listOf("Bank a", "Bank b"), titlesOf(result))
+        assertLimitNotice(result, limit = 2)
+        assertPageSized()
+    }
 
     @Test
     fun `limit filled on the last row of a page with another page left gives the limit notice`() =
