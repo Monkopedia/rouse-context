@@ -127,15 +127,19 @@ jobs:
             --ssh-key-expire-after=1h --quiet --command='bash -s' <<'EOF'
           # Every failure here must fail the step (#622): the ssh exit status is
           # this script's. Trace each command so the log shows which one broke;
-          # the key is only moved and chmodded here, never read or expanded.
+          # the key is only installed here, never read or expanded.
           set -euo pipefail
           PS4='+ [remote:${LINENO}] '
           set -x
 
-          sudo mv /tmp/relay.pem /etc/rouse-relay/tls/relay.pem
-          sudo mv /tmp/relay-key.pem /etc/rouse-relay/tls/relay-key.pem
-          sudo chown root:relay /etc/rouse-relay/tls/*
-          sudo chmod 640 /etc/rouse-relay/tls/*
+          # Name each file and set owner/mode in one step. Never glob in
+          # /etc/rouse-relay/tls: it is root:relay 770 and this SSH user is not
+          # in the relay group, so the unprivileged shell cannot list it and a
+          # glob there reaches sudo unexpanded (run 52278606234). ca.pem is
+          # already root:relay 640 and is not touched.
+          sudo install -o root -g relay -m 640 /tmp/relay.pem /etc/rouse-relay/tls/relay.pem
+          sudo install -o root -g relay -m 640 /tmp/relay-key.pem /etc/rouse-relay/tls/relay-key.pem
+          rm -f /tmp/relay.pem /tmp/relay-key.pem
 
           # The one expected first-run state: setup-vps.sh has run (unit
           # installed, enabled) and the cert is placed before the first binary
