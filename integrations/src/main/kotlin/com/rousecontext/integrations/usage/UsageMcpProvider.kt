@@ -391,7 +391,7 @@ internal fun parsePeriod(
  * Constants that lack SDK fields are referenced by their integer value.
  */
 @Suppress("MagicNumber")
-private fun eventTypeToString(type: Int): String = EVENT_TYPE_NAMES[type]
+internal fun eventTypeToString(type: Int): String = EVENT_TYPE_NAMES[type]
     ?: "unknown($type)"
 
 /**
@@ -420,8 +420,8 @@ private val EVENT_TYPE_NAMES: Map<Int, String> = mapOf(
     18 to "keyguard_hidden",
     19 to "foreground_service_start",
     20 to "foreground_service_stop",
-    21 to "continue_previous_day",
-    22 to "continuing_foreground_service",
+    21 to "continuing_foreground_service",
+    22 to "rollover_foreground_service",
     23 to "activity_stopped",
     24 to "activity_destroyed",
     25 to "flush_to_disk",
@@ -429,5 +429,6 @@ private val EVENT_TYPE_NAMES: Map<Int, String> = mapOf(
     27 to "device_startup",
     28 to "user_unlocked",
     29 to "user_stopped",
-    30 to "locus_id_set"
+    30 to "locus_id_set",
+    31 to "app_component_used"
 )
