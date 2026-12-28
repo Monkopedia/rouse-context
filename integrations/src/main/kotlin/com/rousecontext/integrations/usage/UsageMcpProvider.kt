@@ -390,7 +390,6 @@ internal fun parsePeriod(
  * Maps [UsageEvents.Event] type constants to human-readable names.
  * Constants that lack SDK fields are referenced by their integer value.
  */
-@Suppress("MagicNumber")
 internal fun eventTypeToString(type: Int): String = EVENT_TYPE_NAMES[type]
     ?: "unknown($type)"
 
