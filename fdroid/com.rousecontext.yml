@@ -1,26 +1,28 @@
 # =============================================================================
-# DRAFT — F-Droid (fdroiddata) metadata recipe for Rouse Context
+# TEMPLATE — F-Droid (fdroiddata) metadata recipe for Rouse Context
 # =============================================================================
 #
-# STATUS: STAGED GROUNDWORK, NOT SUBMITTED. This file lives in the Rouse Context
-# repo only. It is NOT a copy that has been pushed to the upstream `fdroiddata`
-# repository. The actual fdroiddata merge request is the owner's deliberate,
-# manual step, gated on on-device testing of the FOSS build. Nothing here is
-# auto-submitted.
+# STATUS: BOILERPLATE TEMPLATE, NOT THE LIVE RECIPE. The submitted recipe lives
+# in fdroiddata (metadata/com.rousecontext.yml, submitted as fdroiddata!42096)
+# and is the SOURCE OF TRUTH for every version-bearing field: the `Builds:`
+# entries (versionName / versionCode / commit) and CurrentVersion /
+# CurrentVersionCode. Those per-release facts are deliberately NOT kept here
+# (issue #768): an in-repo copy drifted two releases behind, and copying it
+# would have silently reverted the submitted recipe to an old build. Do not add
+# them back, and do not copy version values from this file.
 #
-# When the owner is ready to submit:
-#   1. Cut and push the `v<version>` tag so the Release CI publishes the signed
-#      FOSS APK asset `rouse-context-<version>-foss.apk` (see .github/workflows/
-#      release.yml). The `Binaries:` URL below resolves to that asset.
-#   2. Copy this file to `metadata/com.rousecontext.yml` in a checkout of
-#      https://gitlab.com/fdroid/fdroiddata, dropping these header comments and
-#      re-checking it against the then-current fdroiddata metadata conventions
-#      (https://f-droid.org/docs/Build_Metadata_Reference/).
-#   3. Run `fdroid lint com.rousecontext` and `fdroid build -v com.rousecontext`
-#      (or `fdroid build --reproducible`) locally before opening the MR.
+# What this file is for: the reasoning-heavy, version-independent parts of the
+# recipe (AntiFeatures, Binaries, AllowedAPKSigningKeys, the Builds entry's
+# subdir / prebuild / gradle, update-check modes) and why each is the way it is.
 #
-# Source of truth for the version fields is app/build.gradle.kts
-# (defaultConfig: versionName / versionCode). Keep this file in sync with it.
+# To repoint the submitted recipe at a new release, edit the fdroiddata recipe
+# directly: add a Builds entry with versionName / versionCode taken from
+# app/build.gradle.kts (defaultConfig) and `commit:` pinned to the release SHA
+# (see the Builds note below), and update CurrentVersion / CurrentVersionCode.
+# If a boilerplate field here changes, port that change into the fdroiddata
+# recipe by hand (re-check https://f-droid.org/docs/Build_Metadata_Reference/),
+# then run `fdroid lint com.rousecontext` and `fdroid build -v
+# com.rousecontext` (or `fdroid build --reproducible`) before pushing the MR.
 #
 # WHY THE REPRODUCIBLE-BUILDS PATH (Binaries + AllowedAPKSigningKeys):
 # The FOSS release build is effectively reproducible — a clean source build
@@ -72,27 +74,21 @@ Repo: https://github.com/Monkopedia/rouse-context.git
 
 # Ship the upstream-signed FOSS APK via the reproducible-builds path.
 # %v expands to versionName; the release tag is `v<versionName>` and the asset
-# name is `rouse-context-<versionName>-foss.apk` (see release.yml). The tag /
-# asset do not exist until the owner cuts the release — this is a template.
+# name is `rouse-context-<versionName>-foss.apk` (see release.yml).
 Binaries: https://github.com/Monkopedia/rouse-context/releases/download/v%v/rouse-context-%v-foss.apk
 AllowedAPKSigningKeys: 7cc8d2d568eb3d20a5e190e77baa97b3bde80782dd2576f29088a16c4ce47850
 
+# Builds: shows only the version-independent part of a build entry. Each real
+# entry in the fdroiddata recipe also carries versionName, versionCode and
+# commit; those live ONLY there (see header).
+#
+# `commit:` convention for the fdroiddata entry: pin the IMMUTABLE release SHA
+# (`git rev-parse v<versionName>^{commit}`, full 40 chars), NOT the tag. This
+# matches the proven com.monkopedia.healthdisconnect recipe. A SHA can't be
+# retargeted after submission, so the from-source build is locked to exactly the
+# bytes F-Droid reviewed.
 Builds:
-  - versionName: 1.1.1
-    versionCode: 18
-    # Build from the signed release tag. `v1.1.1` does not exist yet; it is
-    # created when the owner cuts the release. Until then this is a template.
-    #
-    # IMPORTANT — when copying this to fdroiddata, pin `commit:` to the IMMUTABLE
-    # release SHA, NOT the tag:
-    #     git rev-parse v1.1.1^{commit}
-    # and put that full 40-char SHA here. This matches the proven
-    # com.monkopedia.healthdisconnect recipe, whose published Builds entry pins a
-    # full commit SHA rather than a movable tag ref. A SHA can't be retargeted
-    # after submission, so the from-source build is locked to exactly the bytes
-    # F-Droid reviewed.
-    commit: v1.1.1
-    subdir: app
+  - subdir: app
     # Remove the Google-only Gradle config BEFORE F-Droid scans/builds. All
     # Firebase / Google-services build coordinates (the two Gradle plugins, the
     # Crashlytics config, and the firebase-* dependencies) live exclusively in
@@ -226,17 +222,19 @@ MaintainerNotes: |-
     Variant facts (do not regress):
       * Bare build = FOSS (UnifiedPush + ACRA, no Firebase/GMS). `-Pgoogle` is
         the Firebase build and must NOT be used for F-Droid.
-      * Toolchain at v1.1.1: AGP 8.13.2, Kotlin 2.2.21, JDK 21, compileSdk 36,
+      * Toolchain as of v1.1.1 (informational; app/build.gradle.kts is
+        current): AGP 8.13.2, Kotlin 2.2.21, JDK 21, compileSdk 36,
         minSdk 24, targetSdk 36 (raised from 35 in v1.0.11), Gradle 8.14.3.
       * FOSS-only runtime deps: UnifiedPush connector 2.5.0, ACRA 5.13.1.
       * The APK bundles Conscrypt 2.10.0's native libraries from Maven Central
         (Apache-2.0) for post-quantum TLS (#869); APK size grew from about 6 MB
         to 16.7 MB.
 
-    On bump: update versionName/versionCode here and in CurrentVersion(Code)
-    from app/build.gradle.kts, and add a new Builds entry pinned to the new tag.
+    Version fields (Builds versionName/versionCode/commit, CurrentVersion,
+    CurrentVersionCode) are intentionally absent from this template; the
+    fdroiddata recipe is their source of truth (#768). Nothing to update here
+    on a version bump.
 
 AutoUpdateMode: Version
 UpdateCheckMode: Tags ^v[0-9.]+$
-CurrentVersion: 1.1.1
-CurrentVersionCode: 18
+# CurrentVersion / CurrentVersionCode: maintained in the fdroiddata recipe only.

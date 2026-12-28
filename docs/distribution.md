@@ -138,15 +138,16 @@ via `apksigner verify --print-certs`:
 
 ## F-Droid submission status
 
-The fdroiddata metadata recipe is staged at `fdroid/com.rousecontext.yml`. It is
-**draft groundwork** — it has not been submitted to the upstream `fdroiddata`
-repository. Submission is a deliberate, owner-gated manual step, performed after
-on-device testing of the FOSS build. See that file's header for the submission
-checklist.
+The recipe was submitted to `fdroiddata` as `fdroiddata!42096`; that submitted
+recipe is the source of truth, including every version field (`Builds:`
+versionName / versionCode / commit, `CurrentVersion` / `CurrentVersionCode`).
+`fdroid/com.rousecontext.yml` in this repo is a **boilerplate template** only. It
+keeps the version-independent fields and the reasoning behind them, and
+deliberately carries no version values, so it can't be copied over the
+submitted recipe and roll it back (#768). Repoint releases by editing the
+fdroiddata recipe directly.
 
 The reproducible-`Binaries:` + `AllowedAPKSigningKeys:` path the recipe uses is
 **proven in production**: the same maintainer's `com.monkopedia.healthdisconnect`
 is already live on F-Droid (v1.1.1) shipping its upstream signature via exactly
-this path. So the approach below is established, not speculative — what remains
-is cutting the `v1.0.6` release (versionCode 7), which is the first version
-submitted to F-Droid, and opening the fdroiddata merge request.
+this path, so the approach is established, not speculative.
