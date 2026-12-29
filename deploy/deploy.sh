@@ -30,20 +30,27 @@ binary_size=$(du -h "$BINARY" | cut -f1)
 echo "=== Binary size: $binary_size ==="
 
 echo "=== Deploying to $REMOTE ==="
-scp "$BINARY" "$REMOTE":/opt/rouse-relay/rouse-relay.new
-scp deploy/relay.toml.production "$REMOTE":/etc/rouse-relay/relay.toml
+# Everything is staged in /tmp and moved into place under sudo (#995): the
+# ssh user may not be able to write to /opt/rouse-relay or /etc/rouse-relay.
+scp "$BINARY" "$REMOTE":/tmp/rouse-relay.new
+scp deploy/relay.toml.production "$REMOTE":/tmp/relay.toml
 scp deploy/relay.service "$REMOTE":/tmp/relay.service
 scp deploy/provider-blocklist.toml "$REMOTE":/tmp/provider-blocklist.toml
 
 ssh "$REMOTE" bash -s <<'REMOTE_SCRIPT'
 set -euo pipefail
-sudo mv /opt/rouse-relay/rouse-relay.new /opt/rouse-relay/rouse-relay
+sudo mv /tmp/rouse-relay.new /opt/rouse-relay/rouse-relay
 sudo chmod +x /opt/rouse-relay/rouse-relay
+sudo chown relay:relay /opt/rouse-relay/rouse-relay
+sudo install -o root -g relay -m 0644 /tmp/relay.toml /etc/rouse-relay/relay.toml
+rm -f /tmp/relay.toml
 sudo cp /tmp/relay.service /etc/systemd/system/rouse-relay.service
 sudo systemctl daemon-reload
 # Seed an empty provider blocklist (#852) only if none exists: a missing file
 # makes GET /provider-blocklist answer 500. Never overwrite the live list.
-if [ ! -e /etc/rouse-relay/provider-blocklist.toml ]; then
+# Tested under sudo (#995): /etc/rouse-relay is root:relay 0770, so an
+# unprivileged `[ -e ]` cannot see the file and always seeded over it.
+if ! sudo test -e /etc/rouse-relay/provider-blocklist.toml; then
     sudo install -o root -g relay -m 0644 /tmp/provider-blocklist.toml /etc/rouse-relay/provider-blocklist.toml
 fi
 rm -f /tmp/provider-blocklist.toml
