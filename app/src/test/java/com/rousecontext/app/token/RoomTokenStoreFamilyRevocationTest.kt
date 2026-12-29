@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.rousecontext.app.TestApplication
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -159,6 +160,120 @@ class RoomTokenStoreFamilyRevocationTest {
 
         coroutineContext.cancelChildren()
     }
+
+    /**
+     * Issue #765: the test above cannot tell a wide-enough transaction from a
+     * too-narrow one. Its hold sits inside [TokenDao.markRotatedIfUnrotated],
+     * so once the CAS is inside ANY transaction the hold is too, the loser is
+     * queued behind it, and the forcing stops forcing. A transaction around
+     * the CAS alone -- the original bug's shape -- passes it.
+     *
+     * This test holds the winner at the other end of the gap instead: inside
+     * the child [TokenDao.insert], after the CAS has returned and before the
+     * row is written. Where that hold lands relative to the transaction is
+     * exactly the property under test:
+     *
+     * - transaction covers CAS + insert (correct): the hold is inside the
+     *   transaction, the loser cannot reach revocation until the winner
+     *   commits, and revocation then removes the child. Family empty.
+     * - transaction covers the CAS only, or nothing: the hold is outside any
+     *   transaction, the loser revokes the family while the winner waits, and
+     *   the released insert lands a live child in a revoked family.
+     *
+     * The hold is released by a [CompletableDeferred] the loser's revocation
+     * completes. The bound on it is a liveness guard for the correct tree,
+     * where the loser is (by design) unable to complete it while the hold
+     * lasts; no assertion depends on which way the hold ended.
+     */
+    @Test
+    fun `family stays revoked when reuse lands between the CAS and the child insert`() =
+        runBlocking {
+            val realDao = db.tokenDao()
+            val winnerHeldBeforeInsert = CompletableDeferred<Unit>()
+            val familyRevoked = CompletableDeferred<Unit>()
+            val armed = AtomicBoolean(false)
+            val holdTaken = AtomicBoolean(false)
+            val casCalls = AtomicInteger(0)
+            val releasedByRevocation = AtomicBoolean(false)
+
+            val dao = object : TokenDao by realDao {
+                override fun markRotatedIfUnrotated(id: Long, rotatedAt: Long): Int {
+                    // Deliberately NO hold here: see the KDoc above.
+                    val result = realDao.markRotatedIfUnrotated(id, rotatedAt)
+                    casCalls.incrementAndGet()
+                    return result
+                }
+
+                override fun insert(token: TokenEntity): Long {
+                    // Only the child insert of the contended rotation is held;
+                    // the parent's creation during setup passes straight through.
+                    if (armed.get() && holdTaken.compareAndSet(false, true)) {
+                        winnerHeldBeforeInsert.complete(Unit)
+                        val released = runBlocking {
+                            withTimeoutOrNull(WINNER_HOLD_MS) { familyRevoked.await() }
+                        }
+                        releasedByRevocation.set(released != null)
+                    }
+                    return realDao.insert(token)
+                }
+
+                override fun deleteByFamilyId(familyId: String) {
+                    realDao.deleteByFamilyId(familyId)
+                    familyRevoked.complete(Unit)
+                }
+            }
+
+            val store = RoomTokenStore(dao, RoomTransactionRunner(db))
+            val parent = store.createTokenPair("health", "client-gap", "Client")
+            val familyId = requireNotNull(
+                realDao.findByRefreshHash("health", RoomTokenStore.hashToken(parent.refreshToken))
+            ).familyId
+            armed.set(true)
+
+            val winner = async(Dispatchers.IO) { store.refreshToken("health", parent.refreshToken) }
+            val loser = async(Dispatchers.IO) {
+                // Start only once the winner has won the CAS and is parked
+                // in front of its child insert.
+                winnerHeldBeforeInsert.await()
+                store.refreshToken("health", parent.refreshToken)
+            }
+            val winnerPair = winner.await()
+            val loserPair = loser.await()
+
+            val survivors = familyRowCount(familyId)
+            println(
+                "[measured] reuse between CAS and insert: " +
+                    "hold released by revocation=${releasedByRevocation.get()}, " +
+                    "winner minted=${winnerPair != null}, loser minted=${loserPair != null}, " +
+                    "rows left in family=$survivors"
+            )
+
+            // Guards: without these the test could pass by never setting up the race.
+            assertTrue("the winner must have been held before its child insert", holdTaken.get())
+            assertEquals("both callers must have reached the rotation CAS", 2, casCalls.get())
+            assertNull("the second redemption is reuse and must mint nothing", loserPair)
+            assertTrue("the loser must have run family revocation", familyRevoked.isCompleted)
+
+            // The finding.
+            assertEquals(
+                "OAuth 2.1 §4.14: after reuse detection no row of the family may survive",
+                0,
+                survivors
+            )
+            if (winnerPair != null) {
+                val verifier = RoomTokenStore(realDao, RoomTransactionRunner(db))
+                assertFalse(
+                    "a token minted into a revoked family must not validate",
+                    verifier.validateToken("health", winnerPair.accessToken)
+                )
+                assertNull(
+                    "a token minted into a revoked family must not be refreshable",
+                    verifier.refreshToken("health", winnerPair.refreshToken)
+                )
+            }
+
+            coroutineContext.cancelChildren()
+        }
 
     /**
      * Positive control. "Revoke everything, always" satisfies every assertion
