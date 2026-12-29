@@ -204,7 +204,12 @@ jobs:
 
           # Provider blocklist: a missing file makes GET /provider-blocklist
           # answer 500, so seed an empty one. Never replace an existing list.
-          if [ ! -e /etc/rouse-relay/provider-blocklist.toml ]; then
+          # The test runs under sudo (#995): /etc/rouse-relay is root:relay
+          # 0770 and the deploy user is not in the relay group, so a plain
+          # `[ -e ]` cannot see the file and the live list was overwritten
+          # on every deploy. In an `if` condition a failing sudo does not
+          # trip set -e; it falls through to the sudo install, which does.
+          if ! sudo test -e /etc/rouse-relay/provider-blocklist.toml; then
             sudo install -o root -g relay -m 0644 \
               /tmp/rouse-relay.provider-blocklist.toml.new \
               /etc/rouse-relay/provider-blocklist.toml
