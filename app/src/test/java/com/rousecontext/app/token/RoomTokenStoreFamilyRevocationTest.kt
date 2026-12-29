@@ -76,6 +76,13 @@ class RoomTokenStoreFamilyRevocationTest {
      * Holds the CAS winner between winning the rotation and inserting its
      * child, lets the loser run family revocation, then releases the winner.
      * Afterwards the family must contain nothing at all.
+     *
+     * This test and the next one guard the width of the rotation transaction
+     * TOGETHER; neither is sufficient alone, so do not delete either. This
+     * one holds inside the CAS, so it catches a transaction narrowed to the
+     * child insert only (the CAS and its hold are then outside it), but a
+     * transaction around the CAS alone captures its hold and passes it. The
+     * next test covers that CAS-only narrowing (issue #765).
      */
     @Test
     fun `family stays revoked when reuse is detected mid-rotation`() = runBlocking {
@@ -162,11 +169,13 @@ class RoomTokenStoreFamilyRevocationTest {
     }
 
     /**
-     * Issue #765: the test above cannot tell a wide-enough transaction from a
-     * too-narrow one. Its hold sits inside [TokenDao.markRotatedIfUnrotated],
-     * so once the CAS is inside ANY transaction the hold is too, the loser is
-     * queued behind it, and the forcing stops forcing. A transaction around
-     * the CAS alone -- the original bug's shape -- passes it.
+     * Issue #765: the companion to the test above. The two together are the
+     * guard on the width of the rotation transaction; neither is sufficient
+     * alone. The test above holds inside [TokenDao.markRotatedIfUnrotated],
+     * so a transaction around the CAS alone -- the original bug's shape --
+     * captures that hold and passes it; it does catch a transaction narrowed
+     * to the child insert only. This test catches the CAS-only narrowing, and
+     * by the same capture effect passes the insert-only one.
      *
      * This test holds the winner at the other end of the gap instead: inside
      * the child [TokenDao.insert], after the CAS has returned and before the
