@@ -195,7 +195,7 @@ want_nonzero() {
 want_output() {
   local name="$1" needle="$2"
   if [ "$case_failed" -ne 0 ]; then return 0; fi
-  if ! printf '%s\n' "$last_out" | grep -qF -- "$needle"; then
+  if ! grep -qF -- "$needle" <<<"$last_out"; then
     fail "$name -- output never mentioned '$needle'" "$last_out"
     case_failed=1
   fi
@@ -208,7 +208,7 @@ want_attempted() {
   if [ "$case_failed" -ne 0 ]; then return 0; fi
   local secret
   for secret in "$@"; do
-    if ! printf '%s\n' "$last_attempts" | grep -qx -- "$secret"; then
+    if ! grep -qx -- "$secret" <<<"$last_attempts"; then
       fail "$name -- $secret was never handed to gh" \
         "attempted:
 $last_attempts

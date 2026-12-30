@@ -107,7 +107,7 @@ expect() {
     return
   fi
   for must in "$@"; do
-    if ! printf '%s\n' "$out" | grep -qF -- "$must"; then
+    if ! grep -qF -- "$must" <<<"$out"; then
       echo "FAIL: $name -- exited $status but never said '$must'"
       printf '%s\n' "$out" | sed 's/^/    /'
       failures=$((failures + 1))

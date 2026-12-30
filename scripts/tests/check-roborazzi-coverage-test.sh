@@ -95,7 +95,7 @@ expect() {
   fi
   # A red run must say what is wrong, not merely exit nonzero: the whole point
   # of the control is that someone can act on its output.
-  if [ -n "$must_say" ] && ! printf '%s\n' "$out" | grep -qF "$must_say"; then
+  if [ -n "$must_say" ] && ! grep -qF "$must_say" <<<"$out"; then
     echo "FAIL: $name -- exited $status but never said '$must_say'"
     printf '%s\n' "$out" | sed 's/^/    /'
     failures=$((failures + 1))

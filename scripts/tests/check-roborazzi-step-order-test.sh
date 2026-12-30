@@ -77,7 +77,7 @@ expect() {
     failures=$((failures + 1))
     return
   fi
-  if [ -n "$must_say" ] && ! printf '%s\n' "$out" | grep -qF "$must_say"; then
+  if [ -n "$must_say" ] && ! grep -qF "$must_say" <<<"$out"; then
     echo "FAIL: $name -- exited $status but never said '$must_say'"
     printf '%s\n' "$out" | sed 's/^/    /'
     failures=$((failures + 1))
