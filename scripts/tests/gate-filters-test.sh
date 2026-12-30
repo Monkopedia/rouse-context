@@ -147,13 +147,13 @@ misuse() {
   set +e
   out=$(printf '%s\n' "$line" | exempt_path "$arg" 2>/dev/null)
   set -e
-  if ! printf '%s\n' "$out" | grep -q 'not a bare basename'; then
+  if ! grep -q 'not a bare basename' <<<"$out"; then
     echo "FAIL: $name -- no diagnostic on stdout, so the gate would stay green"
     printf '    out: %s\n' "${out:-<nothing>}"
     failures=$((failures + 1))
     return
   fi
-  if ! printf '%s\n' "$out" | grep -qF -- "$line"; then
+  if ! grep -qF -- "$line" <<<"$out"; then
     echo "FAIL: $name -- input was filtered instead of passed through"
     printf '    out: %s\n' "${out:-<nothing>}"
     failures=$((failures + 1))

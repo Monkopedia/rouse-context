@@ -83,7 +83,7 @@ expect() {
     return
   fi
   # A red run must name the offending file and line, not just exit nonzero.
-  if [ "$want" -ne 0 ] && ! printf '%s\n' "$out" | grep -q "$probe:"; then
+  if [ "$want" -ne 0 ] && ! grep -q "$probe:" <<<"$out"; then
     echo "FAIL: $name -- exited $status but did not name $probe"
     printf '%s\n' "$out" | sed 's/^/    /'
     failures=$((failures + 1))
@@ -113,7 +113,7 @@ expect_line() {
     failures=$((failures + 1))
     return
   fi
-  if ! printf '%s\n' "$out" | grep -q "$probe:$want_line:"; then
+  if ! grep -q "$probe:$want_line:" <<<"$out"; then
     echo "FAIL: $name -- expected a finding at $probe:$want_line"
     printf '%s\n' "$out" | sed 's/^/    /'
     failures=$((failures + 1))
@@ -399,7 +399,7 @@ if [ "$vacuity_status" -eq 0 ]; then
   echo "FAIL: a tree with no catch clauses at all must be RED, not clean"
   printf '%s\n' "$vacuity_out" | sed 's/^/    /'
   failures=$((failures + 1))
-elif ! printf '%s\n' "$vacuity_out" | grep -q 'parsed ZERO catch clauses'; then
+elif ! grep -q 'parsed ZERO catch clauses' <<<"$vacuity_out"; then
   echo "FAIL: a tree with no catch clauses went red without saying why"
   printf '%s\n' "$vacuity_out" | sed 's/^/    /'
   failures=$((failures + 1))
@@ -542,7 +542,7 @@ if [ -z "${CANCEL_CATCH_TEST_NESTED:-}" ]; then
       ok=0
       echo "FAIL: $label -- the nested suite exited 0, expected nonzero"
     fi
-    if ! printf '%s\n' "$out" | grep -q '^FAIL: '; then
+    if ! grep -q '^FAIL: ' <<<"$out"; then
       ok=0
       echo "FAIL: $label -- the nested suite printed no FAIL line"
       printf '%s\n' "$out" | tail -20 | sed 's/^/    /'

@@ -376,7 +376,17 @@ control_out=$(
     actionlint -oneline -shellcheck "$shellcheck_cmd" \
       .github/workflows/control.yml 2>&1 || true
 )
-if ! printf '%s\n' "$control_out" | grep -q 'SC2086'; then
+# Read through a here-string, not `printf | grep -q` (#725): under pipefail an
+# early match can SIGPIPE the writer and the pipeline reports failure on a hit.
+# grep's own status is kept so a grep that broke (>=2) is not reported as
+# "integration not live".
+control_rc=0
+grep -q 'SC2086' <<<"$control_out" || control_rc=$?
+if [[ "$control_rc" -gt 1 ]]; then
+  echo "FAIL: could not read the control output (grep exited $control_rc)." >&2
+  exit 1
+fi
+if [[ "$control_rc" -ne 0 ]]; then
   echo "FAIL: actionlint ran but its shellcheck integration is not live." >&2
   echo "      A control workflow containing 'echo \$target' -- an unquoted" >&2
   echo "      expansion, SC2086 -- produced no SC2086 finding. actionlint" >&2

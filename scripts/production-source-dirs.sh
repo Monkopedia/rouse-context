@@ -83,14 +83,14 @@ production=$(printf '%s\n' "$all_source_sets" | grep -viE '/src/[^/]*test[^/]*$'
 [ -n "$production" ] || die "every source set looked like a test source set"
 
 for pattern in "${EXCLUDE[@]}"; do
-  printf '%s\n' "$all_source_sets" | grep -qE "$pattern" \
+  grep -qE "$pattern" <<<"$all_source_sets" \
     || die "stale exclusion: '$pattern' matches no source set. Remove it or fix it."
   production=$(printf '%s\n' "$production" | grep -vE "$pattern" || true)
 done
 [ -n "$production" ] || die "exclusions removed every production source set"
 
 for required in "${REQUIRED[@]}"; do
-  printf '%s\n' "$production" | grep -qxF "$required" \
+  grep -qxF "$required" <<<"$production" \
     || die "required production tree '$required' is missing from the derived list. \
 If it moved, update REQUIRED; if it was excluded, that exclusion is too broad."
 done

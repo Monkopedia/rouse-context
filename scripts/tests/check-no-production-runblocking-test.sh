@@ -60,7 +60,7 @@ expect() {
     return
   fi
   # A red run must name the offending file and line, not just exit nonzero.
-  if [ "$want" -ne 0 ] && ! printf '%s\n' "$out" | grep -q "$probe:"; then
+  if [ "$want" -ne 0 ] && ! grep -q "$probe:" <<<"$out"; then
     echo "FAIL: $name -- exited $status but did not name $probe"
     printf '%s\n' "$out" | sed 's/^/    /'
     failures=$((failures + 1))
