@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.koin.core.context.startKoin
@@ -97,12 +98,16 @@ class IntegrationEnabledCopyUrlTest {
         composeRule.onNodeWithText(URL).assertExists()
     }
 
-    private fun clipboardText(): String? = application
+    private fun primaryClip() = application
         .getSystemService(ClipboardManager::class.java)
         .primaryClip
-        ?.getItemAt(0)
-        ?.text
-        ?.toString()
+
+    private fun clipboardText(): String? = primaryClip()?.getItemAt(0)?.text?.toString()
+
+    // The URL embeds the per-integration secret, so it must stay out of the
+    // Android 13+ clipboard preview.
+    private fun clipIsSensitive(): Boolean =
+        primaryClip()?.description?.extras?.getBoolean(IS_SENSITIVE_KEY) == true
 
     @Test
     @Config(sdk = [33])
@@ -113,11 +118,12 @@ class IntegrationEnabledCopyUrlTest {
         composeRule.waitForIdle()
 
         assertEquals(URL, clipboardText())
+        assertTrue(clipIsSensitive())
         assertNull(ShadowToast.getLatestToast())
     }
 
     @Test
-    @Config(sdk = [32])
+    @Config(sdk = [28])
     fun `copy button puts the URL on the clipboard and shows a toast below API 33`() {
         start()
 
@@ -125,12 +131,14 @@ class IntegrationEnabledCopyUrlTest {
         composeRule.waitForIdle()
 
         assertEquals(URL, clipboardText())
+        assertTrue(clipIsSensitive())
         assertEquals("URL copied", ShadowToast.getTextOfLatestToast())
         assertEquals(Toast.LENGTH_SHORT, ShadowToast.getLatestToast().duration)
     }
 
     private companion object {
         const val INTEGRATION_ID = "health"
+        const val IS_SENSITIVE_KEY = "android.content.extra.IS_SENSITIVE"
         const val URL = "https://brave-health.abc123.rousecontext.com/mcp"
     }
 }

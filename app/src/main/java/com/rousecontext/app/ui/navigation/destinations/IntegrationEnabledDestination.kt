@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
+import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -136,13 +137,23 @@ private fun rememberUrlLookupState(
     }
 }
 
+private const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
+
 /**
  * #1000: puts the MCP URL on the system clipboard. Android 13+ shows its own
- * copy confirmation, so the app's Toast is only shown below API 33.
+ * copy confirmation, so the app's Toast is only shown below API 33. The clip is
+ * marked sensitive because the URL carries the integration secret.
  */
 private fun copyUrlToClipboard(context: Context, url: String) {
     val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
-    clipboard.setPrimaryClip(ClipData.newPlainText("MCP URL", url))
+    val clip = ClipData.newPlainText("MCP URL", url)
+    // The URL embeds the per-integration secret: keep it out of the
+    // Android 13+ clipboard preview. Literal key because
+    // ClipDescription.EXTRA_IS_SENSITIVE is API 33; older versions ignore it.
+    clip.description.extras = PersistableBundle().apply {
+        putBoolean(EXTRA_IS_SENSITIVE, true)
+    }
+    clipboard.setPrimaryClip(clip)
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
         Toast.makeText(
             context,
