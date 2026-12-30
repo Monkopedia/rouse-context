@@ -328,6 +328,7 @@
     <string name="screen_integration_enabled_heading">%1$s is set up</string>
     <string name="screen_integration_enabled_add_url">Add this URL to your AI client:</string>
     <string name="screen_integration_enabled_copy_url_content_description">Copy URL</string>
+    <string name="screen_integration_enabled_url_copied">URL copied</string>
     <string name="screen_integration_enabled_approval_hint">The first time your AI client connects, you\'ll be asked to approve it with a code.</string>
     <string name="screen_integration_enabled_waiting">Waiting for AI client...</string>
     <string name="screen_integration_enabled_finish_later">Finish Later</string>

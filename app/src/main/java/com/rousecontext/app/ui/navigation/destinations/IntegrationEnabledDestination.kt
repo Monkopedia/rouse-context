@@ -1,5 +1,10 @@
 package com.rousecontext.app.ui.navigation.destinations
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
+import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -8,6 +13,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.navigation.NavController
 import androidx.navigation.NavGraphBuilder
@@ -89,13 +95,16 @@ fun NavGraphBuilder.integrationEnabledDestination(navController: NavController) 
             navController.navigate(Routes.AUTH_APPROVAL)
         }
 
+        val context = LocalContext.current
+        val readyUrl = (urlState as? IntegrationEnabledUrlState.Ready)?.url
         IntegrationEnabledContent(
             state = IntegrationEnabledState(
                 integrationName = integrationName,
-                url = (urlState as? IntegrationEnabledUrlState.Ready)?.url ?: "",
+                url = readyUrl ?: "",
                 urlState = urlState
             ),
             onCancel = finishToManage,
+            onCopyUrl = { readyUrl?.let { copyUrlToClipboard(context, it) } },
             onRetryUrl = { retryCount++ }
         )
     }
@@ -124,5 +133,21 @@ private fun rememberUrlLookupState(
         IntegrationEnabledUrlState.Ready(resolved)
     } else {
         IntegrationEnabledUrlState.Unavailable
+    }
+}
+
+/**
+ * #1000: puts the MCP URL on the system clipboard. Android 13+ shows its own
+ * copy confirmation, so the app's Toast is only shown below API 33.
+ */
+private fun copyUrlToClipboard(context: Context, url: String) {
+    val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
+    clipboard.setPrimaryClip(ClipData.newPlainText("MCP URL", url))
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        Toast.makeText(
+            context,
+            context.getString(R.string.screen_integration_enabled_url_copied),
+            Toast.LENGTH_SHORT
+        ).show()
     }
 }
