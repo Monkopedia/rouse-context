@@ -11,9 +11,10 @@
 # indistinguishable from a file that declares nothing. That red case is known,
 # so it is pinned here rather than described in a comment (Part 3).
 #
-# The gate reads a hardcoded RELATIVE path (`app/src/main/...`), so every case
-# runs it with the working directory inside a throwaway tree built here. No
-# probe files are ever planted in the real repo.
+# The gate resolves the repo root from its own location (#758), overridable
+# with ZOMBIE_SCREENS_ROOT. Every case points that override at a throwaway tree
+# built here -- and also runs from inside it -- so no probe files are ever
+# planted in the real repo. Part 5a covers the default, override-free path.
 
 set -euo pipefail
 
@@ -106,7 +107,7 @@ prod_file() {
 run() {
   local want=$1 label=$2 which=${3:-$gate}
   set +e
-  ( cd "$tree" && bash "$which" ) > "$out_file" 2>&1
+  ( cd "$tree" && ZOMBIE_SCREENS_ROOT=$tree bash "$which" ) > "$out_file" 2>&1
   run_status=$?
   set -e
   if [ "$run_status" -ne "$want" ]; then
@@ -314,7 +315,7 @@ chmod +x "$sandbox/brokenbin/awk"
 run_with_broken_awk() {
   local want=$1 label=$2 which=${3:-$gate}
   set +e
-  ( cd "$tree" && PATH="$sandbox/brokenbin:$PATH" bash "$which" ) > "$out_file" 2>&1
+  ( cd "$tree" && ZOMBIE_SCREENS_ROOT=$tree PATH="$sandbox/brokenbin:$PATH" bash "$which" ) > "$out_file" 2>&1
   run_status=$?
   set -e
   if [ "$run_status" -ne "$want" ]; then
@@ -396,15 +397,51 @@ fi
 # it should be a decision with a failing test in front of it.
 # ===========================================================================
 
-# 5a. GREEN BY ABSENCE -- tracked as #758. With no screens directory the glob
-# does not expand, the loop body never runs, and the gate prints OK and exits
-# 0. It is latent only because android-ci.yml happens to invoke it from the
-# repo root. When #758 lands, this assertion flips to `run 1` plus a message
-# check; it is here so the hole is measured rather than assumed absent.
+# 5a. GREEN BY ABSENCE (#758). A gate that finds nothing to check has not
+# checked anything. Before #758, a missing screens directory (or one with no
+# .kt files) left the glob unexpanded, the loop never ran, and the gate printed
+# "OK: no zombie screens" and exited 0. It was latent only because
+# android-ci.yml happens to invoke it from the repo root. Both shapes must now
+# fail, by name.
 rm -rf "$tree"
 mkdir -p "$tree"
-run 0 'residue (#758): a missing screens directory reports OK'
-must_say 'residue (#758): a missing screens directory reports OK' 'OK: no zombie screens'
+run 1 'a missing screens directory fails (#758)'
+must_say 'a missing screens directory fails (#758)' \
+  'screens directory not found' "$screens"
+must_not_say 'a missing screens directory fails (#758)' 'OK: no zombie screens'
+
+# Present but empty of Kotlin. A stray non-.kt file is planted so the case
+# measures "no .kt files", not merely "empty directory".
+rm -rf "$tree"
+mkdir -p "$tree/$screens" "$tree/$prod"
+printf '%s\n' 'not kotlin' > "$tree/$screens/README.md"
+run 1 'a screens directory with no .kt files fails (#758)'
+must_say 'a screens directory with no .kt files fails (#758)' \
+  'no .kt files' "$screens"
+must_not_say 'a screens directory with no .kt files fails (#758)' 'OK: no zombie screens'
+
+# The root comes from the gate's OWN location, not the caller's cwd. A copy of
+# the gate is placed at the tree's scripts/ and run from OUTSIDE the tree with
+# no override: it must still scan the tree and catch the zombie. Pre-#758 this
+# scanned the cwd, found no directory, and reported OK.
+reset_tree
+screen GhostScreen.kt "$zombie_kt"
+mkdir -p "$tree/scripts"
+cp "$gate" "$tree/scripts/check-zombie-screens.sh"
+set +e
+( cd "$sandbox" && env -u ZOMBIE_SCREENS_ROOT bash "$tree/scripts/check-zombie-screens.sh" ) \
+  > "$out_file" 2>&1
+run_status=$?
+set -e
+if [ "$run_status" -ne 1 ]; then
+  run_ok=0
+  fail_case "the gate resolves the root from its own location, not cwd (#758) -- expected exit 1, got $run_status"
+else
+  run_ok=1
+  echo "ok: the gate resolves the root from its own location, not cwd (#758) (exit 1)"
+  must_say 'the gate resolves the root from its own location (#758)' \
+    "$screens/GhostScreen.kt"
+fi
 
 # 5b. The check is per FILE, not per function: one referenced composable
 # vouches for every other public composable in the same file. Coarse by

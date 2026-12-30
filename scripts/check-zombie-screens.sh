@@ -9,8 +9,33 @@
 
 set -euo pipefail
 
+# Resolve the repo root from this script's own location (#758), not the
+# caller's cwd: a relative path read from the wrong directory found nothing,
+# and nothing to check used to read as a pass. ZOMBIE_SCREENS_ROOT overrides it
+# so the self-test can point the gate at a throwaway tree. Everything below
+# stays relative to the root, so reported paths read the same as before.
+ROOT="${ZOMBIE_SCREENS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+cd "$ROOT"
+
 SCREENS_DIR="app/src/main/java/com/rousecontext/app/ui/screens"
 PROD_ROOT="app/src/main"
+
+# Green by absence is not green (#758). A missing directory, or one with no
+# Kotlin in it, means the gate scanned nothing -- fail and say so rather than
+# print OK.
+if [[ ! -d "$SCREENS_DIR" ]]; then
+  echo "ERROR: screens directory not found: $SCREENS_DIR (root: $ROOT)" >&2
+  echo "       Nothing was scanned, so this is a failure and not a pass." >&2
+  exit 1
+fi
+shopt -s nullglob
+screen_files=("$SCREENS_DIR"/*.kt)
+shopt -u nullglob
+if (( ${#screen_files[@]} == 0 )); then
+  echo "ERROR: no .kt files in screens directory: $SCREENS_DIR (root: $ROOT)" >&2
+  echo "       Nothing was scanned, so this is a failure and not a pass." >&2
+  exit 1
+fi
 # Dead `EXIT` accumulator removed (#592): the script has always exited on the
 # ZOMBIES array below, so it was assigned and never read -- shellcheck SC2034.
 ZOMBIES=()
@@ -27,7 +52,7 @@ is_exempt() {
   return 1
 }
 
-for file in "$SCREENS_DIR"/*.kt; do
+for file in "${screen_files[@]}"; do
   [[ -f "$file" ]] || continue
   base="$(basename "$file")"
   # SC2310 (`set -e` is off inside a function invoked in a condition) is
@@ -81,7 +106,19 @@ for file in "$SCREENS_DIR"/*.kt; do
   found=no
   for func in "${funcs[@]}"; do
     # grep in production code, exclude the file itself
-    if grep -rlE "\\b${func}\\b" --include='*.kt' "$PROD_ROOT" | grep -qv "^${file}$"; then
+    # Captured, then matched on a here-string -- not `grep -rl | grep -qv`
+    # (#725, SC2337): `-q` exits on the first match, the writer can die of
+    # SIGPIPE, and pipefail reports that as "no reference". grep -rl exits 1
+    # for "no file matched"; anything above 1 means it could not search.
+    refs_status=0
+    refs=$(grep -rlE "\\b${func}\\b" --include='*.kt' "$PROD_ROOT") || refs_status=$?
+    if (( refs_status > 1 )); then
+      echo "ERROR: reference search for $func failed (grep exited $refs_status)." >&2
+      exit 1
+    fi
+    # Non-empty guard first: `<<<""` feeds one empty line, which -v would
+    # count as a non-self reference.
+    if [[ -n "$refs" ]] && grep -qvxF -e "$file" <<<"$refs"; then
       found=yes
       break
     fi
