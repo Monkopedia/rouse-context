@@ -77,8 +77,13 @@ gradle_home=${VERIFICATION_GRADLE_HOME:-$HOME/.cache/rouse-verification-gradle-h
 marker=.rouse-verification-gradle-home
 # This directory gets rm -rf'd. Refuse a non-empty one this script didn't create
 # (say, VERIFICATION_GRADLE_HOME=~/.gradle).
-if [[ -d "$gradle_home" && ! -e "$gradle_home/$marker" ]] \
-  && [[ -n "$(ls -A "$gradle_home")" ]]; then
+if [[ -d "$gradle_home" && ! -e "$gradle_home/$marker" ]]; then
+  # A failed ls counts as non-empty, so the script still refuses.
+  contents=$(ls -A "$gradle_home") || contents=x
+else
+  contents=
+fi
+if [[ -n "$contents" ]]; then
   echo "ERROR: $gradle_home is not empty and was not created by this script; refusing to wipe it." >&2
   exit 1
 fi
@@ -101,11 +106,15 @@ mkdir -p "$gradle_home"
 touch "$gradle_home/$marker"
 if [[ -n "${VERIFICATION_MAVEN_CENTRAL_MIRROR:-}" ]]; then
   mkdir -p "$gradle_home/init.d"
-  cat > "$gradle_home/init.d/central-mirror.gradle" <<GRADLE
+  # Read from the environment inside Gradle rather than pasted into the Groovy
+  # source, so no value can break (or inject into) the init script.
+  export VERIFICATION_MAVEN_CENTRAL_MIRROR
+  cat > "$gradle_home/init.d/central-mirror.gradle" <<'GRADLE'
+def mirror = System.getenv('VERIFICATION_MAVEN_CENTRAL_MIRROR')
 settingsEvaluated { s ->
     [s.pluginManagement.repositories, s.dependencyResolutionManagement.repositories].each { repos ->
         repos.withType(MavenArtifactRepository).configureEach { r ->
-            if (r.url.toString().contains('repo.maven.apache.org')) r.url = uri('$VERIFICATION_MAVEN_CENTRAL_MIRROR')
+            if (r.url.toString().contains('repo.maven.apache.org')) r.url = uri(mirror)
         }
     }
 }
