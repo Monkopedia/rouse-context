@@ -134,6 +134,41 @@ Golden locations: `app/screenshots/` (the browsable gallery),
 `fastlane/metadata/android/en-US/images/phoneScreenshots/` (the F-Droid store
 listing, written by `ListingScreenshotTest`), `notifications/screenshots/`.
 
+## Dependency verification (bumping a dependency)
+
+The Gradle build verifies every downloaded artifact (#870):
+`gradle/verification-metadata.xml` pins a sha256 checksum per artifact and,
+where the artifact is signed, the PGP key that signed it.
+`gradle/verification-keyring.keys` holds those public keys, and key servers are
+disabled, so CI never needs keyserver access. An artifact that isn't in the
+metadata, or whose checksum or signature doesn't match, fails the build with
+`Dependency verification failed`.
+
+So **any** dependency change needs a refresh in the same commit. That covers a
+version bump in `gradle/libs.versions.toml`, a new library or plugin, an
+AGP/Kotlin upgrade, and a Gradle wrapper bump.
+
+```bash
+JAVA_HOME=/usr/lib/jvm/java-21-openjdk scripts/refresh-verification-metadata.sh
+git diff gradle/    # review before committing
+```
+
+The script regenerates both files from scratch in a throwaway Gradle user home,
+so checksums come from the repositories rather than your local cache, and stale
+entries are dropped. It resolves every configuration in every project and runs
+the CI task sets for both distributions (bare and `-Pgoogle`), so it covers
+artifacts that only one CI job pulls in. In the diff, new components should
+match what you bumped. A changed checksum or key for a version that did **not**
+change is a supply-chain red flag. Stop and investigate it; don't commit it.
+
+Hand edits are fine for small fixes. For example, if one CI job fails on a
+single missing artifact, add its `<component>` entry. Re-running the script is
+the default.
+
+Robolectric's `android-all` jars are fetched outside Gradle at test time, so
+they are not covered. Neither is the Rust relay (cargo has its own
+`Cargo.lock` checksums).
+
 ## Relay (Rust)
 
 ```bash
