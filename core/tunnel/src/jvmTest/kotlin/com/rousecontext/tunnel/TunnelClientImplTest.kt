@@ -14,11 +14,15 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Tests for [TunnelClientImpl] state transitions and session management.
@@ -276,6 +280,69 @@ class TunnelClientImplTest {
 
             client.disconnect()
             coroutineContext.cancelChildren()
+        } finally {
+            server.stop(0, 0)
+        }
+    }
+
+    /**
+     * Issue #621: the control frames were built as string templates, so a `"`
+     * or `\` in an interpolated value produced malformed (or injected) JSON.
+     * The push endpoint is a URL handed to us by a third-party UnifiedPush
+     * distributor app, so its contents are not ours to trust.
+     */
+    @Test
+    fun `sendPushEndpoint escapes quotes and backslashes in the endpoint`() = runBlocking {
+        val kind = "unified\"push\\"
+        val value = "https://up.example/push?x=\"},\"type\":\"evil\\"
+        val frame = captureControlFrame { it.sendPushEndpoint(kind, value) }
+
+        val obj = Json.parseToJsonElement(frame).jsonObject
+        assertEquals(setOf("type", "kind", "value"), obj.keys)
+        assertEquals("push_endpoint", obj["type"]!!.jsonPrimitive.content)
+        assertEquals(kind, obj["kind"]!!.jsonPrimitive.content)
+        assertEquals(value, obj["value"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `sendFcmToken escapes quotes and backslashes in the token`() = runBlocking {
+        val token = "tok\"en\\\",\"type\":\"evil"
+        val frame = captureControlFrame { it.sendFcmToken(token) }
+
+        val obj = Json.parseToJsonElement(frame).jsonObject
+        assertEquals(setOf("type", "token"), obj.keys)
+        assertEquals("fcm_token", obj["type"]!!.jsonPrimitive.content)
+        assertEquals(token, obj["token"]!!.jsonPrimitive.content)
+    }
+
+    /** Connects a client to a throwaway relay, runs [send], returns the first text frame. */
+    private suspend fun CoroutineScope.captureControlFrame(
+        send: suspend (TunnelClientImpl) -> Unit
+    ): String {
+        val port = findFreePort()
+        val textReceived = CompletableDeferred<String>()
+        val server =
+            embeddedServer(CIO, port = port) {
+                install(ServerWebSockets)
+                routing {
+                    webSocket("/tunnel") {
+                        for (frame in incoming) {
+                            if (frame is Frame.Text) {
+                                textReceived.complete(frame.readText())
+                            }
+                        }
+                    }
+                }
+            }
+        server.start(wait = false)
+        try {
+            val client = TunnelClientImpl(this, KtorWebSocketFactory(this))
+            client.connect("ws://localhost:$port/tunnel")
+            send(client)
+            val received = withTimeout(5000) { textReceived.await() }
+            client.disconnect()
+            coroutineContext.cancelChildren()
+            return received
         } finally {
             server.stop(0, 0)
         }
