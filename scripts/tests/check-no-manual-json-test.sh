@@ -26,32 +26,45 @@ trap 'rm -rf "$sandbox"' EXIT
 
 failures=0
 
-# The gate greps `*/src/main/*.kt` over TRACKED files, so the sandbox needs a git
-# repo with the probes staged — an untracked probe is invisible to `git grep`.
+# The gate greps TRACKED files, so the sandbox needs a git repo with the probes
+# staged — an untracked probe is invisible to `git grep`.
+#
+# Since #621 the scanned trees come from scripts/production-source-dirs.sh, so
+# the sandbox is shaped like the real repo as far as that script cares: every
+# REQUIRED tree present, and one file matching each EXCLUDE pattern so the
+# stale-exclusion preflight passes (same layout as the runBlocking harness).
 setup_sandbox() {
   cd "$sandbox"
   git init -q .
   git config user.email t@example.com
   git config user.name test
-  mkdir -p scripts/lib app/src/main
+  mkdir -p scripts/lib app/src/main app/src/debug integrations/src/main \
+    core/mcp/src/jvmMain relay/src/tls
   # The gate resolves scripts/lib/gate-filters.sh relative to its own location
   # (#597), so the sandbox mirrors that layout. Copied, not symlinked, so the
   # test still runs the REAL library rather than reaching back into the source
   # tree by accident.
-  cp "$repo_root/$gate" scripts/
+  cp "$repo_root/$gate" "$repo_root/scripts/production-source-dirs.sh" scripts/
   cp "$repo_root/scripts/lib/gate-filters.sh" scripts/lib/
   echo 'package p' > app/src/main/Main.kt
+  echo 'package p' > app/src/debug/Debug.kt
+  echo 'package p' > integrations/src/main/Main.kt
+  echo 'package p' > core/mcp/src/jvmMain/Main.kt
+  echo '// rust' > relay/src/tls/mod.rs
   git add -A
 }
 
-# expect <exit-status> <name> <probe-path> <probe-file-content>
+# expect <exit-status> <name> <probe-path> <probe-file-content> [cwd]
+#
+# [cwd] is a sandbox-relative directory to invoke the gate from (default: the
+# sandbox root). The gate is then called by its absolute path.
 expect() {
-  local want=$1 name=$2 probe=$3 content=$4 out status
+  local want=$1 name=$2 probe=$3 content=$4 cwd=${5:-.} out status
   mkdir -p "$sandbox/$(dirname "$probe")"
   printf '%s\n' "$content" > "$sandbox/$probe"
   (cd "$sandbox" && git add -A)
   set +e
-  out=$(cd "$sandbox" && bash "$gate" 2>&1)
+  out=$(cd "$sandbox/$cwd" && bash "$sandbox/$gate" 2>&1)
   status=$?
   set -e
   rm -f "$sandbox/$probe"
@@ -115,6 +128,40 @@ expect 1 'MyAuditDetailScreen.kt is not covered by the allowlist' \
 expect 0 'allow-manual-json marker line is skipped' \
   app/src/main/Probe.kt \
   'val body = """{"id": "$id"}""" // allow-manual-json: preview fixture'
+
+# #621: the gate hard-coded `*/src/main/*.kt` and so never read a KMP `jvmMain`
+# tree or an app flavor source set; it stayed green over two live violations in
+# core/tunnel/src/jvmMain. Every probe above sits in app/src/main, which is
+# exactly the half the old gate did cover, so they could not see this. These
+# probe the other half.
+expect 1 'violation in a KMP jvmMain source set is caught' \
+  core/tunnel/src/jvmMain/kotlin/p/Probe.kt \
+  'val json = """{"type":"push_endpoint","value":"$value"}"""'
+
+expect 1 'violation in the foss flavor source set is caught' \
+  app/src/foss/java/p/Probe.kt \
+  'val json = """{"id": "$id"}"""'
+
+expect 1 'violation in the release build-type source set is caught' \
+  app/src/release/java/p/Probe.kt \
+  'val json = """{"id": "$id"}"""'
+
+# git grep pathspecs are CWD-relative: invoked from a subdirectory, the gate must
+# still scan the whole tree, not just what is beneath that directory.
+expect 1 'violation outside the cwd is caught when invoked from a subdirectory' \
+  core/mcp/src/jvmMain/Probe.kt \
+  'val json = """{"id": "$id"}"""' \
+  app/src/main
+
+# Scope runs both ways: test source sets and the excluded debug harness are not
+# production code (scripts/production-source-dirs.sh).
+expect 0 'test source set is not scanned' \
+  core/tunnel/src/jvmTest/kotlin/p/ProbeTest.kt \
+  'val json = """{"id": "$id"}"""'
+
+expect 0 'excluded debug source set is not scanned' \
+  app/src/debug/java/p/Probe.kt \
+  'val json = """{"id": "$id"}"""'
 
 # Nothing planted at all.
 expect 0 'clean source set passes' \

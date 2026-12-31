@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /**
  * Real implementation of [TunnelClient] that connects to the relay over WebSocket
@@ -456,14 +458,25 @@ class TunnelClientImpl(
 
     override suspend fun sendFcmToken(token: String) {
         val handle = wsHandle ?: return
-        val json = """{"type":"fcm_token","token":"$token"}"""
-        handle.sendText(json)
+        // Serialized, never templated (#417, #621): a `"` or `\` in the value
+        // must not be able to break or inject into the frame.
+        val json = buildJsonObject {
+            put("type", "fcm_token")
+            put("token", token)
+        }
+        handle.sendText(json.toString())
     }
 
     override suspend fun sendPushEndpoint(kind: String, value: String) {
         val handle = wsHandle ?: return
-        val json = """{"type":"push_endpoint","kind":"$kind","value":"$value"}"""
-        handle.sendText(json)
+        // [value] is a URL supplied by a third-party UnifiedPush distributor
+        // app, so it is untrusted input: serialized, never templated (#621).
+        val json = buildJsonObject {
+            put("type", "push_endpoint")
+            put("kind", kind)
+            put("value", value)
+        }
+        handle.sendText(json.toString())
     }
 
     override suspend fun disconnect() {

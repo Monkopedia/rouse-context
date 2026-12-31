@@ -26,6 +26,41 @@ gate_lib_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=scripts/lib/gate-filters.sh
 source "$gate_lib_dir/lib/gate-filters.sh"
 
+# Repo root first: `git grep` pathspecs are CWD-relative, so invoking the gate
+# from a subdirectory would otherwise scan strictly less (#621). Assigned, then
+# cd'd, for the reason recorded in check-no-production-runblocking.sh.
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+# The scanned trees come from scripts/production-source-dirs.sh, shared with the
+# runBlocking and sensitive-logging gates. This gate used to hard-code
+# `*/src/main/*.kt`, which missed every KMP `jvmMain` tree and every app flavor
+# source set, and stayed green over two live violations in
+# core/tunnel/src/jvmMain (#621). Do not hard-code a path list here.
+#
+# Via a variable, not `mapfile < <(...)`: process substitution drops the exit
+# status, so a failing preflight would leave DIRS empty and the gate would pass
+# having scanned nothing (#547).
+dirs=$(bash scripts/production-source-dirs.sh)
+mapfile -t DIRS <<<"$dirs"
+[ "${#DIRS[@]}" -gt 0 ] || { echo "ERROR: no production source dirs to scan" >&2; exit 1; }
+pathspecs=()
+for dir in "${DIRS[@]}"; do
+    pathspecs+=("$dir/*.kt")
+done
+
+# git grep over TRACKED files. Exit 1 is "no matches" (the good case); anything
+# above that means the tree was not scanned and must be a red build.
+set +e
+raw=$(git grep -nE '"""\{' -- "${pathspecs[@]}")
+status=$?
+set -e
+if [ "$status" -gt 1 ]; then
+    echo "ERROR: git grep failed with status $status (see stderr above)." >&2
+    echo "The gate did not scan the tree; treat this as a failure, not a pass." >&2
+    exit 1
+fi
+
 # git grep -n emits `path:line:content`. The AuditDetailScreen.kt allowlist is a
 # PATH filter, so it goes through `exempt_path`, which anchors it to the path
 # field and requires the basename to match exactly. scripts/lib/gate-filters.sh
@@ -41,7 +76,7 @@ source "$gate_lib_dir/lib/gate-filters.sh"
 # but the `||` form puts a function in a condition and turns set -e off inside it
 # (SC2310).
 set +e
-hits=$(git grep -nE '"""\{' -- '*/src/main/*.kt' \
+hits=$(printf '%s\n' "$raw" \
     | grep -v -E '//\s*allow-manual-json' \
     | exempt_path AuditDetailScreen.kt)
 set -e
