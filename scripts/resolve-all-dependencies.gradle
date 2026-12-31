@@ -1,0 +1,17 @@
+// Resolves every resolvable configuration (and buildscript classpath) in every
+// project, so --write-verification-metadata sees artifacts that only some
+// tasks (tests, kover, detekt, lint) would otherwise pull in.
+allprojects { p ->
+    p.tasks.register("resolveAllDependencies") {
+        doLast {
+            def confs = (p.configurations + p.buildscript.configurations).findAll { it.canBeResolved }
+            confs.each { c ->
+                try {
+                    c.incoming.artifactView { lenient = true }.files.files
+                } catch (Exception e) {
+                    logger.warn("resolveAll: ${p.path}:${c.name} failed: ${e.message?.readLines()?.first()}")
+                }
+            }
+        }
+    }
+}

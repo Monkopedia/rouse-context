@@ -134,6 +134,58 @@ Golden locations: `app/screenshots/` (the browsable gallery),
 `fastlane/metadata/android/en-US/images/phoneScreenshots/` (the F-Droid store
 listing, written by `ListingScreenshotTest`), `notifications/screenshots/`.
 
+## Dependency verification (bumping a dependency)
+
+The Gradle build verifies every downloaded artifact (#870) against
+`gradle/verification-metadata.xml`. Each artifact's jar/aar, POM and `.module`
+file is pinned by sha256 under `<components>`. Anything not listed, and any file
+whose checksum doesn't match, fails the build with `Dependency verification
+failed`. A new version of an existing library is a new artifact, so it fails
+until the metadata is refreshed. The only exemptions are `-sources.jar` and
+`-javadoc.jar` (IDE downloads, never on a build classpath).
+
+PGP signatures are **not** checked. Gradle's generator fetches signing keys from
+public keyservers, and those serve different keys from run to run. That made a
+refresh on unchanged versions produce thousands of lines of key churn (#1003),
+so the build pins checksums only. A pin is trust-on-first-use: it proves the
+bytes haven't changed since the refresh that recorded them, not who published
+them.
+
+Refresh in the same commit after **any** dependency change: a version bump in
+`gradle/libs.versions.toml`, a new library or plugin, an AGP/Kotlin upgrade, or
+a Gradle wrapper bump.
+
+```bash
+JAVA_HOME=/usr/lib/jvm/java-21-openjdk scripts/refresh-verification-metadata.sh
+git diff gradle/    # review before committing
+```
+
+The script resolves every configuration in every project and runs the CI task
+sets for both distributions (bare and `-Pgoogle`), so it covers artifacts that
+only one CI job pulls in. It regenerates `<components>` from scratch, which drops
+versions no longer used, and keeps the committed `<configuration>` block.
+Downloads go into a fresh, empty Gradle user home, so checksums come from the
+repositories rather than your local cache. It must be empty: with a warm cache,
+Gradle records fewer metadata files, and a cold CI cache then fails on the
+missing ones. The default location is `~/.cache/rouse-verification-gradle-home`
+(override with `VERIFICATION_GRADLE_HOME`). It needs several GB and is wiped
+before and after the run. If Maven Central keeps answering 429, set
+`VERIFICATION_MAVEN_CENTRAL_MIRROR=https://maven-central.storage-download.googleapis.com/maven2/`.
+If the script fails partway, it restores the metadata file.
+
+On an unchanged tree the refresh is a no-op. In a bump's diff, added and removed
+components should match what you bumped. A changed sha256 for a version that
+did **not** change is a supply-chain red flag. Stop and investigate it; don't
+commit it.
+
+Hand edits are fine for small fixes. For example, if one CI job fails on a
+single missing artifact, add its `<component>` entry. Re-running the script is
+the default.
+
+Robolectric's `android-all` jars are fetched outside Gradle at test time, so
+they are not covered. Neither is the Rust relay (cargo has its own
+`Cargo.lock` checksums).
+
 ## Relay (Rust)
 
 ```bash
