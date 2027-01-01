@@ -17,6 +17,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -832,27 +833,33 @@ class TunnelClientImplTest {
     }
 
     @Test
-    fun `connection failure emits error on SharedFlow`() = runBlocking {
+    fun `connection failure is thrown to the caller, not emitted on errors`() = runBlocking {
         val client = TunnelClientImpl(this, KtorWebSocketFactory(this))
 
-        val errorReceived = CompletableDeferred<TunnelError>()
+        val emitted = mutableListOf<TunnelError>()
+        val subscribed = CompletableDeferred<Unit>()
         val errorJob =
             launch {
-                client.errors.collect { error ->
-                    errorReceived.complete(error)
-                }
+                client.errors
+                    .onSubscription { subscribed.complete(Unit) }
+                    .collect { emitted += it }
             }
+        subscribed.await()
 
         // Connect to a port that nothing is listening on
         val result = runCatching { client.connect("ws://localhost:19999/nonexistent") }
-        assertTrue(result.isFailure)
-
-        val error =
-            withTimeout(5000) {
-                errorReceived.await()
-            }
-        assertTrue(error is TunnelError.ConnectionFailed)
+        val thrown = result.exceptionOrNull()
+        assertTrue(
+            thrown is TunnelError.ConnectionFailed,
+            "connect must throw ConnectionFailed, got $thrown"
+        )
         assertEquals(TunnelState.DISCONNECTED, client.state.value)
+
+        // The transport also reports the failure through onFailure, which
+        // launches handleDisconnect. Give it time to run before asserting
+        // that it published nothing (#648).
+        delay(500)
+        assertTrue(emitted.isEmpty(), "connect failures are thrown, not emitted: $emitted")
 
         errorJob.cancel()
         coroutineContext.cancelChildren()
