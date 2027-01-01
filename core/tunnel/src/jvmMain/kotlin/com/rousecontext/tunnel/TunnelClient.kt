@@ -15,7 +15,14 @@ interface TunnelClient {
     /** Current connection state. */
     val state: StateFlow<TunnelState>
 
-    /** Error events (non-fatal errors that don't necessarily disconnect). */
+    /**
+     * The cause of each teardown that happens after [connect] has succeeded:
+     * the relay closing the WebSocket, a transport failure, a wedged or
+     * failing inbound frame handler, or exhausted keepalive Pings. Every
+     * emission coincides with the client moving to [TunnelState.DISCONNECTED].
+     *
+     * Connect failures are thrown from [connect], not emitted here.
+     */
     val errors: SharedFlow<TunnelError>
 
     /** Connect to the relay server at the given URL. */

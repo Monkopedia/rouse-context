@@ -199,13 +199,10 @@ class TunnelClientImpl(
             throw e
         } catch (e: TunnelError) {
             abandonConnect(inbound)
-            _errors.emit(e)
             throw e
         } catch (e: Exception) {
             abandonConnect(inbound)
-            val error = TunnelError.ConnectionFailed("Failed to connect: ${e.message}", e)
-            _errors.emit(error)
-            throw error
+            throw TunnelError.ConnectionFailed("Failed to connect: ${e.message}", e)
         }
     }
 
@@ -220,15 +217,9 @@ class TunnelClientImpl(
      * `opened.await()` was suspended fell into the broad `catch` and came back
      * as a [TunnelError.ConnectionFailed] -- thrown to
      * `TunnelForegroundService`, whose untyped catch calls
-     * `crashReporter.logCaughtException`, and additionally published on
-     * [errors]. Neither is true of a cancelled connect: the caller went away,
-     * the connection did not fail. Same defect as `TlsAcceptor.accept`.
-     *
-     * The crash report is the consequence that actually lands. The [errors]
-     * publication is not a user-visible surface today: that `SharedFlow` has
-     * no production collector anywhere in the repo -- measured against
-     * `incomingSessions`, which has three, so the empty result is a real read
-     * rather than a broken search.
+     * `crashReporter.logCaughtException`. That is not true of a cancelled
+     * connect: the caller went away, the connection did not fail. Same defect
+     * as `TlsAcceptor.accept`.
      *
      * The cancellation path still performs this cleanup -- neither call
      * suspends, so both are safe in a cancelled coroutine, and leaving the
@@ -262,6 +253,7 @@ class TunnelClientImpl(
         }
 
         override fun onClosing(code: Int, reason: String) {
+            val wasOpen = opened.succeeded()
             // If the server closes before onOpen ever fires, the pre-CONNECTED
             // awaiter on `opened.await()` would hang until the surrounding
             // scope is cancelled. Surface the close as a connect failure on
@@ -275,15 +267,20 @@ class TunnelClientImpl(
             }
             scope.launch {
                 handleDisconnect(
-                    TunnelError.WebSocketClosed("WebSocket closed by remote: $code $reason")
+                    TunnelError.WebSocketClosed("WebSocket closed by remote: $code $reason"),
+                    report = wasOpen
                 )
             }
         }
 
         override fun onFailure(error: Throwable) {
+            val wasOpen = opened.succeeded()
             opened.completeExceptionally(error)
             scope.launch {
-                handleDisconnect(TunnelError.ConnectionFailed("WebSocket error", error))
+                handleDisconnect(
+                    TunnelError.ConnectionFailed("WebSocket error", error),
+                    report = wasOpen
+                )
             }
         }
     }
@@ -491,9 +488,17 @@ class TunnelClientImpl(
         }
     }
 
-    private suspend fun handleDisconnect(error: TunnelError) {
+    /**
+     * Tear down after the transport broke.
+     *
+     * [report] is false when the break happened before the handshake
+     * completed: that is a connect failure, which [connect] already throws to
+     * its caller, so publishing it on [errors] as well would report it twice
+     * (#648).
+     */
+    private suspend fun handleDisconnect(error: TunnelError, report: Boolean = true) {
         log(LogLevel.INFO, "TunnelClient: disconnected: ${error.message}")
-        _errors.emit(error)
+        if (report) _errors.emit(error)
         // Use quiet cleanup -- transport is already broken, don't try to send CLOSE frames
         muxDemux?.closeAllQuietly()
         cleanupRefs()
@@ -545,3 +550,6 @@ class TunnelClientImpl(
         const val KEEPALIVE_MAX_MISSES = 3
     }
 }
+
+/** True iff the handshake completed normally (not pending, not failed). */
+private fun CompletableDeferred<Unit>.succeeded(): Boolean = isCompleted && !isCancelled
