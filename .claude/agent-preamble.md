@@ -56,7 +56,7 @@ Don't leave open PRs or stale local branches behind.
 
 NEVER build the relay on the GCP VPS. CI deploys via GitHub Actions. To verify a deploy:
 ```
-gcloud compute ssh relay --zone=us-central1-a --command='systemctl status rouse-relay | head -5'
+gcloud compute ssh relay --zone=us-central1-a --tunnel-through-iap --command='systemctl status rouse-relay | head -5'
 ```
 
 ## Devices
