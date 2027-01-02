@@ -75,14 +75,14 @@ jobs:
           path: staged/
           retention-days: 1
 
-  probe:
+  emulator:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        api: [34, 35, 36]
+    env:
+      # Google APIs, not Play: `adb root` works, which trusting the run's
+      # own CA needs.
+      IMAGE: system-images;android-36;google_apis;x86_64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -102,8 +102,6 @@ jobs:
           sudo sysctl -w net.ipv4.ip_unprivileged_port_start=53
           echo '0.0.0.0 relay.rousecontext.com' | sudo tee -a /etc/hosts
       - name: Create the emulator
-        env:
-          IMAGE: system-images;android-${{ matrix.api }};google_apis;x86_64
         run: |
           set -euo pipefail
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
@@ -125,21 +123,22 @@ jobs:
           mkdir -p out
           emulator -avd e2e -memory 4096 -cores 4 -no-window -gpu swiftshader_indirect \
             -no-snapshot -no-audio -no-boot-anim -camera-back none -camera-front none \
-            -dns-server 127.0.0.1 > out/emulator.log 2>&1 &
+            -timezone UTC -dns-server 127.0.0.1 > out/emulator.log 2>&1 &
           sleep 10
           kill -0 $! || { cat out/emulator.log; exit 1; }
           # shellcheck disable=SC2016 # expanded by the emulator's shell
           timeout 300 adb wait-for-device shell \
             'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'
-          python3 emulator-tests/driver/probe.py --relay "$PWD/staged/rouse-relay" \
+          python3 emulator-tests/driver/run.py --relay "$PWD/staged/rouse-relay" \
             --app staged/app.apk --writera staged/writera.apk --writerb staged/writerb.apk \
             --distributor staged/distributor.apk --out "$PWD/out"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: emulator-e2e-api${{ matrix.api }}
+          name: emulator-e2e-results
           # Not the run's keys: throwaway, but there is no reason to publish them.
           path: |
             out/
             !out/backend/*.key
+            !out/backend/acme-account.pem
           retention-days: 14

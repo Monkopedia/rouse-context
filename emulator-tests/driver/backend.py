@@ -80,7 +80,19 @@ class Backend:
         return (self.dir / f"{name}.log").read_text()
 
     def relay_stats(self):
-        with urllib.request.urlopen(f"http://127.0.0.1:{ADMIN_PORT}/test/stats", timeout=10) as r:
+        return self._admin("/test/stats")
+
+    def crashes(self):
+        """Every `POST /crash` so far, raw: {"total": n, "captured": [...]}."""
+        return self._admin("/test/crashes")
+
+    def wait_for_tunnel(self, subdomain, seconds):
+        """Whether the phone's tunnel was up within `seconds`."""
+        query = f"subdomain={subdomain}&timeout_ms={seconds * 1000}"
+        return self._admin(f"/test/wait-session-registered?{query}", seconds + 10)["registered"]
+
+    def _admin(self, path, timeout=10):
+        with urllib.request.urlopen(f"http://127.0.0.1:{ADMIN_PORT}{path}", timeout=timeout) as r:
             return json.load(r)
 
     def check_never_live(self):

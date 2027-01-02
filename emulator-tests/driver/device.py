@@ -138,6 +138,29 @@ class Device:
         self.tap_node(node)
         return node
 
+    def scroll_to(self, pattern, swipes=12):
+        """Scrolls down, as a finger would, until the node is on screen."""
+        for _ in range(swipes):
+            if node := self.find(pattern):
+                return node
+            self.sh("input swipe 540 1600 540 900 500")
+            time.sleep(0.5)
+        return self.wait_for(pattern, timeout=5)
+
+    def launch(self, package, activity):
+        self.sh(f"am start -W -n {package}/{activity}")
+
+    def pid(self, package):
+        """Of the package's main process, or None."""
+        return self.sh(f"pidof {package}", check=False).strip() or None
+
+    def exits(self, package):
+        """What Android recorded about past processes: {pid: reason number}."""
+        text = self.sh(f"dumpsys activity exit-info {package}")
+        return {int(pid): int(reason) for pid, process, reason in re.findall(
+            r"pid=(\d+) .*?process=(\S+) reason=(\d+)", text, re.DOTALL)
+            if process == package}
+
     def screenshot(self, name):
         self.shots += 1
         path = self.artifacts / f"{self.shots:02d}-{name}.png"

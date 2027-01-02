@@ -1,6 +1,7 @@
 package com.rousecontext.e2e
 
 import android.app.Activity
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.health.connect.AggregateRecordsRequest
@@ -30,6 +31,9 @@ import java.time.Instant
 class WriterActivity : Activity() {
 
     private val health by lazy { getSystemService(HealthConnectManager::class.java) }
+
+    /** The request waiting for window focus to read the clipboard. */
+    private var clipboardRequest: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,11 +65,28 @@ class WriterActivity : Activity() {
                 "aggregate-steps" -> aggregate(id, intent, StepsRecord.STEPS_COUNT_TOTAL)
                 "aggregate-sleep" ->
                     aggregate(id, intent, SleepSessionRecord.SLEEP_DURATION_TOTAL)
+                "clipboard" -> {
+                    clipboardRequest = id
+                    if (hasWindowFocus()) answerClipboard()
+                }
                 else -> fail(id, "unknown op $op")
             }
         } catch (e: IllegalArgumentException) {
             fail(id, e.toString())
         }
+    }
+
+    /** Android lets only the focused app read the clipboard. */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) answerClipboard()
+    }
+
+    private fun answerClipboard() {
+        val id = clipboardRequest ?: return
+        clipboardRequest = null
+        val clip = getSystemService(ClipboardManager::class.java).primaryClip
+        answer(id, clip?.getItemAt(0)?.text?.toString() ?: "<empty>")
     }
 
     private fun isGranted(permission: String) =
