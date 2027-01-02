@@ -18,9 +18,13 @@ import androidx.health.connect.client.units.Length
 import androidx.health.connect.client.units.Power
 import androidx.health.connect.client.units.Velocity
 import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
 import java.time.ZoneOffset
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -34,7 +38,7 @@ class ActivityQueriesTest {
 
     private fun make(): Pair<ActivityQueries, FakeRecordReader> {
         val reader = FakeRecordReader()
-        return ActivityQueries(reader) to reader
+        return ActivityQueries(reader, reader) to reader
     }
 
     @Test
@@ -411,6 +415,129 @@ class ActivityQueriesTest {
         )
         val summary = queries.summary(from, to, setOf("Steps"))
         assertEquals("3000", summary["steps_total"]!!.jsonPrimitive.content)
+    }
+
+    private val zone: ZoneId = ZoneId.systemDefault()
+
+    /** [count] steps taken between two local times, e.g. "2026-04-10T08:00". */
+    private fun steps(start: String, end: String, count: Long): StepsRecord {
+        val from = LocalDateTime.parse(start).atZone(zone)
+        val to = LocalDateTime.parse(end).atZone(zone)
+        return StepsRecord(
+            startTime = from.toInstant(),
+            startZoneOffset = from.offset,
+            endTime = to.toInstant(),
+            endZoneOffset = to.offset,
+            count = count,
+            metadata = testMetadata
+        )
+    }
+
+    private fun local(time: String): Instant = LocalDateTime.parse(time).atZone(zone).toInstant()
+
+    private fun List<JsonObject>.countsByDate(): Map<String, Long> = associate {
+        it["date"]!!.jsonPrimitive.content to it["count"]!!.jsonPrimitive.long
+    }
+
+    /** A watch and a phone that both counted the same 9,000-step day. */
+    private fun FakeRecordReader.putSameDayFromWatchAndPhone() {
+        sourcePriority = listOf("watch", "phone")
+        val day = steps("2026-04-10T08:00", "2026-04-10T18:00", 9000L)
+        putFrom("watch", StepsRecord::class, listOf(day))
+        val copy = steps("2026-04-10T08:00", "2026-04-10T18:00", 9000L)
+        putFrom("phone", StepsRecord::class, listOf(copy))
+    }
+
+    @Test
+    fun `steps_total counts a day written by two apps once`() = runBlocking {
+        val (queries, reader) = make()
+        reader.putSameDayFromWatchAndPhone()
+        val summary = queries.summary(from, to, setOf("Steps"))
+        assertEquals(9000L, summary["steps_total"]!!.jsonPrimitive.long)
+    }
+
+    @Test
+    fun `daily steps count a day written by two apps once`() = runBlocking {
+        val (queries, reader) = make()
+        reader.putSameDayFromWatchAndPhone()
+        val days = queries.query("Steps", from, to)
+        assertEquals(mapOf("2026-04-10" to 9000L), days.countsByDate())
+    }
+
+    @Test
+    fun `steps only one of two apps saw are still counted`() = runBlocking {
+        val (queries, reader) = make()
+        reader.sourcePriority = listOf("watch", "phone")
+        reader.putFrom(
+            "watch",
+            StepsRecord::class,
+            listOf(steps("2026-04-10T08:00", "2026-04-10T10:00", 2000L))
+        )
+        // The watch already covers the first of these two hours, so half is new.
+        reader.putFrom(
+            "phone",
+            StepsRecord::class,
+            listOf(steps("2026-04-10T09:00", "2026-04-10T11:00", 1200L))
+        )
+        val days = queries.query("Steps", from, to)
+        assertEquals(mapOf("2026-04-10" to 2600L), days.countsByDate())
+        val summary = queries.summary(from, to, setOf("Steps"))
+        assertEquals(2600L, summary["steps_total"]!!.jsonPrimitive.long)
+    }
+
+    @Test
+    fun `steps across midnight are split between the two days`() = runBlocking {
+        val (queries, reader) = make()
+        reader.put(
+            StepsRecord::class,
+            listOf(steps("2026-04-10T23:00", "2026-04-11T01:00", 1000L))
+        )
+        assertEquals(
+            mapOf("2026-04-10" to 500L, "2026-04-11" to 500L),
+            queries.query("Steps", from, to).countsByDate()
+        )
+    }
+
+    @Test
+    fun `daily steps report the part of each day inside the range`() = runBlocking {
+        val (queries, reader) = make()
+        reader.put(
+            StepsRecord::class,
+            listOf(
+                steps("2026-04-10T13:00", "2026-04-10T14:00", 10L),
+                steps("2026-04-10T16:00", "2026-04-10T17:00", 20L),
+                steps("2026-04-12T08:00", "2026-04-12T09:00", 40L)
+            )
+        )
+        val start = local("2026-04-10T15:00")
+        val end = local("2026-04-12T12:00")
+        val days = queries.query("Steps", start, end)
+        // The 11th has no steps, so it is absent rather than a zero.
+        assertEquals(mapOf("2026-04-10" to 20L, "2026-04-12" to 40L), days.countsByDate())
+        assertEquals(setOf("start_time", "end_time", "date", "count"), days[0].keys)
+        assertEquals(start.toString(), days[0]["start_time"]!!.jsonPrimitive.content)
+        assertEquals(
+            local("2026-04-11T00:00").toString(),
+            days[0]["end_time"]!!.jsonPrimitive.content
+        )
+        assertEquals(end.toString(), days[1]["end_time"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `without steps the total is zero and no day is listed`() = runBlocking {
+        val (queries, _) = make()
+        val summary = queries.summary(from, to, setOf("Steps"))
+        assertEquals(0L, summary["steps_total"]!!.jsonPrimitive.long)
+        assertTrue(queries.query("Steps", from, to).isEmpty())
+    }
+
+    @Test
+    fun `step totals read no raw records so no record ceiling applies`() = runBlocking {
+        val (queries, reader) = make()
+        reader.putSameDayFromWatchAndPhone()
+        queries.query("Steps", from, to)
+        queries.summary(from, to, setOf("Steps"))
+        assertTrue(reader.reads.isEmpty())
     }
 
     @Test

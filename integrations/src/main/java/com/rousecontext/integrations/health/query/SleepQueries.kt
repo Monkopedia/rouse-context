@@ -11,7 +11,8 @@ import kotlinx.serialization.json.put
 /**
  * Sleep-category record queries: sleep sessions with stage breakdowns.
  */
-class SleepQueries(private val reader: RecordReader) : CategoryQueries {
+class SleepQueries(private val reader: RecordReader, private val totals: TotalsReader) :
+    CategoryQueries {
 
     override val recordTypes: Set<String> = setOf("SleepSession")
 
@@ -52,21 +53,10 @@ class SleepQueries(private val reader: RecordReader) : CategoryQueries {
     override suspend fun summary(from: Instant, to: Instant, granted: Set<String>): JsonObject =
         buildJsonObject {
             if ("SleepSession" in granted) {
-                val sessions = query("SleepSession", from, to)
-                val totalMinutes = sessions.sumOf { session ->
-                    val start = session["start_time"]?.toString()?.trim('"')
-                    val end = session["end_time"]?.toString()?.trim('"')
-                    if (start != null && end != null) {
-                        try {
-                            Duration.between(Instant.parse(start), Instant.parse(end)).toMinutes()
-                        } catch (_: Exception) {
-                            0L
-                        }
-                    } else {
-                        0L
-                    }
-                }
-                put("sleep_hours", totalMinutes / MINUTES_PER_HOUR)
+                // Health Connect's sleep total leaves out the stages spent awake.
+                val asleep =
+                    totals.total(SleepSessionRecord.SLEEP_DURATION_TOTAL, from, to) ?: Duration.ZERO
+                put("sleep_hours", asleep.toMinutes() / MINUTES_PER_HOUR)
             }
         }
 

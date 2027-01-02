@@ -13,7 +13,6 @@ import androidx.health.connect.client.records.StepsCadenceRecord
 import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.records.TotalCaloriesBurnedRecord
 import androidx.health.connect.client.records.WheelchairPushesRecord
-import com.rousecontext.integrations.health.MAX_RECORDS
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -24,7 +23,8 @@ import kotlinx.serialization.json.put
 /**
  * Activity-category record queries: steps, calories, distance, exercise, etc.
  */
-class ActivityQueries(private val reader: RecordReader) : CategoryQueries {
+class ActivityQueries(private val reader: RecordReader, private val totals: TotalsReader) :
+    CategoryQueries {
 
     private val dateFormatter: DateTimeFormatter = DateTimeFormatter.ISO_LOCAL_DATE
 
@@ -228,30 +228,25 @@ class ActivityQueries(private val reader: RecordReader) : CategoryQueries {
     override suspend fun summary(from: Instant, to: Instant, granted: Set<String>): JsonObject =
         buildJsonObject {
             if ("Steps" in granted) {
-                val steps = querySteps(from, to)
-                val total = steps.sumOf { it["count"]?.toString()?.toLongOrNull() ?: 0L }
-                put("steps_total", total)
+                put("steps_total", totals.total(StepsRecord.COUNT_TOTAL, from, to) ?: 0L)
             }
         }
 
     /**
-     * Steps are returned as a per-day rollup, so the response is already an
-     * aggregate spanning the range and its size is bounded by the number of days
-     * rather than by the number of records. Totalling a day requires every record
-     * in it, so this reads up to [MAX_RECORDS] regardless of the caller's cap.
+     * Steps are returned as a per-day rollup, so the size of the response is
+     * bounded by the number of days in the range and the caller's record cap does
+     * not apply. Health Connect does the totalling, so no raw records are read and
+     * no record ceiling can cut a day short.
      */
     private suspend fun querySteps(from: Instant, to: Instant): List<JsonObject> {
-        val records = reader.read(StepsRecord::class, from, to, MAX_RECORDS)
-        return records
-            .groupBy { it.startTime.atZone(ZoneId.systemDefault()).toLocalDate() }
-            .map { (date, dayRecords) ->
-                buildJsonObject {
-                    put("start_time", dayRecords.minOf { it.startTime }.toString())
-                    put("end_time", dayRecords.maxOf { it.endTime }.toString())
-                    put("date", date.format(dateFormatter))
-                    put("count", dayRecords.sumOf { it.count })
-                }
+        val zone = ZoneId.systemDefault()
+        return totals.dailyTotals(StepsRecord.COUNT_TOTAL, from, to).map { day ->
+            buildJsonObject {
+                put("start_time", day.start.atZone(zone).toInstant().toString())
+                put("end_time", day.end.atZone(zone).toInstant().toString())
+                put("date", day.start.format(dateFormatter))
+                put("count", day.total)
             }
-            .sortedBy { it["date"].toString() }
+        }
     }
 }

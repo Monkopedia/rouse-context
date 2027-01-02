@@ -9,6 +9,7 @@ import androidx.health.connect.client.time.TimeRangeFilter
 import com.rousecontext.integrations.health.query.ActivityQueries
 import com.rousecontext.integrations.health.query.BodyQueries
 import com.rousecontext.integrations.health.query.CategoryQueries
+import com.rousecontext.integrations.health.query.HealthConnectClientTotalsReader
 import com.rousecontext.integrations.health.query.MindfulnessQueries
 import com.rousecontext.integrations.health.query.NutritionQueries
 import com.rousecontext.integrations.health.query.RecordReader
@@ -50,10 +51,11 @@ class RealHealthConnectRepository internal constructor(
     private constructor(clientProvider: Lazy<HealthConnectClient>) : this(
         categoriesProvider = {
             val reader = HealthConnectClientRecordReader(clientProvider.value)
+            val totals = HealthConnectClientTotalsReader(clientProvider.value)
             listOf(
-                ActivityQueries(reader),
+                ActivityQueries(reader, totals),
                 BodyQueries(reader),
-                SleepQueries(reader),
+                SleepQueries(reader, totals),
                 VitalsQueries(reader),
                 NutritionQueries(reader),
                 ReproductiveQueries(reader),
