@@ -65,12 +65,15 @@ class Device:
 
     def prepare(self, ca_pem):
         """Root, our CA in the system store, no animations, network taken as validated."""
-        self.wait_for_steady_adb()
-        self.adb("root")
-        self.adb("wait-for-device")
-        uid = self.sh("id -u").strip()
-        if uid != "0":
-            raise AssertionError(f"adb root left the shell at uid {uid}")
+        # Not checked: init restarts adbd to do this, which can cut off adb's
+        # own reply ("closed") although the request worked. What counts is
+        # the shell we get.
+        print(self.adb("root", check=False).strip(), flush=True)
+        deadline = time.monotonic() + 30
+        while self.sh("id -u", check=False).strip() != "0":
+            if time.monotonic() > deadline:
+                raise AssertionError("adb root gave no root shell")
+            time.sleep(0.5)
         name = subprocess.run(
             ["openssl", "x509", "-subject_hash_old", "-noout", "-in", ca_pem],
             check=True, capture_output=True, text=True).stdout.strip() + ".0"
@@ -90,22 +93,6 @@ class Device:
         # responding" box. Our app's crashes and ANRs still reach logcat.
         self.sh("settings put global hide_error_dialogs 1")
         self.wait_until_settled()
-
-    def wait_for_steady_adb(self, quiet=10, timeout=120):
-        """The adb connection drops for a moment just after boot completes.
-
-        Waits until one adbd process has answered for `quiet` seconds.
-        """
-        deadline = time.monotonic() + timeout
-        seen, since = None, time.monotonic()
-        while seen is None or time.monotonic() - since < quiet:
-            pid = self.sh("pidof adbd", check=False).strip() or None
-            if pid != seen:
-                print(f"adbd is now {pid}", flush=True)
-                seen, since = pid, time.monotonic()
-            if time.monotonic() > deadline:
-                raise AssertionError("adb never became steady after boot")
-            time.sleep(0.5)
 
     def wait_until_settled(self, quiet=25, timeout=240):
         """After boot, package updates still kill running apps, even one on screen.
