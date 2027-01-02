@@ -140,8 +140,8 @@ class AppStatePreferences(
 
     /**
      * Store the choice. Turning it on also starts a new [exitBaseline] in the
-     * same write, so crashes from before the user agreed are never reported
-     * (#516). Turning it on when it already is leaves that alone, or a crash
+     * same write, so crashes from before the user agreed are not reported (#516;
+     * [ExitBaseline] describes the one exception). Turning it on when it already is leaves that alone, or a crash
      * still waiting to be reported would be lost.
      *
      * @param presentExits exits the platform lists now, or null if not known.

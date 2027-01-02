@@ -7,6 +7,10 @@ package com.rousecontext.app.support
  * was ahead. The ids miss an exit the platform did not list when they were taken,
  * such as shortly after boot, before it has loaded its records.
  *
+ * Together they still miss one case. A crash from before the opt-in is sent if it
+ * was stamped in the future, the platform did not list it at opt-in, and no
+ * launch saw it until the clock had caught up with its time.
+ *
  * @param sinceMs when the user opted in; only later exits count.
  * @param seen exits that must not be reported (again), oldest sighting first.
  */

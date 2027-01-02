@@ -104,7 +104,7 @@ class CrashReportingPreference(
                 throw e
             } catch (e: Exception) {
                 // The choice itself must still be stored. Without a baseline
-                // the next launch starts one and reports nothing older.
+                // the next launch starts one and sends nothing itself.
                 Log.w(TAG, "Could not read past exits while opting in", e)
                 null
             }

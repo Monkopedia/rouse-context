@@ -64,7 +64,7 @@ class ExitInfoReporterTest {
     }
 
     @Test
-    fun `nothing is read or sent from a debug build`() = runBlocking {
+    fun `launching a debug build reads and sends nothing`() = runBlocking {
         optIn(at = 1_000)
         exits += nativeCrash(2_000)
 
@@ -396,6 +396,8 @@ class ExitInfoReporterTest {
     /**
      * Random crashes, opt-ins, opt-outs, failed sends and clock changes. Each
      * crash has its own offset in the payload, so every send can be traced back.
+     * The platform's list is always complete here; [ExitBaseline] describes the
+     * case where it is not.
      */
     @Test
     fun `no clock change sends an old crash or sends one twice`() = runBlocking {

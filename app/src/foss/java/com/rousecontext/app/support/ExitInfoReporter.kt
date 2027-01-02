@@ -19,9 +19,8 @@ import kotlinx.coroutines.withContext
  * Behind the same opt-in as crash reports (#546). Without it nothing is read
  * from the platform. Opting in stores an [ExitBaseline]: the time, and the ids
  * of the exits already listed. An exit counts only if it is later than that time
- * and not one of those, so changing the clock cannot make an old crash look new.
- * Where the clock leaves it unclear whether a crash came first, it is not
- * reported. A user who opted in on a version without this class has no baseline;
+ * and not one of those. That keeps crashes from before the opt-in from being
+ * sent, except in the case described on [ExitBaseline]. A user who opted in on a version without this class has no baseline;
  * the first launch stores one and sends nothing.
  *
  * ## Once per exit
