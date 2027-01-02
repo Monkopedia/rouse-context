@@ -81,8 +81,12 @@ class CrashReportingPreference(
      * relaunch instead of being overwritten by the build variant.
      */
     suspend fun applyToReporter() {
-        crashReporter.setCollectionEnabled(collectionEnabled(preferences.crashReportingOptIn()))
+        crashReporter.setCollectionEnabled(isCollectionEnabled())
     }
+
+    /** Whether reports may leave the device right now, read from the stored choice. */
+    suspend fun isCollectionEnabled(): Boolean =
+        collectionEnabled(preferences.crashReportingOptIn())
 
     private fun collectionEnabled(optedIn: Boolean): Boolean =
         !isDebugBuild && (optedIn || !requiresOptIn)

@@ -1,13 +1,20 @@
 package com.rousecontext.app.di
 
+import androidx.test.core.app.ApplicationProvider
+import com.rousecontext.app.support.ExitInfoReporter
+import com.rousecontext.app.support.PastExitReporter
+import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.koin.android.ext.koin.androidContext
 import org.koin.core.context.startKoin
 import org.koin.core.context.stopKoin
 import org.koin.core.qualifier.named
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 /**
  * Issue #546: the whole opt-in gate hangs off one Koin flag. If the foss
@@ -29,5 +36,31 @@ class FossCrashReportingBindingTest {
         val koin = startKoin { modules(distributionModule) }.koin
 
         assertTrue(koin.get<Boolean>(named("crashReportingRequiresOptIn")))
+    }
+
+    /** Issue #516. Without this binding nothing reads past exits, and nothing fails. */
+    @Test
+    fun `foss reports past exits`() {
+        val koin = startKoin {
+            androidContext(ApplicationProvider.getApplicationContext())
+            modules(appModule, distributionModule)
+        }.koin
+
+        assertTrue(koin.get<PastExitReporter>() is ExitInfoReporter)
+    }
+
+    /** minSdk is 24; `getHistoricalProcessExitReasons` arrived in API 30. */
+    @Test
+    @Config(sdk = [28])
+    fun `foss does nothing about past exits below API 30`() = runBlocking {
+        val koin = startKoin {
+            androidContext(ApplicationProvider.getApplicationContext())
+            modules(appModule, distributionModule)
+        }.koin
+
+        val reporter = koin.get<PastExitReporter>()
+
+        assertFalse(reporter is ExitInfoReporter)
+        reporter.reportPastExits()
     }
 }

@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -19,7 +20,10 @@ private val Context.appStateDataStore: DataStore<Preferences>
  * security-check schedule knobs. Replaces the legacy `rouse_settings`
  * SharedPreferences file (see issue #116).
  */
-class AppStatePreferences(private val context: Context) {
+class AppStatePreferences(
+    private val context: Context,
+    private val now: () -> Long = System::currentTimeMillis
+) {
 
     private val dataStore get() = context.appStateDataStore
 
@@ -138,6 +142,12 @@ class AppStatePreferences(private val context: Context) {
         }
     }
 
+    suspend fun lastSeenExitMs(): Long? = dataStore.data.first()[KEY_LAST_SEEN_EXIT_MS]
+
+    suspend fun baselineLastSeenExit() = Unit
+
+    suspend fun advanceLastSeenExit(timestampMs: Long) = Unit
+
     /**
      * Whether the first-run crash-reporting consent sheet has already been
      * shown. Set on EVERY exit from that sheet — Turn on, Not now, swipe, back
@@ -174,8 +184,14 @@ class AppStatePreferences(private val context: Context) {
             prefs.remove(KEY_IGNORE_DAILY_TIME_LIMIT)
             prefs.remove(KEY_CRASH_REPORTING_OPT_IN)
             prefs.remove(KEY_CRASH_REPORTING_CONSENT_ASKED)
+            prefs.remove(KEY_LAST_SEEN_EXIT_MS)
         }
         syncMirror.edit().clear().commit()
+    }
+
+    /** Test-only helper: the state of a user who opted in before #516 shipped. */
+    internal suspend fun clearLastSeenExitForTest() {
+        dataStore.edit { it.remove(KEY_LAST_SEEN_EXIT_MS) }
     }
 
     companion object {
@@ -206,5 +222,6 @@ class AppStatePreferences(private val context: Context) {
             booleanPreferencesKey("crash_reporting_opt_in")
         private val KEY_CRASH_REPORTING_CONSENT_ASKED =
             booleanPreferencesKey("crash_reporting_consent_asked")
+        private val KEY_LAST_SEEN_EXIT_MS = longPreferencesKey("last_seen_exit_ms")
     }
 }

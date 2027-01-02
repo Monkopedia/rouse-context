@@ -11,6 +11,7 @@ import com.rousecontext.app.di.distributionModule
 import com.rousecontext.app.state.AppStatePreferences
 import com.rousecontext.app.support.CrashReporterInitializer
 import com.rousecontext.app.support.CrashReportingPreference
+import com.rousecontext.app.support.PastExitReporter
 import com.rousecontext.notifications.NotificationChannels
 import com.rousecontext.tunnel.CertificateStore
 import com.rousecontext.work.CertRenewalScheduler
@@ -146,7 +147,8 @@ class RouseApplication :
      * [appScope] rather than blocking the posted-message path above.
      */
     internal suspend fun configureCrashReporting(
-        crashReportingPreference: CrashReportingPreference = GlobalContext.get().get()
+        crashReportingPreference: CrashReportingPreference = GlobalContext.get().get(),
+        pastExits: PastExitReporter? = GlobalContext.getOrNull()?.getOrNull()
     ) {
         crashReportingPreference.applyToReporter()
     }
