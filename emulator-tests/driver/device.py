@@ -68,12 +68,14 @@ class Device:
         # Not checked: init restarts adbd to do this, which can cut off adb's
         # own reply ("closed") although the request worked. What counts is
         # the shell we get.
-        print(self.adb("root", check=False).strip(), flush=True)
+        reply = subprocess.run(["adb", "root"], capture_output=True, text=True, timeout=120)
+        print(f"adb root: {(reply.stdout + reply.stderr).strip()}", flush=True)
         deadline = time.monotonic() + 30
         while self.sh("id -u", check=False).strip() != "0":
             if time.monotonic() > deadline:
                 raise AssertionError("adb root gave no root shell")
             time.sleep(0.5)
+        print("the adb shell is root", flush=True)
         name = subprocess.run(
             ["openssl", "x509", "-subject_hash_old", "-noout", "-in", ca_pem],
             check=True, capture_output=True, text=True).stdout.strip() + ".0"
