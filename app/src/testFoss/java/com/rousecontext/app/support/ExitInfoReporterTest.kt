@@ -291,7 +291,7 @@ class ExitInfoReporterTest {
         optIn(at = 1_000)
         exits += nativeCrash(900_000)
 
-        (3_000L..12_000L step 1_000).forEach { launch(at = it) }
+        for (at in 3_000L..12_000L step 1_000) launch(at)
         listOf(899_999L, 900_001L, 2_000_000L).forEach { launch(at = it) }
 
         assertTrue("sent ${sent.size} times", sent.size <= 1)
