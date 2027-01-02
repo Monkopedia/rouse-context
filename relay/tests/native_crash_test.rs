@@ -25,10 +25,7 @@ fn report(json: &str) -> SanitizedReport {
 
 #[test]
 fn native_report_reaches_the_issue_intact() {
-    let sent = payload(CRASH_A)["STACK_TRACE"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let sent = payload(CRASH_A)["STACK_TRACE"].as_str().unwrap().to_owned();
     let report = report(CRASH_A);
 
     assert!(!report.body.contains("[redacted"), "{}", report.body);
