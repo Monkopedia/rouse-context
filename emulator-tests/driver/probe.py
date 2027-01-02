@@ -39,7 +39,10 @@ def onboard(device, backend, apks):
     device.screenshot("notification-preferences")
     device.tap("Continue")
     device.tap("Allow", timeout=20)
-    device.wait_for("Integrations", timeout=90)
+    device.wait_for("Send crash reports\\?", timeout=90)
+    device.screenshot("crash-report-consent")
+    device.tap("Not now")
+    device.wait_for("Add Integration|Add your first.*", timeout=30)
     device.screenshot("home")
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline and "issued" not in backend.log("acme"):
@@ -60,7 +63,7 @@ def visible(device):
 def tunnel(device, backend):
     """Past the sign-up: does the whole path to the phone work at all?"""
     note(f"home shows {visible(device)}")
-    device.tap("Add Integration|Add your first")
+    device.tap("Add Integration|Add your first.*")
     time.sleep(3)
     device.screenshot("add-integration")
     note(f"add integration shows {visible(device)}")
@@ -102,7 +105,9 @@ def tunnel(device, backend):
 
 
 def grant_all(device):
-    """Health Connect's own permission screen: the 'Allow all' switch, then Allow."""
+    """Health Connect's own permission screen, after its one-time introduction."""
+    if device.wait_for("Get started|Allow all", timeout=90).text == "Get started":
+        device.tap("Get started")
     device.tap("Allow all")
     time.sleep(1)
     device.tap("Allow")

@@ -82,6 +82,27 @@ class Device:
         self.sh("svc power stayon true; input keyevent 82")
         self.sh("cmd connectivity airplane-mode enable; sleep 2; "
                 "cmd connectivity airplane-mode disable")
+        # A slow launcher must not cover the screen with its "isn't
+        # responding" box. Our app's crashes and ANRs still reach logcat.
+        self.sh("settings put global hide_error_dialogs 1")
+        self.wait_until_settled()
+
+    def wait_until_settled(self, quiet=25, timeout=240):
+        """After boot, package updates still kill running apps, even one on screen.
+
+        Waits until the system has stopped doing that for `quiet` seconds.
+        """
+        self.sh("am wait-for-broadcast-idle", timeout=timeout, check=False)
+        deadline = time.monotonic() + timeout
+        seen, since = -1, time.monotonic()
+        while time.monotonic() - since < quiet:
+            kills = len(re.findall(r"ActivityManager: Killing .*: change ",
+                                   self.adb("logcat", "-d", "-s", "ActivityManager:I")))
+            if kills != seen:
+                seen, since = kills, time.monotonic()
+            if time.monotonic() > deadline:
+                raise AssertionError("the emulator never settled after boot")
+            time.sleep(2)
 
     def dump(self):
         """The current screen as XML text, or None while it will not hold still."""
