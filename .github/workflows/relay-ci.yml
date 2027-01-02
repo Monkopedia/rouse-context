@@ -116,6 +116,27 @@ jobs:
           name: rust-coverage
           path: relay/coverage.lcov
           if-no-files-found: error
+      # The coverage run above uses default features, so it skips these.
+      - name: Test-mode tests
+        working-directory: relay
+        run: cargo test --features test-mode --lib test_mode
+      # The test-mode admin endpoints include one that returns raw crash
+      # reports (#1012). Looks for their paths in the binary, and in a
+      # test-mode one too, so that a pattern that stops matching is noticed.
+      - name: The default build has no test-mode endpoints
+        working-directory: relay
+        run: |
+          set -euo pipefail
+          cargo build --features test-mode
+          if ! grep -qaF '/test/crashes' target/debug/rouse-relay; then
+            echo "::error::the check finds nothing even in a test-mode build"
+            exit 1
+          fi
+          cargo build
+          if grep -qaF '/test/crashes' target/debug/rouse-relay; then
+            echo "::error::the default build contains the test-mode endpoints"
+            exit 1
+          fi
       - name: Clippy
         working-directory: relay
         run: cargo clippy --all-targets --all-features -- -D warnings

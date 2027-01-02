@@ -31,6 +31,10 @@
 //!   `/register` or `/rotate-secret` would. Fixtures whose devices are
 //!   auto-created on `/ws` (empty secret set, which accepts no SNI label
 //!   since #810) use this to give the device the label their AI clients use.
+//! - `GET  /test/crashes` — every `POST /crash` seen so far: a total, plus the
+//!   headers and raw body of the first [`MAX_CAPTURED_CRASHES`], as received and
+//!   before any sanitizing. The emulator end-to-end run (#1012) uses it to check
+//!   exactly what the app sends.
 //! - `GET  /test/stats` — per-endpoint request counters + synthetic-wake log.
 //!
 //! See issue #249 for the motivating scenarios (#247 integration tier).
@@ -45,6 +49,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,9 +57,23 @@ use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
+use crate::api::crash::MAX_CRASH_BODY_BYTES;
 use crate::mux::frame::{ErrorCode, Frame, FrameType};
 use crate::passthrough::{EmitFrameError, SessionRegistry};
 use crate::state::RelayState;
+
+/// How many `/crash` requests are kept. Bodies are bounded by
+/// [`MAX_CRASH_BODY_BYTES`], so this bounds the memory they can take.
+pub const MAX_CAPTURED_CRASHES: usize = 16;
+
+/// One `POST /crash` exactly as it arrived.
+#[derive(Clone, Serialize)]
+pub struct CapturedCrash {
+    /// In arrival order, duplicates included.
+    pub headers: Vec<(String, String)>,
+    /// Base64, so a body that is not UTF-8 is still reported byte for byte.
+    pub body_base64: String,
+}
 
 /// Per-endpoint request counters and captured synthetic wake events.
 ///
@@ -85,6 +104,10 @@ pub struct TestMetrics {
     /// extension — previously Conscrypt (Robolectric's default JSSE) silently
     /// dropped it.
     pub routed_passthrough_snis: Mutex<Vec<String>>,
+    /// All `/crash` requests, including those too many or too big to keep.
+    pub crash_calls: AtomicU64,
+    /// The first [`MAX_CAPTURED_CRASHES`] of them.
+    pub captured_crashes: Mutex<Vec<CapturedCrash>>,
 }
 
 impl TestMetrics {
@@ -127,6 +150,32 @@ impl TestMetrics {
             v.push(sni.to_string());
         }
     }
+
+    /// Keeps a copy of a `/crash` request and hands the request back intact.
+    /// `None` if the body is over the limit the real handler enforces.
+    async fn capture_crash(&self, req: axum::extract::Request) -> Option<axum::extract::Request> {
+        self.crash_calls.fetch_add(1, Ordering::Relaxed);
+        let (parts, body) = req.into_parts();
+        let body = axum::body::to_bytes(body, MAX_CRASH_BODY_BYTES)
+            .await
+            .ok()?;
+        if let Ok(mut captured) = self.captured_crashes.lock() {
+            if captured.len() < MAX_CAPTURED_CRASHES {
+                captured.push(CapturedCrash {
+                    headers: parts
+                        .headers
+                        .iter()
+                        .map(|(name, value)| {
+                            let value = String::from_utf8_lossy(value.as_bytes());
+                            (name.to_string(), value.into_owned())
+                        })
+                        .collect(),
+                    body_base64: base64::engine::general_purpose::STANDARD.encode(&body),
+                });
+            }
+        }
+        Some(axum::extract::Request::from_parts(parts, body.into()))
+    }
 }
 
 /// Axum middleware that records each request's path + mTLS identity presence
@@ -144,6 +193,14 @@ pub async fn record_api_request(
         .get::<crate::api::ws::DeviceIdentity>()
         .is_some();
     metrics.record_endpoint(&path, has_ident);
+    let req = if path == "/crash" {
+        match metrics.capture_crash(req).await {
+            Some(req) => req,
+            None => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        }
+    } else {
+        req
+    };
     next.run(req).await
 }
 
@@ -294,6 +351,24 @@ pub struct StatsResponse {
     pub last_client_cert_seen: std::collections::HashMap<String, bool>,
     pub captured_wakes: Vec<String>,
     pub routed_passthrough_snis: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct CrashesResponse {
+    pub total: u64,
+    pub captured: Vec<CapturedCrash>,
+}
+
+pub async fn handle_crashes(State(state): State<AdminState>) -> Json<CrashesResponse> {
+    let m = &state.metrics;
+    Json(CrashesResponse {
+        total: m.crash_calls.load(Ordering::Relaxed),
+        captured: m
+            .captured_crashes
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default(),
+    })
 }
 
 pub async fn handle_stats(State(state): State<AdminState>) -> Response {
@@ -501,6 +576,7 @@ pub fn build_admin_router(admin_state: AdminState) -> axum::Router {
             "/test/seed-secrets",
             axum::routing::post(handle_seed_secrets),
         )
+        .route("/test/crashes", axum::routing::get(handle_crashes))
         .route("/test/stats", axum::routing::get(handle_stats))
         .with_state(admin_state)
 }
@@ -575,6 +651,83 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    /// A `/crash` endpoint that answers with the body it got, behind the
+    /// instrumentation layer the relay uses.
+    fn crash_router(metrics: Arc<TestMetrics>) -> axum::Router {
+        axum::Router::new()
+            .route(
+                "/crash",
+                axum::routing::post(|body: axum::body::Bytes| async { body }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                metrics,
+                record_api_request,
+            ))
+    }
+
+    async fn post_crash(metrics: &Arc<TestMetrics>, body: Vec<u8>) -> axum::response::Response {
+        crash_router(metrics.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/crash")
+                    .header("X-Seen", "yes")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn read_crashes(state: AdminState) -> serde_json::Value {
+        let resp = build_admin_router(state)
+            .oneshot(Request::get("/test/crashes").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn crash_is_captured_raw_and_still_reaches_the_handler() {
+        let (state, _registry) = admin_state();
+        let body = b"{\"USER_EMAIL\":\"a@b.example\"}\xff".to_vec();
+
+        let resp = post_crash(&state.metrics, body.clone()).await;
+        let passed_on = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(passed_on, body);
+
+        let crashes = read_crashes(state).await;
+        assert_eq!(crashes["total"], 1);
+        let captured = &crashes["captured"][0];
+        assert_eq!(captured["headers"], serde_json::json!([["x-seen", "yes"]]));
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(captured["body_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(raw, body);
+    }
+
+    #[tokio::test]
+    async fn crash_capture_is_bounded_in_count_and_size() {
+        let (state, _registry) = admin_state();
+        for _ in 0..MAX_CAPTURED_CRASHES + 1 {
+            post_crash(&state.metrics, b"{}".to_vec()).await;
+        }
+        let resp = post_crash(&state.metrics, vec![b'x'; MAX_CRASH_BODY_BYTES + 1]).await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let crashes = read_crashes(state).await;
+        assert_eq!(crashes["total"], MAX_CAPTURED_CRASHES as u64 + 2);
+        assert_eq!(
+            crashes["captured"].as_array().unwrap().len(),
+            MAX_CAPTURED_CRASHES
+        );
     }
 
     #[tokio::test]
