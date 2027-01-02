@@ -28,7 +28,7 @@ use crate::api::{ApiError, AppState, ClientIp};
 /// Hard cap on the crash payload we'll buffer/parse. ACRA reports with a
 /// stack trace + a little metadata are a few KB; 512 KB is generous while
 /// bounding memory on the constrained VPS.
-const MAX_CRASH_BODY_BYTES: usize = 512 * 1024;
+pub const MAX_CRASH_BODY_BYTES: usize = 512 * 1024;
 
 pub async fn handle_crash(
     State(state): State<Arc<AppState>>,

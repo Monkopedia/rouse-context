@@ -96,6 +96,18 @@ async fn crash_invalid_json_is_bad_request() {
     assert_eq!(resp.status(), 400);
 }
 
+/// The test-mode capture of raw reports lives on the admin port only. The
+/// default build lacks it altogether; `relay-ci.yml` checks that on the binary.
+#[tokio::test]
+async fn captured_crashes_are_not_readable_from_the_public_router() {
+    let app = make_app(Arc::new(CrashService::disabled()));
+    let request = axum::http::Request::get("/test/crashes")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app, request).await.unwrap();
+    assert_eq!(resp.status(), 404);
+}
+
 #[tokio::test]
 async fn crash_missing_stack_trace_is_bad_request() {
     let app = make_app(Arc::new(CrashService::disabled()));
