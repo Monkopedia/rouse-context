@@ -16,7 +16,7 @@ ACTIVITY = ".app.MainActivity"
 # android.app.ApplicationExitInfo
 CRASH_NATIVE, ANR = 5, 6
 # How long a report that should not exist gets to show up. A wanted one took
-# a few seconds in every run so far; `once_per_crash` prints how long.
+# under two seconds while this was written; `crash-sent-once` prints how long.
 SILENCE = 20
 FIELDS = {"STACK_TRACE", "APP_VERSION_NAME", "APP_VERSION_CODE", "ANDROID_VERSION",
           "PHONE_MODEL", "BRAND", "PACKAGE_NAME"}
