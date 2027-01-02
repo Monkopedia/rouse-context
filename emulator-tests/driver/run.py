@@ -200,7 +200,6 @@ class Run:
         device.screenshot("approve-client")
         check_equal("code" in self.client.authorization_status(), False,
                     "a code before the approval")
-        device.scroll_to("Approve")
         device.tap("Approve")
         self.client.finish_authorization()
         device.wait_for("Authorized Clients")

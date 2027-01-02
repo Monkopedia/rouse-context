@@ -148,13 +148,22 @@ class Device:
         return node
 
     def scroll_to(self, pattern, swipes=12):
-        """Scrolls down, as a finger would, until the node is on screen."""
+        """Scrolls down, as a finger would, until the node is well on screen.
+
+        A row whose top edge only just shows counts as not there yet, unless
+        the page is at its end.
+        """
+        node = self.find(pattern)
         for _ in range(swipes):
-            if node := self.find(pattern):
+            if node and node.center[1] < 1600:
                 return node
+            before = node
             self.sh("input swipe 540 1600 540 900 500")
             time.sleep(0.5)
-        return self.wait_for(pattern, timeout=5)
+            node = self.find(pattern)
+            if before and node and node.bounds == before.bounds:
+                return node
+        raise AssertionError(f"scrolling did not bring /{pattern}/ on screen")
 
     def launch(self, package, activity):
         self.sh(f"am start -W -n {package}/{activity}")

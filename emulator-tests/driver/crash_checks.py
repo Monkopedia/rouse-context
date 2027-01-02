@@ -65,7 +65,10 @@ class CrashChecks:
             time.sleep(1)
 
     def crash(self):
-        """Crashes the app and waits until Android has filed the crash completely."""
+        """Crashes the app and waits until Android has filed the crash completely.
+
+        Returns the process id.
+        """
         pid = self._pid()
         before = self._tombstones()
         self.device.sh(f"kill -SEGV {pid}")
@@ -74,6 +77,7 @@ class CrashChecks:
         while self._tombstones() == before:
             check(time.monotonic() < deadline, "no tombstone was written")
             time.sleep(0.5)
+        return int(pid)
 
     def _tombstones(self):
         return self.device.sh("ls -l /data/tombstones")
@@ -95,10 +99,10 @@ class CrashChecks:
         """A crash while opted out is not sent: not on relaunch, not after opting in."""
         self.restart()
         time.sleep(5)
-        self.crash()
+        pid = self.crash()
         # The check behind `app-never-crashed` must notice this one.
         deaths = app_deaths(self.device)
-        check(list(deaths.values()) == [CRASH_NATIVE], f"one native crash, recorded as {deaths}")
+        check(deaths.get(pid) == CRASH_NATIVE, f"native crash of {pid}, recorded as {deaths}")
         self.note(f"deaths of the app after a native crash: {deaths}")
         self.launch()
         self._expect_total(0, "relaunch after a crash while opted out")

@@ -164,7 +164,7 @@ What it proves, one step each:
 | `crash-quick-relaunch` | A crash is reported once even if the app is reopened immediately. |
 | `live-relay-untouched` | The emulator looked up the test relay and never a `rousecontext.com` name. The build job also fails if the APK's code names `relay.rousecontext.com`. |
 
-**Not covered**, because something stands in for it:
+**Not covered**, some of it because something stands in for it:
 
 - **Push delivery.** The relay connects to a stand-in push server, but trusts
   only public certificate authorities, so the request itself never gets through.
