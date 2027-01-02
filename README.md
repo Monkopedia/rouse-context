@@ -50,7 +50,7 @@ Query Android Health Connect data across 36 record types in 7 categories (activi
 |---|---|
 | `list_record_types` | List Health Connect record types with permission status |
 | `query_health_data` | Query records by type and time range |
-| `get_health_summary` | Health summary across permitted types for a period |
+| `get_health_summary` | Health summary across permitted types for a period. `sleep_hours` is time asleep within the period, so `today` counts only sleep after midnight |
 
 ### Notifications (5 tools)
 

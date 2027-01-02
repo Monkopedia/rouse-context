@@ -1,5 +1,9 @@
 package com.rousecontext.integrations.health
 
+import androidx.health.connect.client.records.SleepSessionRecord
+import androidx.health.connect.client.records.metadata.Metadata
+import com.rousecontext.integrations.health.query.FakeRecordReader
+import com.rousecontext.integrations.health.query.SleepQueries
 import io.modelcontextprotocol.kotlin.sdk.server.ClientConnection
 import io.modelcontextprotocol.kotlin.sdk.server.RegisteredTool
 import io.modelcontextprotocol.kotlin.sdk.server.Server
@@ -9,6 +13,8 @@ import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
 import io.modelcontextprotocol.kotlin.sdk.types.ServerCapabilities
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
+import java.time.Instant
+import java.time.ZoneOffset
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -498,6 +504,52 @@ class HealthConnectMcpServerTest {
         assertTrue("Should be error", result.isError == true)
         val text = (result.content.first() as TextContent).text!!
         assertTrue(text.contains("Invalid period"))
+    }
+
+    @Test
+    fun `get_health_summary explains sleep_hours and how to get a whole night`() {
+        val description = toolHandlers.getValue("get_health_summary").tool.description!!
+        assertTrue(description, description.contains("sleep_hours is time asleep"))
+        assertTrue(description, description.contains("SleepSession"))
+    }
+
+    @Test
+    fun `SleepSession since before bedtime returns the whole night`() = runBlocking {
+        val bedtime = Instant.parse("2026-04-10T23:00:00Z")
+        val night = SleepSessionRecord(
+            startTime = bedtime,
+            startZoneOffset = ZoneOffset.UTC,
+            endTime = bedtime.plusSeconds(8 * 3600),
+            endZoneOffset = ZoneOffset.UTC,
+            metadata = Metadata.manualEntry()
+        )
+        val records = FakeRecordReader().apply { put(SleepSessionRecord::class, listOf(night)) }
+        val server = Server(
+            Implementation("test-server", "0.1.0"),
+            ServerOptions(ServerCapabilities(tools = ServerCapabilities.Tools(listChanged = null)))
+        )
+        HealthConnectMcpServer(
+            RealHealthConnectRepository(
+                categoriesProvider = { listOf(SleepQueries(records, records)) },
+                grantedPermissionsProvider = { setOf("SleepSession") },
+                historicalReadGrantedProvider = { false }
+            )
+        ).register(server)
+        toolHandlers = server.tools
+
+        val result = callTool(
+            "query_health_data",
+            buildJsonObject {
+                put("record_type", "SleepSession")
+                put("since", "2026-04-10T18:00:00Z")
+            }
+        )
+        val json = Json.parseToJsonElement((result.content.first() as TextContent).text!!)
+        val session = json.jsonObject["records"]!!.jsonArray.single().jsonObject
+        assertEquals("2026-04-10T23:00:00Z", session["start_time"]!!.jsonPrimitive.content)
+        assertEquals("2026-04-11T07:00:00Z", session["end_time"]!!.jsonPrimitive.content)
+        // Health Connect picks raw records by start time, so 'since' must reach it unchanged.
+        assertEquals(Instant.parse("2026-04-10T18:00:00Z"), records.reads.single().from)
     }
 
     // --- parseInstant ---

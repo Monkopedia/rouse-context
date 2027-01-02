@@ -14,7 +14,6 @@ import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.records.TotalCaloriesBurnedRecord
 import androidx.health.connect.client.records.WheelchairPushesRecord
 import java.time.Instant
-import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -238,15 +237,13 @@ class ActivityQueries(private val reader: RecordReader, private val totals: Tota
      * not apply. Health Connect does the totalling, so no raw records are read and
      * no record ceiling can cut a day short.
      */
-    private suspend fun querySteps(from: Instant, to: Instant): List<JsonObject> {
-        val zone = ZoneId.systemDefault()
-        return totals.dailyTotals(StepsRecord.COUNT_TOTAL, from, to).map { day ->
+    private suspend fun querySteps(from: Instant, to: Instant): List<JsonObject> =
+        totals.dailyTotals(StepsRecord.COUNT_TOTAL, from, to).map { day ->
             buildJsonObject {
-                put("start_time", day.start.atZone(zone).toInstant().toString())
-                put("end_time", day.end.atZone(zone).toInstant().toString())
-                put("date", day.start.format(dateFormatter))
+                put("start_time", day.start.toString())
+                put("end_time", day.end.toString())
+                put("date", day.date.format(dateFormatter))
                 put("count", day.total)
             }
         }
-    }
 }

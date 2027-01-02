@@ -110,16 +110,18 @@ class FakeRecordReader :
         from: Instant,
         to: Instant
     ): List<DailyTotal<T>> {
-        val start = from.atZone(ZoneId.systemDefault()).toLocalDateTime()
-        val end = to.atZone(ZoneId.systemDefault()).toLocalDateTime()
+        val zone = ZoneId.systemDefault()
+        val start = from.atZone(zone).toLocalDateTime()
+        val end = to.atZone(zone).toLocalDateTime()
         return creditedMinutes(metric) { it.local }
             .filter { it.local >= start && it.local < end }
             .groupBy { it.local.toLocalDate() }
             .toSortedMap()
             .map { (date, minutes) ->
                 DailyTotal(
-                    start = maxOf(start, date.atStartOfDay()),
-                    end = minOf(end, date.plusDays(1).atStartOfDay()),
+                    date = date,
+                    start = maxOf(from, date.atStartOfDay(zone).toInstant()),
+                    end = minOf(to, date.plusDays(1).atStartOfDay(zone).toInstant()),
                     total = metric.fromMinutes(minutes)
                 )
             }
@@ -150,7 +152,9 @@ class FakeRecordReader :
                 }
             else -> error("FakeRecordReader does not model $metric")
         }
-        return minutes.groupBy(clock).values.map { copies ->
+        // An app the user took off the source list does not count at all.
+        val counted = minutes.filter { sourcePriority.isEmpty() || it.app in sourcePriority }
+        return counted.groupBy(clock).values.map { copies ->
             copies.minBy { sourcePriority.indexOf(it.app) }
         }
     }
