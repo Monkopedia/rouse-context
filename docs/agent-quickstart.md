@@ -148,7 +148,8 @@ What it proves, one step each:
 |---|---|
 | `write-health-data` | Two other apps put overlapping steps, and a night with an awake stage, into Health Connect. Its own totals are the expected 1400 steps and 7 h. |
 | `sign-up` | Onboarding registers with the relay and gets a certificate. |
-| `copy-url` | Health Connect is added in the UI; after the copy button, another app reads the URL on screen from the clipboard. |
+| `add-health` | Health Connect is added in the UI, with its permissions granted on Android's own screen. |
+| `copy-url` | After the copy button, another app reads the URL that is on screen from the clipboard. |
 | `authorize-client` | An MCP client outside the phone is refused without a token, then approved on the phone (OAuth code flow), through the relay's SNI passthrough and the tunnel. |
 | `health-tools` | With the app off screen, `steps_total`, the daily step total and `sleep_hours` are the expected numbers. |
 | `app-never-crashed` | No crash or ANR of the app up to here. |

@@ -101,9 +101,15 @@ async fn crash_invalid_json_is_bad_request() {
 #[tokio::test]
 async fn captured_crashes_are_not_readable_from_the_public_router() {
     let app = make_app(Arc::new(CrashService::disabled()));
-    let request = axum::http::Request::get("/test/crashes")
+    let mut request = axum::http::Request::get("/test/crashes")
         .body(axum::body::Body::empty())
         .unwrap();
+    // Without a device certificate every unknown path is a 401.
+    request
+        .extensions_mut()
+        .insert(rouse_relay::api::ws::DeviceIdentity {
+            subdomain: "dev".to_string(),
+        });
     let resp = tower::ServiceExt::oneshot(app, request).await.unwrap();
     assert_eq!(resp.status(), 404);
 }

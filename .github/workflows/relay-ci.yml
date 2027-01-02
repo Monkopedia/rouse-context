@@ -127,11 +127,13 @@ jobs:
         working-directory: relay
         run: |
           set -euo pipefail
-          has_endpoint() { grep -qaF '/test/crashes' target/debug/rouse-relay; }
           cargo build --features test-mode
-          has_endpoint || { echo "::error::the check finds nothing even in a test-mode build"; exit 1; }
+          if ! grep -qaF '/test/crashes' target/debug/rouse-relay; then
+            echo "::error::the check finds nothing even in a test-mode build"
+            exit 1
+          fi
           cargo build
-          if has_endpoint; then
+          if grep -qaF '/test/crashes' target/debug/rouse-relay; then
             echo "::error::the default build contains the test-mode endpoints"
             exit 1
           fi

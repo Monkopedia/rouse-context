@@ -123,7 +123,7 @@ class Run:
         check_equal((stats["register_calls"], stats["register_certs_calls"]), (1, 1),
                     "registrations and certificate requests")
 
-    def add_health_and_copy_url(self):
+    def add_health(self):
         device = self.device
         device.tap("Add your first")
         device.tap("Health Connect")
@@ -136,7 +136,9 @@ class Run:
         device.scroll_to("Continue")
         device.tap("Continue")
         self.url = device.wait_for(rf"https://.*\.{re.escape(DOMAIN)}/mcp", timeout=90).text
-        device.screenshot("integration-ready")
+
+    def copy_url(self):
+        device = self.device
         device.tap("Copy URL")
         time.sleep(1)
         device.screenshot("url-copied")
@@ -169,8 +171,7 @@ class Run:
         device.scroll_to("Approve")
         device.tap("Approve")
         self.client.finish_authorization()
-        time.sleep(2)
-        device.screenshot("client-approved")
+        device.wait_for("Authorized Clients")
 
     def call_health_tools(self):
         # As in real use: the app is not on screen.
@@ -212,6 +213,7 @@ class Run:
         try:
             action()
             self.results[name] = "passed"
+            self.device.screenshot(f"passed-{name}")
         except Exception as error:  # noqa: BLE001 - later steps and the report still run
             traceback.print_exc()
             self.results[name] = f"FAILED: {error}"
@@ -224,8 +226,9 @@ class Run:
         crashes = self.crashes
         self.step("write-health-data", self.write_health_data)
         self.step("sign-up", self.sign_up)
-        self.step("copy-url", self.add_health_and_copy_url, ["write-health-data", "sign-up"])
-        self.step("authorize-client", self.authorize_client, ["copy-url"])
+        self.step("add-health", self.add_health, ["write-health-data", "sign-up"])
+        self.step("copy-url", self.copy_url, ["add-health"])
+        self.step("authorize-client", self.authorize_client, ["add-health"])
         self.step("health-tools", self.call_health_tools, ["authorize-client"])
         self.step("app-never-crashed", self.app_never_crashed)
         self.step("crash-before-opt-in", crashes.before_opt_in, ["sign-up"])
