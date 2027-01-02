@@ -65,6 +65,7 @@ Pass `expectJsonBody = false` only for tools whose contract specifies a plain-te
 :notifications             notifications/
 :work                      work/
 :device-tests              device-tests/
+:emulator-tests            emulator-tests/         (helper apps + driver for the emulator run)
 :e2e                       e2e/
 relay (Rust)               relay/
 ```
@@ -133,6 +134,52 @@ goldens need re-recording as part of the change that caused the drift.
 Golden locations: `app/screenshots/` (the browsable gallery),
 `fastlane/metadata/android/en-US/images/phoneScreenshots/` (the F-Droid store
 listing, written by `ListingScreenshotTest`), `notifications/screenshots/`.
+
+## Emulator end-to-end run
+
+`.github/workflows/emulator-e2e.yml` (#1012) installs the FOSS **release** build
+on an Android 16 (API 36) emulator and uses it through its UI, against a relay
+started in the same job. It is not a required check. Start it from the Actions
+tab or with `gh workflow run emulator-e2e.yml --ref <branch>`.
+
+What it proves, one step each:
+
+| Step | Claim |
+|---|---|
+| `write-health-data` | Two other apps put overlapping steps, and a night with an awake stage, into Health Connect. Its own totals are the expected 1400 steps and 7 h. |
+| `sign-up` | Onboarding registers with the relay and gets a certificate. |
+| `copy-url` | Health Connect is added in the UI; after the copy button, another app reads the URL on screen from the clipboard. |
+| `authorize-client` | An MCP client outside the phone is refused without a token, then approved on the phone (OAuth code flow), through the relay's SNI passthrough and the tunnel. |
+| `health-tools` | With the app off screen, `steps_total`, the daily step total and `sleep_hours` are the expected numbers. |
+| `app-never-crashed` | No crash or ANR of the app up to here. |
+| `crash-before-opt-in` | A native crash while opted out is not sent, also not after opting in. |
+| `crash-sent-once` | After opting in, a native crash and a relaunch send one report with exactly the expected fields and headers. A second relaunch sends nothing. |
+| `anr-not-sent` | An ANR is not sent. |
+| `crash-quick-relaunch` | A crash is reported once even if the app is reopened immediately. |
+| `live-relay-untouched` | The emulator looked up the test relay and never a `rousecontext.com` name. The build job also fails if the APK's code names `relay.rousecontext.com`. |
+
+**Not covered**, because something stands in for it:
+
+- **Push delivery.** `:emulator-tests` has a small UnifiedPush distributor app;
+  the driver tells it when to deliver a wake. The app's own receiver and wake
+  path are real, the relay's push to a push server is not exercised.
+- **The certificate authority.** `fake_acme.py` signs with a throwaway CA and
+  reports every authorization as already valid, so DNS-01 and Cloudflare are not
+  exercised. That CA is added to the emulator's system store, not to the app.
+- **DNS.** `fake_dns.py` answers only `*.rouse-e2e.test`.
+- Battery behaviour, long screen-off stretches, real devices, other Android
+  versions (34 and 35 passed the sign-up and Health Connect experiments for
+  #1012, nothing more), and the Google build.
+
+The APK differs from the released one in two ways: `-Pdomain=rouse-e2e.test` and
+a signing key made in the job. The job has no repository secrets, and its relay
+has no GitHub token, so `/crash` cannot file issues.
+
+**Reading a failure.** The run's summary page lists every step; `skipped` means a
+step it needs failed. The `emulator-e2e-results` artifact has a screenshot per
+screen, `FAILED-<step>.png` and `-ui.xml` (what was on screen), `logcat.txt`, and
+the relay, ACME and DNS logs under `backend/`. Everything in it is synthetic and
+public. The driver is `emulator-tests/driver/run.py`.
 
 ## Dependency verification (bumping a dependency)
 

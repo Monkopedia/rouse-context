@@ -518,6 +518,7 @@ Let's Encrypt remains a supported option for self-hosters (see `docs/self-hostin
 - `:notifications` — notification state machine, audit persistence (Room). Depends on `:core:tunnel` and `:core:mcp`.
 - `:work` — foreground service, FCM receiver, WorkManager renewal job, wakelock. Depends on `:core:tunnel` and `:notifications`.
 - `:device-tests` — instrumented tests that need a real device.
+- `:emulator-tests` — helper apps and the driver for the CI emulator run (`emulator-e2e.yml`). Nothing in the app depends on it.
 - `:e2e` — end-to-end Gradle integration test (`:e2e:e2eTest`) against a connected device.
 - `relay/` — Rust, Cargo. Independent of the Android/JVM tree, no Kotlin deps.
 
