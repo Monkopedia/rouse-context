@@ -1,6 +1,9 @@
 package com.rousecontext.app.di
 
 import androidx.test.core.app.ApplicationProvider
+import com.rousecontext.api.CrashReporter
+import com.rousecontext.app.state.AppStatePreferences
+import com.rousecontext.app.support.CrashReportingPreference
 import com.rousecontext.app.support.ExitInfoReporter
 import com.rousecontext.app.support.PastExitReporter
 import kotlinx.coroutines.runBlocking
@@ -13,6 +16,7 @@ import org.koin.android.ext.koin.androidContext
 import org.koin.core.context.startKoin
 import org.koin.core.context.stopKoin
 import org.koin.core.qualifier.named
+import org.koin.dsl.module
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
@@ -43,7 +47,7 @@ class FossCrashReportingBindingTest {
     fun `foss reports past exits`() {
         val koin = startKoin {
             androidContext(ApplicationProvider.getApplicationContext())
-            modules(appModule, distributionModule)
+            modules(consentModule(), distributionModule)
         }.koin
 
         assertTrue(koin.get<PastExitReporter>() is ExitInfoReporter)
@@ -55,12 +59,24 @@ class FossCrashReportingBindingTest {
     fun `foss does nothing about past exits below API 30`() = runBlocking {
         val koin = startKoin {
             androidContext(ApplicationProvider.getApplicationContext())
-            modules(appModule, distributionModule)
+            modules(consentModule(), distributionModule)
         }.koin
 
         val reporter = koin.get<PastExitReporter>()
 
         assertFalse(reporter is ExitInfoReporter)
         reporter.reportPastExits()
+    }
+
+    /** What the binding needs from `appModule`, which has eager singletons. */
+    private fun consentModule() = module {
+        single { AppStatePreferences(androidContext()) }
+        single {
+            CrashReportingPreference(
+                preferences = get(),
+                crashReporter = CrashReporter.NoOp,
+                requiresOptIn = true
+            )
+        }
     }
 }

@@ -36,7 +36,9 @@ class NativeCrashReportTest {
     /** Same crash, next release: the code moved, the functions did not. */
     @Test
     fun `payload for the same crash in another build`() {
-        val moved = CRASH_A.map { if (it.function.isEmpty()) it else it.copy(relPc = it.relPc + 64) }
+        val moved = CRASH_A.map {
+            if (it.function.isEmpty()) it else it.copy(relPc = it.relPc + 64)
+        }
         assertEquals(
             golden("crash_a_other_build.json"),
             payload(syntheticTombstone(moved), ReportAppVersion("1.2.0", 20))
@@ -46,7 +48,7 @@ class NativeCrashReportTest {
     @Test
     fun `pid and load address do not affect the payload`() {
         assertEquals(
-            payload(syntheticTombstone(CRASH_A)),
+            golden("crash_a.json"),
             payload(syntheticTombstone(CRASH_A, pid = 31337, loadBias = 0x7abc_d000))
         )
     }
@@ -57,6 +59,7 @@ class NativeCrashReportTest {
         val raw = String(tombstone, Charsets.ISO_8859_1)
         val sent = payload(tombstone)
 
+        assertTrue("control: nothing was sent", sent.contains("libhwui.so"))
         PlantedSecrets.all.forEach { secret ->
             assertTrue("control: $secret is not in the tombstone", raw.contains(secret))
             assertFalse("$secret leaked: $sent", sent.contains(secret))
@@ -189,7 +192,11 @@ class NativeCrashReportTest {
                 "(anonymous namespace)::Looper::pollInner(int, std::string const&)",
                 "/system/lib64/libutils.so"
             ),
-            FakeFrame(0x3c4, "art_quick_generic_jni_trampoline", "/apex/com.android.art/lib64/libart.so"),
+            FakeFrame(
+                0x3c4,
+                "art_quick_generic_jni_trampoline",
+                "/apex/com.android.art/lib64/libart.so"
+            ),
             FakeFrame(0x9c0, "__pthread_start", LIBC)
         )
 

@@ -11,6 +11,8 @@ import com.rousecontext.app.delivery.UnifiedPushBackgroundDelivery
 import com.rousecontext.app.push.UnifiedPushConnectPushReporter
 import com.rousecontext.app.state.DeviceRegistrationStatus
 import com.rousecontext.app.support.AcraCrashReporter
+import com.rousecontext.app.support.PastExitReporter
+import com.rousecontext.app.support.pastExitReporter
 import com.rousecontext.app.work.FossFgsTypeSelector
 import com.rousecontext.app.work.IgnoreDailyTimeLimitState
 import com.rousecontext.tunnel.CertificateStore
@@ -40,6 +42,15 @@ val distributionModule = module {
     // initialized in CrashReporterInitializer (attachBaseContext); this binding
     // forwards caught-exception logging / collection toggling to it.
     single<CrashReporter> { AcraCrashReporter(scope = get(named("appScope"))) }
+
+    // Native crashes of earlier processes, which ACRA cannot see (#516).
+    single<PastExitReporter> {
+        pastExitReporter(
+            context = androidContext(),
+            preferences = get(),
+            crashReportingPreference = get()
+        )
+    }
 
     // Push-token retrieval — foss has no FCM token; its push target is the
     // UnifiedPush endpoint (reported via BackgroundDelivery), so the FCM-token

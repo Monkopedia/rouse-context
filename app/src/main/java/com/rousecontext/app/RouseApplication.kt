@@ -143,6 +143,9 @@ class RouseApplication :
      * toggle on the next start. [CrashReportingPreference] owns the decision
      * now; this hook only supplies the startup moment.
      *
+     * Then reports native crashes of earlier processes, where the distribution
+     * does that (#516).
+     *
      * Suspending because the preference lives in DataStore, so it runs on
      * [appScope] rather than blocking the posted-message path above.
      */
@@ -151,6 +154,7 @@ class RouseApplication :
         pastExits: PastExitReporter? = GlobalContext.getOrNull()?.getOrNull()
     ) {
         crashReportingPreference.applyToReporter()
+        pastExits?.reportPastExits()
     }
 
     /**

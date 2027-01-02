@@ -2,6 +2,7 @@ package com.rousecontext.app.support
 
 import android.app.ApplicationExitInfo
 import android.content.Context
+import android.content.pm.PackageInfo
 import androidx.test.core.app.ApplicationProvider
 import com.rousecontext.app.state.AppStatePreferences
 import com.rousecontext.app.testing.RecordingCrashReporter
@@ -11,6 +12,7 @@ import java.io.InputStream
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -207,6 +209,7 @@ class ExitInfoReporterTest {
         optIn(at = 1_000)
         exits += exit(2_000, ApplicationExitInfo.REASON_CRASH_NATIVE) { null }
         exits += exit(2_050, ApplicationExitInfo.REASON_CRASH_NATIVE) { throw IOException("gone") }
+        exits += exit(2_055, ApplicationExitInfo.REASON_CRASH_NATIVE) { error("system server") }
         exits += exit(2_060, ApplicationExitInfo.REASON_CRASH_NATIVE) {
             ByteArrayInputStream(byteArrayOf(1, 2, 3))
         }
@@ -253,6 +256,18 @@ class ExitInfoReporterTest {
         assertTrue(sent[1].contains("APP_VERSION_NAME"))
     }
 
+    @Test
+    fun `installed version is only trusted for exits since the last update`() {
+        val info = PackageInfo().apply {
+            versionName = "1.1.9"
+            longVersionCode = 19
+            lastUpdateTime = 2_500
+        }
+
+        assertNull(info.versionAt(2_499))
+        assertEquals(ReportAppVersion("1.1.9", 19), info.versionAt(2_500))
+    }
+
     private suspend fun optIn(at: Long) {
         clock = at
         preference().setOptIn(true)
@@ -270,22 +285,19 @@ class ExitInfoReporterTest {
         ).reportPastExits()
     }
 
-    private fun reporter(
-        history: ExitHistory,
-        isDebugBuild: Boolean = false,
-        updatedAt: Long = 0
-    ) = ExitInfoReporter(
-        history = history,
-        preferences = preferences(),
-        isCollectionEnabled = preference(isDebugBuild)::isCollectionEnabled,
-        sender = {
-            sent += it
-            outcome(sent.size)
-        },
-        device = NativeCrashReportTest.DEVICE,
-        versionAt = { ReportAppVersion("1.1.9", 19).takeIf { _ -> it >= updatedAt } },
-        now = { clock }
-    )
+    private fun reporter(history: ExitHistory, isDebugBuild: Boolean = false, updatedAt: Long = 0) =
+        ExitInfoReporter(
+            history = history,
+            preferences = preferences(),
+            isCollectionEnabled = preference(isDebugBuild)::isCollectionEnabled,
+            sender = {
+                sent += it
+                outcome(sent.size)
+            },
+            device = NativeCrashReportTest.DEVICE,
+            versionAt = { ReportAppVersion("1.1.9", 19).takeIf { _ -> it >= updatedAt } },
+            now = { clock }
+        )
 
     private fun preferences() = AppStatePreferences(context, now = { clock })
 

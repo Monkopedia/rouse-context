@@ -136,17 +136,49 @@ class AppStatePreferences(
         it[KEY_CRASH_REPORTING_OPT_IN] ?: false
     }
 
+    /**
+     * Store the choice. Turning it on also sets [lastSeenExitMs] to now, in the
+     * same write, so crashes from before the user agreed are never reported
+     * (#516). Turning it on when it already is leaves that time alone, or a
+     * crash still waiting to be reported would be lost.
+     */
     suspend fun setCrashReportingOptIn(value: Boolean) {
         dataStore.edit { prefs ->
+            val wasOn = prefs[KEY_CRASH_REPORTING_OPT_IN] ?: false
             prefs[KEY_CRASH_REPORTING_OPT_IN] = value
+            if (!value) {
+                prefs.remove(KEY_LAST_SEEN_EXIT_MS)
+            } else if (!wasOn) {
+                prefs[KEY_LAST_SEEN_EXIT_MS] = now()
+            }
         }
     }
 
+    /**
+     * Exits of this app's processes up to this time are dealt with: reported, or
+     * not to be. Null if there is no such time yet. See
+     * `com.rousecontext.app.support.ExitInfoReporter` (#516).
+     */
     suspend fun lastSeenExitMs(): Long? = dataStore.data.first()[KEY_LAST_SEEN_EXIT_MS]
 
-    suspend fun baselineLastSeenExit() = Unit
+    /** Treat every exit up to now as dealt with. Does nothing unless opted in. */
+    suspend fun baselineLastSeenExit() {
+        dataStore.edit { prefs ->
+            if (prefs[KEY_CRASH_REPORTING_OPT_IN] == true) prefs[KEY_LAST_SEEN_EXIT_MS] = now()
+        }
+    }
 
-    suspend fun advanceLastSeenExit(timestampMs: Long) = Unit
+    /**
+     * Move [lastSeenExitMs] forward. Never backward, and not once the user has
+     * opted out, since either would undo what [setCrashReportingOptIn] stored
+     * while a report was being sent.
+     */
+    suspend fun advanceLastSeenExit(timestampMs: Long) {
+        dataStore.edit { prefs ->
+            val current = prefs[KEY_LAST_SEEN_EXIT_MS] ?: return@edit
+            prefs[KEY_LAST_SEEN_EXIT_MS] = maxOf(current, timestampMs)
+        }
+    }
 
     /**
      * Whether the first-run crash-reporting consent sheet has already been

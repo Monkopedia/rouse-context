@@ -5,10 +5,14 @@ on:
     branches: [main]
     paths:
       - 'relay/**'
+      # Payloads the app's tests pin and relay/tests/native_crash_test.rs reads.
+      - 'app/src/test/resources/native-crash/**'
       - '.github/workflows/relay-ci.yml'
   pull_request:
     paths:
       - 'relay/**'
+      # Payloads the app's tests pin and relay/tests/native_crash_test.rs reads.
+      - 'app/src/test/resources/native-crash/**'
       - '.github/workflows/relay-ci.yml'
 
 jobs:
