@@ -172,6 +172,8 @@ What it proves, one step each:
   deliver the wake instead. To the relay the push failed, so it drops the
   client's first call; the client's second try is the one that is answered. The
   app's own receiver and wake path are real.
+- **A cold wake.** The app is off screen and idle when it is woken, but its
+  process is still running and the emulator is awake.
 - **Kotlin and Java crash reports.** The app sends uncaught exceptions through
   ACRA. The run never causes one; only native crash reports are checked.
 - **The certificate authority.** `fake_acme.py` signs with a throwaway CA and
