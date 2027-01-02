@@ -143,9 +143,10 @@ class Run:
         time.sleep(1)
         device.screenshot("url-copied")
         # Another app reads it, as pasting it elsewhere would.
-        check_equal(device.helper(WRITER_A, "clipboard"), self.url, "the clipboard")
+        pasted = device.helper(WRITER_A, "clipboard")
         device.sh("input keyevent BACK")
         device.wait_for("Copy URL")
+        check_equal(pasted, self.url, "the clipboard")
 
     def wake(self):
         """Delivers a wake push if the phone has no tunnel open."""

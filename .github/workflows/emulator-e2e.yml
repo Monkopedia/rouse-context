@@ -5,9 +5,9 @@ name: Emulator E2E
 # docs/agent-quickstart.md.
 on:
   workflow_dispatch:
-  # TEMPORARY while developing on this branch; removed before the PR is ready.
+  # Release tags too. This runs beside release.yml and does not hold it up.
   push:
-    branches: [emulator-e2e]
+    tags: ['v*']
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

@@ -139,8 +139,9 @@ listing, written by `ListingScreenshotTest`), `notifications/screenshots/`.
 
 `.github/workflows/emulator-e2e.yml` (#1012) installs the FOSS **release** build
 on an Android 16 (API 36) emulator and uses it through its UI, against a relay
-started in the same job. It is not a required check. Start it from the Actions
-tab or with `gh workflow run emulator-e2e.yml --ref <branch>`.
+started in the same job. It is not a required check and does not hold up a
+release. It runs on `v*` tags, and by hand from the Actions tab or with
+`gh workflow run emulator-e2e.yml --ref <branch>`. It takes about 15 minutes.
 
 What it proves, one step each:
 
