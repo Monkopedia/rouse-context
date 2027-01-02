@@ -96,6 +96,8 @@ internal class QueryHealthDataTool(private val repository: HealthConnectReposito
     override val description =
         "Query Health Connect records by type and time range; " +
             "see list_record_types for types. " +
+            "Steps are daily totals; their start_time/end_time are the bounds of the " +
+            "day within the range, not when steps were taken. " +
             "Returns raw records when the range holds no more than the cap " +
             "(limit, else 500). When it holds more, the records that fit would be " +
             "only the range's earliest slice, so the answer is instead per-period " +
@@ -274,7 +276,13 @@ internal class QueryHealthDataTool(private val repository: HealthConnectReposito
 
 internal class GetHealthSummaryTool(private val repository: HealthConnectRepository) : McpTool() {
     override val name = "get_health_summary"
-    override val description = "Health summary across permitted types for a period."
+    override val description =
+        "Health summary across permitted types for a period. " +
+            "sleep_hours is time asleep (awake stages excluded) within the period only, so " +
+            "period=today starts at midnight and misses sleep before it. For a whole night, " +
+            "call query_health_data with record_type=SleepSession and 'since' set to a " +
+            "datetime before bedtime; sessions are selected by their start time and " +
+            "include awake stages."
 
     val period by stringParam("period", PeriodParser.PERIOD_DESCRIPTION).required()
 

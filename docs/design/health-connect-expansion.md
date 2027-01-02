@@ -25,7 +25,9 @@ Generic query for any record type.
 - **Returns**: `{record_type, count, total_count, downsampled, records}` where `records` is a
   type-specific array. Each record has at minimum `{start_time, end_time}` plus type-specific fields.
 - Examples:
-  - Steps: `{start_time, end_time, count}` (per-day rollup)
+  - Steps: `{start_time, end_time, date, count}` (per-day rollup, totalled by Health Connect so
+    steps counted by several apps are not added twice; `start_time`/`end_time` are the bounds of the
+    day within the requested range, not the first and last step)
   - HeartRate: `{time, bpm}`
   - SleepSession: `{start_time, end_time, stages: [{stage, start, end}]}`
   - Weight: `{time, kg}`
@@ -64,6 +66,12 @@ anyway for the rest.
 High-level health summary across multiple data types.
 - **Params**: `period` ("today", "week", "month")
 - **Returns**: `{steps_total, avg_heart_rate, sleep_hours, weight_latest, active_minutes, ...}` — includes whatever data types have permission and data
+- `steps_total` and `sleep_hours` are totalled by Health Connect, which counts each moment once even
+  when several apps recorded it.
+- `sleep_hours` is time asleep (awake stages excluded) within the period only. `today` starts at
+  midnight, so sleep before midnight is not in it. For a whole night, use `query_health_data` with
+  `record_type: "SleepSession"` and a `since` datetime before bedtime: sessions are selected by their
+  start time and returned whole, including awake stages.
 
 ## Record Type Registry
 
