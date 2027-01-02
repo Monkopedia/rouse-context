@@ -15,3 +15,6 @@ relay/target/
 # Only the *.example templates are tracked.
 .signing/*
 !.signing/release.properties.example
+
+# Emulator end-to-end driver (#1012)
+emulator-tests/driver/__pycache__/
