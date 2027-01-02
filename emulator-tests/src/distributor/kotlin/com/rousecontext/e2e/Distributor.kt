@@ -20,9 +20,9 @@ class DistributorActivity : Activity() {
 
 /**
  * The distributor side of the UnifiedPush protocol, without a push server: it
- * hands out an endpoint under a name that does not resolve, and delivers a
- * message only when the test driver broadcasts `com.rousecontext.e2e.PUSH`.
- * So the relay's own push to the phone is NOT exercised.
+ * hands out an endpoint where the test driver listens, and delivers a message
+ * only when the driver broadcasts `com.rousecontext.e2e.PUSH`. The driver does
+ * that when the relay tries to push; see `driver/push_server.py`.
  */
 class DistributorReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {

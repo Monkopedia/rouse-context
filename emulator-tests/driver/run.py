@@ -2,6 +2,7 @@
 
 import argparse
 import datetime
+import http.client
 import os
 import re
 import sys
@@ -9,10 +10,11 @@ import time
 import traceback
 
 from backend import Backend
-from crash_checks import CrashChecks
+from crash_checks import CrashChecks, app_deaths
 from device import APP, Device
 from hosts import DOMAIN
 from mcp_client import McpClient
+from push_server import PushServer
 
 DISTRIBUTOR = "com.rousecontext.e2e.distributor"
 WRITER_A = "com.rousecontext.e2e.writera"
@@ -56,6 +58,7 @@ class Run:
         self.device = Device(args.out)
         self.backend = Backend(args.relay, f"{args.out}/backend")
         self.crashes = CrashChecks(self.device, self.backend, note)
+        self.push_server = PushServer(self.deliver_wake)
         self.url = self.client = None
         self.results = {}
 
@@ -123,6 +126,18 @@ class Run:
         check_equal((stats["register_calls"], stats["register_certs_calls"]), (1, 1),
                     "registrations and certificate requests")
 
+    def allow_background(self):
+        """What Home asks for: without it Android blocks waking the FOSS app."""
+        device = self.device
+        device.tap("Fix this")
+        device.wait_for("Allow")
+        device.screenshot("battery-dialog")
+        device.tap("Allow")
+        device.wait_for("Add your first")
+        exempt = device.sh("dumpsys deviceidle whitelist")
+        check_equal(f",{APP}," in exempt, True, "exempt from battery optimization")
+        check_equal(device.find("Battery optimization is on"), None, "the battery banner")
+
     def add_health(self):
         device = self.device
         device.tap("Add your first")
@@ -148,21 +163,37 @@ class Run:
         device.wait_for("Copy URL")
         check_equal(pasted, self.url, "the clipboard")
 
-    def wake(self):
-        """Delivers a wake push if the phone has no tunnel open."""
-        subdomain = self.client.host.split(".")[1]
-        if self.backend.wait_for_tunnel(subdomain, 1):
-            return
-        self.device.sh(f"am broadcast -n {DISTRIBUTOR}/com.rousecontext.e2e.DistributorReceiver"
-                       " -a com.rousecontext.e2e.PUSH --es message '{\"type\":\"wake\"}'")
-        if not self.backend.wait_for_tunnel(subdomain, 60):
-            raise AssertionError("the phone opened no tunnel after the wake push")
+    def deliver_wake(self):
+        """The distributor app's part of a push, run when the relay tries to send one."""
+        self.device.sh(
+            f"am broadcast -n {DISTRIBUTOR}/com.rousecontext.e2e.DistributorReceiver"
+            " -a com.rousecontext.e2e.PUSH --es message '{\"type\":\"wake\"}'")
+
+    def has_tunnel(self):
+        return self.backend.wait_for_tunnel(self.client.host.split(".")[1], 0)
+
+    def through_wake(self, call):
+        """Runs a client call that can only succeed by waking the phone."""
+        check_equal(self.has_tunnel(), False, "a tunnel before the call")
+        pushes, upgrades = self.push_server.attempts, self.backend.upgrades()
+        try:
+            call()
+        except (OSError, http.client.HTTPException) as error:
+            # Expected, see push_server.py: the relay thinks its push failed.
+            note(f"the relay hung up after trying to push: {error!r}")
+        else:
+            raise AssertionError("the call was answered without waking the phone")
+        check_equal(self.push_server.attempts - pushes, 1, "pushes the call caused")
+        # The relay holds this one until the phone is there.
+        result = call()
+        check_equal(self.push_server.attempts - pushes, 1, "pushes after the second try")
+        check_equal(self.backend.upgrades() - upgrades, 1, "tunnels the phone opened")
+        return result
 
     def authorize_client(self):
         device = self.device
         self.client = McpClient(self.url, self.backend.dir / "ca.pem")
-        self.wake()
-        self.client.discover()
+        self.through_wake(self.client.discover)
         check_equal(self.client.rpc("tools/list")[0], 401, "status without a token")
         code = self.client.begin_authorization("Emulator E2E")
         device.wait_for(re.escape(code), timeout=30)
@@ -174,11 +205,27 @@ class Run:
         self.client.finish_authorization()
         device.wait_for("Authorized Clients")
 
-    def call_health_tools(self):
-        # As in real use: the app is not on screen.
+    def wake_from_background(self):
+        """The normal case: the app is off screen and has closed its tunnel."""
         self.device.sh("input keyevent HOME")
-        self.wake()
-        note(f"server: {self.client.initialize()['serverInfo']}")
+        pid = self.device.pid(APP)
+        started = time.monotonic()
+        # The app hangs up by itself 30 s after the last useful request.
+        while self.has_tunnel():
+            if time.monotonic() - started > 180:
+                raise AssertionError("the app never closed its idle tunnel")
+            time.sleep(2)
+        note(f"the tunnel closed by itself {time.monotonic() - started:.0f} s after HOME")
+        check_equal(self.device.pid(APP), pid, "the app's process")
+        note(f"server: {self.through_wake(self.client.initialize)['serverInfo']}")
+        self.check_off_screen()
+
+    def check_off_screen(self):
+        resumed = self.device.sh("dumpsys activity activities | grep -i ResumedActivity")
+        check_equal(f"{APP}/" in resumed, False, "the app on screen")
+
+    def call_health_tools(self):
+        # Still in the session that woke the phone.
         _, listed = self.client.rpc("tools/list")
         note(f"tools: {sorted(tool['name'] for tool in listed['tools'])}")
         summary = self.client.tool("get_health_summary", period="week")
@@ -189,6 +236,7 @@ class Run:
             "query_health_data", record_type="Steps",
             since=YESTERDAY.date().isoformat(), until=TODAY.date().isoformat())
         note(f"daily steps: {daily}")
+        self.check_off_screen()
         check_equal([day["count"] for day in daily["records"]], [EXPECTED_STEPS],
                     "the daily step totals")
         # Health Connect again, now over the days the summary covers.
@@ -198,10 +246,7 @@ class Run:
 
     def app_never_crashed(self):
         """Until here nothing crashed it on purpose."""
-        log = self.device.adb("logcat", "-d", "-b", "main,system,crash")
-        trouble = [line for line in log.splitlines()
-                   if re.search(rf"Process: {APP}\b|ANR in {APP}\b", line)]
-        check_equal(trouble, [], "crashes and ANRs of the app")
+        check_equal(app_deaths(self.device), {}, "crashes and ANRs of the app, {pid: reason}")
 
     # ---- running them ----
 
@@ -223,14 +268,18 @@ class Run:
 
     def run(self):
         self.backend.start()
+        self.push_server.start()
         self.device.prepare(self.backend.dir / "ca.pem")
         crashes = self.crashes
         self.step("write-health-data", self.write_health_data)
         self.step("sign-up", self.sign_up)
+        self.step("allow-background", self.allow_background, ["sign-up"])
         self.step("add-health", self.add_health, ["write-health-data", "sign-up"])
         self.step("copy-url", self.copy_url, ["add-health"])
         self.step("authorize-client", self.authorize_client, ["add-health"])
-        self.step("health-tools", self.call_health_tools, ["authorize-client"])
+        self.step("wake-from-background", self.wake_from_background,
+                  ["authorize-client", "allow-background"])
+        self.step("health-tools", self.call_health_tools, ["wake-from-background"])
         self.step("app-never-crashed", self.app_never_crashed)
         self.step("crash-before-opt-in", crashes.before_opt_in, ["sign-up"])
         self.step("crash-sent-once", crashes.once_per_crash, ["crash-before-opt-in"])

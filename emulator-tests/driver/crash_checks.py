@@ -1,6 +1,10 @@
 """What reaches the relay's /crash endpoint, and what must not (#1011).
 
-Only native crashes are reported, only after the user opted in, and each once.
+The FOSS app reports crashes in two ways. ACRA sends uncaught Kotlin and Java
+exceptions; this run never causes one, so that is NOT covered. Native crashes,
+which ACRA cannot see, are sent on the next launch. They are what is checked
+here: sent only after the user opted in, and each once.
+
 The crash is a SIGSEGV sent from outside: Android handles it like any other
 native crash, with a tombstone and a "native crash" exit record.
 """
@@ -14,7 +18,7 @@ from device import APP
 
 ACTIVITY = ".app.MainActivity"
 # android.app.ApplicationExitInfo
-CRASH_NATIVE, ANR = 5, 6
+CRASH, CRASH_NATIVE, ANR = 4, 5, 6
 # How long a report that should not exist gets to show up. A wanted one took
 # under two seconds while this was written; `crash-sent-once` prints how long.
 SILENCE = 20
@@ -29,6 +33,12 @@ FRAME = re.compile(r"\tat (unknown|[\w.+|-]+(\+0x[0-9a-f]+|![^()]+\(\+0x[0-9a-f]
 def check(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+def app_deaths(device):
+    """Crashes, native crashes and ANRs of the app, from Android's own records."""
+    return {pid: reason for pid, reason in device.exits(APP).items()
+            if reason in (CRASH, CRASH_NATIVE, ANR)}
 
 
 class CrashChecks:
@@ -86,6 +96,10 @@ class CrashChecks:
         self.restart()
         time.sleep(5)
         self.crash()
+        # The check behind `app-never-crashed` must notice this one.
+        deaths = app_deaths(self.device)
+        check(list(deaths.values()) == [CRASH_NATIVE], f"one native crash, recorded as {deaths}")
+        self.note(f"deaths of the app after a native crash: {deaths}")
         self.launch()
         self._expect_total(0, "relaunch after a crash while opted out")
         self.device.tap("Settings")

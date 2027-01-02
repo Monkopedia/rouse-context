@@ -139,9 +139,11 @@ listing, written by `ListingScreenshotTest`), `notifications/screenshots/`.
 
 `.github/workflows/emulator-e2e.yml` (#1012) installs the FOSS **release** build
 on an Android 16 (API 36) emulator and uses it through its UI, against a relay
-started in the same job. It is not a required check and does not hold up a
-release. It runs on `v*` tags, and by hand from the Actions tab or with
-`gh workflow run emulator-e2e.yml --ref <branch>`. It takes about 15 minutes.
+started in the same job. It takes about 15 minutes. Start it from the Actions tab
+or with `gh workflow run emulator-e2e.yml --ref <branch>`. It also runs on `v*`
+tags, but is not a required check and does not hold up a release: on a tag the
+result arrives while or after `release.yml` publishes. **To use it as a
+pre-release check, dispatch it on the release commit before tagging.**
 
 What it proves, one step each:
 
@@ -149,12 +151,14 @@ What it proves, one step each:
 |---|---|
 | `write-health-data` | Two other apps put overlapping steps, and a night with an awake stage, into Health Connect. Its own totals are the expected 1400 steps and 7 h. |
 | `sign-up` | Onboarding registers with the relay and gets a certificate. |
+| `allow-background` | The Home banner's "Fix this" gets the battery exemption that waking the FOSS app needs. |
 | `add-health` | Health Connect is added in the UI, with its permissions granted on Android's own screen. |
 | `copy-url` | After the copy button, another app reads the URL that is on screen from the clipboard. |
-| `authorize-client` | An MCP client outside the phone is refused without a token, then approved on the phone (OAuth code flow), through the relay's SNI passthrough and the tunnel. |
-| `health-tools` | With the app off screen, `steps_total`, the daily step total and `sleep_hours` are the expected numbers. |
-| `app-never-crashed` | No crash or ANR of the app up to here. |
-| `crash-before-opt-in` | A native crash while opted out is not sent, also not after opting in. |
+| `authorize-client` | A client outside the phone wakes it, is refused without a token, then approved on the phone (OAuth code flow), through the relay's SNI passthrough and the tunnel. |
+| `wake-from-background` | With the app off screen and its tunnel closed by its own idle timeout, an MCP call makes the relay try to push once, and the phone opens one new tunnel, over which the call is answered. |
+| `health-tools` | Still off screen, `steps_total`, the daily step total and `sleep_hours` are the expected numbers. |
+| `app-never-crashed` | Android recorded no crash, native crash or ANR of the app up to here. |
+| `crash-before-opt-in` | A native crash while opted out is not sent, also not after opting in. It also checks that `app-never-crashed` would have noticed it. |
 | `crash-sent-once` | After opting in, a native crash and a relaunch send one report with exactly the expected fields and headers. A second relaunch sends nothing. |
 | `anr-not-sent` | An ANR is not sent. |
 | `crash-quick-relaunch` | A crash is reported once even if the app is reopened immediately. |
@@ -162,9 +166,14 @@ What it proves, one step each:
 
 **Not covered**, because something stands in for it:
 
-- **Push delivery.** `:emulator-tests` has a small UnifiedPush distributor app;
-  the driver tells it when to deliver a wake. The app's own receiver and wake
-  path are real, the relay's push to a push server is not exercised.
+- **Push delivery.** The relay connects to a stand-in push server, but trusts
+  only public certificate authorities, so the request itself never gets through.
+  On each attempt the driver has a small distributor app (`:emulator-tests`)
+  deliver the wake instead. To the relay the push failed, so it drops the
+  client's first call; the client's second try is the one that is answered. The
+  app's own receiver and wake path are real.
+- **Kotlin and Java crash reports.** The app sends uncaught exceptions through
+  ACRA. The run never causes one; only native crash reports are checked.
 - **The certificate authority.** `fake_acme.py` signs with a throwaway CA and
   reports every authorization as already valid, so DNS-01 and Cloudflare are not
   exercised. That CA is added to the emulator's system store, not to the app.

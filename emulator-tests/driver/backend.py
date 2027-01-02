@@ -95,6 +95,10 @@ class Backend:
         with urllib.request.urlopen(f"http://127.0.0.1:{ADMIN_PORT}{path}", timeout=timeout) as r:
             return json.load(r)
 
+    def upgrades(self):
+        """How often a phone has opened a tunnel."""
+        return self.log("relay").count("Device WebSocket upgrade accepted")
+
     def check_never_live(self):
         """Fails if the emulator looked up the live domain, or if the log proves nothing."""
         queries = [line.split()[1] for line in self.log("dns").splitlines()

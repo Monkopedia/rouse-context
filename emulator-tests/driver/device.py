@@ -179,7 +179,7 @@ class Device:
         text = self.sh(f"dumpsys activity exit-info {package}")
         return {int(pid): int(reason) for pid, process, reason in re.findall(
             r"pid=(\d+) .*?process=(\S+) reason=(\d+)", text, re.DOTALL)
-            if process == package}
+            if process.split(":")[0] == package}
 
     def screenshot(self, name):
         self.shots += 1

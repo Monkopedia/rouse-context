@@ -97,10 +97,13 @@ jobs:
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Allow low ports and dead-end the live relay
+      - name: Set up names and ports
         run: |
           sudo sysctl -w net.ipv4.ip_unprivileged_port_start=53
           echo '0.0.0.0 relay.rousecontext.com' | sudo tee -a /etc/hosts
+          # See PUSH_ADDRESS in emulator-tests/driver/hosts.py.
+          sudo ip address add 203.0.113.1/32 dev lo
+          echo '203.0.113.1 push.rouse-e2e.test' | sudo tee -a /etc/hosts
       - name: Create the emulator
         run: |
           set -euo pipefail
