@@ -23,7 +23,7 @@ fun interface ReportSender {
 /**
  * POSTs a report to the relay's `/crash` endpoint, the one ACRA uses.
  *
- * Not sent through ACRA: it would add its 27 report fields to the payload, and
+ * Not sent through ACRA: it would add its own report fields to the payload, and
  * it sends from another process without saying whether that worked, which the
  * caller needs in order to report each exit once.
  */
