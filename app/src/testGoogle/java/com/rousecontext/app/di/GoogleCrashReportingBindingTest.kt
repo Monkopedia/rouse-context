@@ -1,7 +1,9 @@
 package com.rousecontext.app.di
 
+import com.rousecontext.app.support.PastExitReporter
 import org.junit.After
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.koin.core.context.startKoin
@@ -27,5 +29,13 @@ class GoogleCrashReportingBindingTest {
         val koin = startKoin { modules(distributionModule) }.koin
 
         assertFalse(koin.get<Boolean>(named("crashReportingRequiresOptIn")))
+    }
+
+    /** Issue #516 is FOSS only: Crashlytics covers native crashes here. */
+    @Test
+    fun `google does not report past exits itself`() {
+        val koin = startKoin { modules(distributionModule) }.koin
+
+        assertNull(koin.getOrNull<PastExitReporter>())
     }
 }

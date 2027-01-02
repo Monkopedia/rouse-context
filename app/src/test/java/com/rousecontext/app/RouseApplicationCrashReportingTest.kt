@@ -85,6 +85,20 @@ class RouseApplicationCrashReportingTest {
         assertEquals(listOf(false), crashReporter.collectionEnabledCalls)
     }
 
+    /** Issue #516: the startup hook is the only caller, so nothing else would notice. */
+    @Test
+    fun `app start reports past exits after applying the stored choice`() = runTest {
+        val crashReporter = RecordingCrashReporter()
+        var appliedFirst: Boolean? = null
+
+        RouseApplication().configureCrashReporting(
+            fossPreference(crashReporter),
+            pastExits = { appliedFirst = crashReporter.collectionEnabledCalls.isNotEmpty() }
+        )
+
+        assertEquals(true, appliedFirst)
+    }
+
     private fun fossPreference(crashReporter: CrashReporter, isDebugBuild: Boolean = false) =
         CrashReportingPreference(
             preferences = AppStatePreferences(context),

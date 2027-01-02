@@ -1,9 +1,13 @@
 package com.rousecontext.app.support
 
+import android.util.Log
 import com.rousecontext.api.CrashReporter
 import com.rousecontext.app.BuildConfig
 import com.rousecontext.app.state.AppStatePreferences
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 
 /**
  * The single place that decides whether crash reports may leave the device,
@@ -32,12 +36,15 @@ import kotlinx.coroutines.flow.Flow
  *   so flipping it here would leave collection off with no way to turn it on.
  * @param isDebugBuild debug builds never phone home regardless of consent, so
  *   local repros do not open spurious issues.
+ * @param exitHistory on distributions that report past exits (#516), used to
+ *   note which ones were already there when the user opts in. Null elsewhere.
  */
 class CrashReportingPreference(
     private val preferences: AppStatePreferences,
     private val crashReporter: CrashReporter,
     private val requiresOptIn: Boolean,
-    private val isDebugBuild: Boolean = BuildConfig.DEBUG
+    private val isDebugBuild: Boolean = BuildConfig.DEBUG,
+    private val exitHistory: ExitHistory? = null
 ) {
 
     /**
@@ -71,7 +78,7 @@ class CrashReportingPreference(
      * on covers a crash in this session rather than only after a restart.
      */
     suspend fun setOptIn(enabled: Boolean) {
-        preferences.setCrashReportingOptIn(enabled)
+        preferences.setCrashReportingOptIn(enabled, if (enabled) presentExits() else null)
         applyToReporter()
     }
 
@@ -81,9 +88,33 @@ class CrashReportingPreference(
      * relaunch instead of being overwritten by the build variant.
      */
     suspend fun applyToReporter() {
-        crashReporter.setCollectionEnabled(collectionEnabled(preferences.crashReportingOptIn()))
+        crashReporter.setCollectionEnabled(isCollectionEnabled())
+    }
+
+    /** Whether reports may leave the device right now, read from the stored choice. */
+    suspend fun isCollectionEnabled(): Boolean =
+        collectionEnabled(preferences.crashReportingOptIn())
+
+    /** Null if there is no history here, or it could not be read. */
+    private suspend fun presentExits(): List<ExitId>? = exitHistory?.let { history ->
+        withContext(Dispatchers.IO) {
+            try {
+                history.exits().map { it.id }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // The choice itself must still be stored. Without a baseline
+                // the next launch starts one and sends nothing itself.
+                Log.w(TAG, "Could not read past exits while opting in", e)
+                null
+            }
+        }
     }
 
     private fun collectionEnabled(optedIn: Boolean): Boolean =
         !isDebugBuild && (optedIn || !requiresOptIn)
+
+    private companion object {
+        const val TAG = "CrashReportingPref"
+    }
 }

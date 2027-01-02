@@ -380,7 +380,8 @@ val appModule = module {
         CrashReportingPreference(
             preferences = get(),
             crashReporter = get(),
-            requiresOptIn = get(named("crashReportingRequiresOptIn"))
+            requiresOptIn = get(named("crashReportingRequiresOptIn")),
+            exitHistory = getOrNull()
         )
     }
 

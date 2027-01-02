@@ -14,6 +14,72 @@ Newest entries on top.
 
 ---
 
+## 2027-01-01 — FOSS crash reports also cover native crashes; ANRs wait (#516)
+
+**Scope: native crashes only.** ANR (freeze) reporting is not in this change.
+It waits on #1008, because the opt-in text says "crashes" and does not mention
+freezes.
+
+**Decision:** On the FOSS distribution, if the user has turned on "Send crash
+reports", a native crash (`REASON_CRASH_NATIVE`) is reported to the relay's
+`/crash` endpoint at the next app launch, and becomes an issue on the public
+tracker like any other crash report. No screen, string, prompt or default
+changes.
+
+- **Same opt-in as #546.** Without it nothing is read, kept or sent. Crashes
+  from before the user opted in are not sent, with the one exception below:
+  opting in notes the time and which crashes are already on record. Someone who
+  opted in on an earlier version starts from their first launch of this one.
+- **Known exception:** a crash from before the opt-in can still be sent if all
+  three of these hold: it was stamped in the future because the phone's clock was
+  ahead, Android left it out of its list at opt-in, and no launch saw it until
+  the clock had caught up with that time.
+- **Otherwise, if a wrong clock leaves it unclear when a crash happened, it is
+  not reported.** Losing a report is better than sending one without consent.
+- **Only an extract leaves the device:** the signal name, the crashing thread's
+  frames (library file name, function name, offset in the library), and the app
+  version, Android version, device model, brand and package name. Memory,
+  registers, thread names, file paths, the command line and logs are not read.
+- **`REASON_LOW_MEMORY` and `REASON_SIGNALED` stay out**, as ruled on
+  2026-08-26. Android killing a background app is normal, and a channel that
+  reports it teaches its reader to ignore it.
+- A native crash with no usable trace is not reported. That is every one on
+  Android 11, which keeps no native traces.
+
+**Approved by:** Jason, in two rulings recorded on #516 by the decision desk.
+
+- 2026-08-26, *"sure, that sounds reasonable"*, to: report `REASON_ANR` and
+  `REASON_CRASH_NATIVE`, not `REASON_LOW_MEMORY` or `REASON_SIGNALED`, and check
+  the sanitizer against a full thread dump first.
+- 2026-11-01, *"Sure"*, to: write this entry in the implementation PR and start,
+  with the on-device check as a manual follow-up. The same opt-in gate and
+  deduplication across launches were carried as conditions.
+
+Neither ruling covered the opt-in wording for ANRs. That question is #1008.
+
+**Context:** ACRA hooks uncaught exceptions, so a native crash in a FOSS build
+left no report anywhere. Android records why each process died and returns it on
+the next launch.
+
+**Alternatives considered:**
+- **Ship ANRs in the same change.** Held: the text users agreed to would not
+  describe what is sent.
+- **Send the whole tombstone and let the relay redact it.** Rejected. It holds
+  memory contents, thread names and log lines, and the relay has no rule for
+  hostnames or short secrets.
+- **Report only the signal when there is no trace.** Rejected: every segfault
+  would land on one issue.
+
+**Trade-off accepted:** The report arrives at the next launch, not at the crash.
+If the relay receives one but its answer is lost, it is sent again and the relay
+groups it with the first. Some crashes around a clock change are never reported.
+
+**Relevant:**
+- Issues: `#516`, `#1008` (ANR wording), `#546` (the opt-in), `#464` (ACRA).
+- Code: `ExitInfoReporter.kt`, `NativeCrashReport.kt`, `NativeTombstone.kt`.
+
+---
+
 ## 2026-12-12 — Notification history retention is enforced, retroactively
 
 **Decision:** The Notifications retention setting (1 day / 1 week / 1 month /

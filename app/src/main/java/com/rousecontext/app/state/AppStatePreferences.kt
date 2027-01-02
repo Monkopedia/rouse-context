@@ -6,7 +6,10 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.rousecontext.app.support.ExitBaseline
+import com.rousecontext.app.support.ExitId
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -19,7 +22,10 @@ private val Context.appStateDataStore: DataStore<Preferences>
  * security-check schedule knobs. Replaces the legacy `rouse_settings`
  * SharedPreferences file (see issue #116).
  */
-class AppStatePreferences(private val context: Context) {
+class AppStatePreferences(
+    private val context: Context,
+    private val now: () -> Long = System::currentTimeMillis
+) {
 
     private val dataStore get() = context.appStateDataStore
 
@@ -132,9 +138,49 @@ class AppStatePreferences(private val context: Context) {
         it[KEY_CRASH_REPORTING_OPT_IN] ?: false
     }
 
-    suspend fun setCrashReportingOptIn(value: Boolean) {
+    /**
+     * Store the choice. Turning it on also starts a new [exitBaseline] in the
+     * same write, so crashes from before the user agreed are not reported (#516;
+     * [ExitBaseline] describes the one exception). Turning it on when it already
+     * is leaves that alone, or a crash still waiting to be reported would be lost.
+     *
+     * @param presentExits exits the platform lists now, or null if not known.
+     *   Then no baseline is stored, and the next launch has to start one.
+     */
+    suspend fun setCrashReportingOptIn(value: Boolean, presentExits: List<ExitId>? = null) {
         dataStore.edit { prefs ->
+            val wasOn = prefs[KEY_CRASH_REPORTING_OPT_IN] ?: false
             prefs[KEY_CRASH_REPORTING_OPT_IN] = value
+            if (!value) {
+                prefs.remove(KEY_EXIT_BASELINE)
+            } else if (!wasOn && presentExits != null) {
+                prefs[KEY_EXIT_BASELINE] =
+                    ExitBaseline(now(), emptyList()).plusSeen(presentExits).encode()
+            }
+        }
+    }
+
+    /** Null if there is none yet, or the user has not opted in. */
+    suspend fun exitBaseline(): ExitBaseline? =
+        dataStore.data.first()[KEY_EXIT_BASELINE]?.let(ExitBaseline::decode)
+
+    /**
+     * Start counting from now, with [presentExits] and everything seen before
+     * done with. Does nothing unless opted in.
+     */
+    suspend fun restartExitBaseline(presentExits: List<ExitId>) {
+        dataStore.edit { prefs ->
+            if (prefs[KEY_CRASH_REPORTING_OPT_IN] != true) return@edit
+            val known = prefs[KEY_EXIT_BASELINE]?.let(ExitBaseline::decode)?.seen.orEmpty()
+            prefs[KEY_EXIT_BASELINE] = ExitBaseline(now(), known).plusSeen(presentExits).encode()
+        }
+    }
+
+    /** Record that [exits] must not be reported (again). */
+    suspend fun markExitsSeen(exits: List<ExitId>) {
+        dataStore.edit { prefs ->
+            val current = prefs[KEY_EXIT_BASELINE]?.let(ExitBaseline::decode) ?: return@edit
+            prefs[KEY_EXIT_BASELINE] = current.plusSeen(exits).encode()
         }
     }
 
@@ -174,8 +220,14 @@ class AppStatePreferences(private val context: Context) {
             prefs.remove(KEY_IGNORE_DAILY_TIME_LIMIT)
             prefs.remove(KEY_CRASH_REPORTING_OPT_IN)
             prefs.remove(KEY_CRASH_REPORTING_CONSENT_ASKED)
+            prefs.remove(KEY_EXIT_BASELINE)
         }
         syncMirror.edit().clear().commit()
+    }
+
+    /** Test-only helper: the state of a user who opted in before #516 shipped. */
+    internal suspend fun clearExitBaselineForTest() {
+        dataStore.edit { it.remove(KEY_EXIT_BASELINE) }
     }
 
     companion object {
@@ -206,5 +258,6 @@ class AppStatePreferences(private val context: Context) {
             booleanPreferencesKey("crash_reporting_opt_in")
         private val KEY_CRASH_REPORTING_CONSENT_ASKED =
             booleanPreferencesKey("crash_reporting_consent_asked")
+        private val KEY_EXIT_BASELINE = stringPreferencesKey("exit_baseline")
     }
 }

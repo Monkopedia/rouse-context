@@ -96,7 +96,7 @@ object CrashReporterInitializer {
      * uses. Always HTTPS; includes an explicit port only when it isn't the
      * standard 443 (e.g. a self-hosting fork or a dev relay).
      */
-    private fun crashReportUri(): String {
+    internal fun crashReportUri(): String {
         val host = BuildConfig.RELAY_HOST
         val port = BuildConfig.RELAY_PORT
         val authority = if (port == 443) host else "$host:$port"

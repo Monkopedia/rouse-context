@@ -19,7 +19,7 @@ built APK.
 | | **FOSS** (default build) | **Google** (`-Pgoogle`) |
 |---|---|---|
 | Background wake | [UnifiedPush](https://unifiedpush.org/) | Firebase Cloud Messaging |
-| Crash reporting | ACRA → relay `POST /crash` | Firebase Crashlytics |
+| Crash reporting | ACRA → relay `POST /crash`, plus native crashes read from Android's exit history (API 31+) | Firebase Crashlytics |
 | Google Play Services / Firebase code | none | yes |
 | `google-services.json` required to build | no | yes |
 | Build command | `./gradlew :app:assembleRelease` | `./gradlew :app:assembleRelease -Pgoogle` |
