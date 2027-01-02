@@ -7,6 +7,14 @@ import androidx.core.content.pm.PackageInfoCompat
 import com.rousecontext.app.state.AppStatePreferences
 import org.acra.ACRA
 
+/** Empty below API 30, which keeps no exit history. */
+internal fun exitHistory(context: Context): ExitHistory =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        AndroidExitHistory(context)
+    } else {
+        ExitHistory { emptyList() }
+    }
+
 /**
  * The [PastExitReporter] for this process. Does nothing below API 30, which has
  * no exit history, and in ACRA's `:acra` sender process: that one runs
@@ -14,6 +22,7 @@ import org.acra.ACRA
  */
 internal fun pastExitReporter(
     context: Context,
+    history: ExitHistory,
     preferences: AppStatePreferences,
     crashReportingPreference: CrashReportingPreference
 ): PastExitReporter {
@@ -21,7 +30,7 @@ internal fun pastExitReporter(
         return PastExitReporter { }
     }
     return ExitInfoReporter(
-        history = AndroidExitHistory(context),
+        history = history,
         preferences = preferences,
         isCollectionEnabled = crashReportingPreference::isCollectionEnabled,
         sender = RelayCrashSender(CrashReporterInitializer.crashReportUri()),

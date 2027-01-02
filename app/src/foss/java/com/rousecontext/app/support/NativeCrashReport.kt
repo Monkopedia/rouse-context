@@ -114,6 +114,10 @@ object NativeCrashReport {
     private val NOT_SYMBOL_CHARS = Regex("""[^A-Za-z0-9_$.:<>~,*&\[\]+= -]""")
     private val MODULE_NAME = Regex("""[A-Za-z0-9_.+-]{1,80}""")
 
+    /**
+     * Not `/data/dalvik-cache/`: file names there are flattened paths, which can
+     * hold another app's package name.
+     */
     private val CODE_DIRECTORIES = listOf(
         "/system/",
         "/system_ext/",
@@ -122,7 +126,6 @@ object NativeCrashReport {
         "/product/",
         "/odm/",
         "/data/app/",
-        "/data/dalvik-cache/",
         "/data/misc/apexdata/"
     )
 

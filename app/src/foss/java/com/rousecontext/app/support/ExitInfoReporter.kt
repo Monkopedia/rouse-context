@@ -17,20 +17,22 @@ import kotlinx.coroutines.withContext
  * ## Consent
  *
  * Behind the same opt-in as crash reports (#546). Without it nothing is read
- * from the platform. Opting in also stores the current time as the last-seen
- * exit, so a crash from before then is never sent. A user who opted in on a
- * version without this class has no such time; the first launch stores one and
- * sends nothing.
+ * from the platform. Opting in stores an [ExitBaseline]: the time, and the ids
+ * of the exits already listed. An exit counts only if it is later than that time
+ * and not one of those, so changing the clock cannot make an old crash look new.
+ * Where the clock leaves it unclear whether a crash came first, it is not
+ * reported. A user who opted in on a version without this class has no baseline;
+ * the first launch stores one and sends nothing.
  *
  * ## Once per exit
  *
- * Exits are handled oldest first, and the last-seen time moves past each one as
- * soon as the relay has answered. If a report does not get through, this stops
- * there and the next launch resumes from the same exit. Nothing is written to a
- * queue: the platform keeps the last 16 exits itself. Two limits follow: an exit
- * pushed out of those 16 before any launch gets through is lost, and if the
- * relay took a report but its answer never arrived, it is sent again. The relay
- * then groups it with the first one by fingerprint.
+ * Exits are handled oldest first, and each one's id is stored as soon as the
+ * relay has answered. If a report does not get through, this stops there and the
+ * next launch tries that exit again. Nothing is written to a queue: the platform
+ * keeps the last 16 exits itself. So an exit pushed out of those 16 before any
+ * launch gets through is lost. If the relay took a report but its answer never
+ * arrived, or the process died before the id was stored, it is sent again; the
+ * relay then groups it with the first one by fingerprint.
  *
  * ## Only native crashes
  *
@@ -66,27 +68,42 @@ class ExitInfoReporter(
 
     private suspend fun reportNewExits() {
         if (!isCollectionEnabled()) return
-        val lastSeen = preferences.lastSeenExitMs()
-        // A last-seen time in the future means the clock was moved back. Left
-        // alone, it would silence reporting until the clock caught up.
-        if (lastSeen == null || lastSeen > now()) {
-            preferences.baselineLastSeenExit()
+        val exits = history.exits().sortedBy { it.id.timestampMs }
+        val baseline = preferences.exitBaseline()
+        // A baseline in the future means the clock was moved back. Left alone, it
+        // would silence reporting until the clock caught up.
+        if (baseline == null || baseline.sinceMs > now()) {
+            preferences.restartExitBaseline(exits.map { it.id })
             return
         }
-        val newExits = history.exits()
-            .filter { it.timestampMs > lastSeen }
-            .sortedBy { it.timestampMs }
-        for (exit in newExits) {
-            // Checked per exit, so turning the switch off stops the rest.
-            if (!isCollectionEnabled() || report(exit) == SendOutcome.RETRY) return
-            preferences.advanceLastSeenExit(exit.timestampMs)
+        val (pending, done) = exits.partition { isPending(it, baseline) }
+        // Stored, not just skipped: one stamped in the future would otherwise
+        // qualify once the clock got there.
+        preferences.markExitsSeen(done.map { it.id })
+        for (exit in pending) {
+            if (!isStillPending(exit)) continue
+            if (report(exit) == SendOutcome.RETRY) return
+            preferences.markExitsSeen(listOf(exit.id))
         }
     }
+
+    /**
+     * Read again before every send. The user may have opted out since the last
+     * one, or opted out and back in, which makes the rest older than the opt-in.
+     */
+    private suspend fun isStillPending(exit: ProcessExit): Boolean {
+        if (!isCollectionEnabled()) return false
+        val baseline = preferences.exitBaseline() ?: return false
+        return isPending(exit, baseline)
+    }
+
+    private fun isPending(exit: ProcessExit, baseline: ExitBaseline): Boolean =
+        exit.reason in REPORTED_REASONS && baseline.isPending(exit.id, now())
 
     private suspend fun report(exit: ProcessExit): SendOutcome {
         val stackTrace = stackTrace(exit) ?: return SendOutcome.DONE
         return sender.send(
-            NativeCrashReport.payload(stackTrace, device, versionAt(exit.timestampMs))
+            NativeCrashReport.payload(stackTrace, device, versionAt(exit.id.timestampMs))
         )
     }
 
@@ -114,6 +131,8 @@ class ExitInfoReporter(
     }
 
     private companion object {
+        /** Adding one also needs a branch in [stackTrace]. */
+        val REPORTED_REASONS = setOf(ApplicationExitInfo.REASON_CRASH_NATIVE)
         const val TAG = "ExitInfoReporter"
     }
 }

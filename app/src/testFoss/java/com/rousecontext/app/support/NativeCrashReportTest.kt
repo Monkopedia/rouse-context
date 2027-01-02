@@ -92,6 +92,21 @@ class NativeCrashReportTest {
         assertFalse("APP_VERSION_CODE" in keys)
     }
 
+    /** File names in this directory are flattened paths, old app directories included. */
+    @Test
+    fun `dalvik-cache names do not expose other apps`() {
+        val frame = FakeFrame(
+            1,
+            "com.other.legacyapp.Foo.bar",
+            "/data/dalvik-cache/arm64/data@app@com.other.legacyapp-1@base.apk@classes.dex"
+        )
+
+        val stack = stackTrace(syntheticTombstone(CRASH_A + frame))!!
+
+        assertFalse(stack, stack.contains("legacyapp"))
+        assertTrue(stack, stack.endsWith("\n\tat unknown"))
+    }
+
     /** With no known module every such crash would look the same, so it is not reported. */
     @Test
     fun `no stack trace without a frame from a known module`() {

@@ -27,8 +27,12 @@ tracker like any other crash report. No screen, string, prompt or default
 changes.
 
 - **Same opt-in as #546.** Without it nothing is read, kept or sent. Crashes
-  from before the user opted in are never sent. Someone who opted in on an
-  earlier version starts from their first launch of this one.
+  from before the user opted in are never sent, even if the phone's clock was
+  changed: opting in notes the time and which crashes are already on record.
+  Someone who opted in on an earlier version starts from their first launch of
+  this one.
+- **If a wrong clock leaves it unclear when a crash happened, it is not
+  reported.** Losing a report is better than sending one without consent.
 - **Only an extract leaves the device:** the signal name, the crashing thread's
   frames (library file name, function name, offset in the library), and the app
   version, Android version, device model, brand and package name. Memory,
@@ -65,7 +69,7 @@ the next launch.
 
 **Trade-off accepted:** The report arrives at the next launch, not at the crash.
 If the relay receives one but its answer is lost, it is sent again and the relay
-groups it with the first.
+groups it with the first. Some crashes around a clock change are never reported.
 
 **Relevant:**
 - Issues: `#516`, `#1008` (ANR wording), `#546` (the opt-in), `#464` (ACRA).

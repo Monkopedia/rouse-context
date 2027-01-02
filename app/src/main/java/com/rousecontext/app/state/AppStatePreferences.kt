@@ -6,8 +6,10 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
-import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.rousecontext.app.support.ExitBaseline
+import com.rousecontext.app.support.ExitId
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -137,46 +139,48 @@ class AppStatePreferences(
     }
 
     /**
-     * Store the choice. Turning it on also sets [lastSeenExitMs] to now, in the
+     * Store the choice. Turning it on also starts a new [exitBaseline] in the
      * same write, so crashes from before the user agreed are never reported
-     * (#516). Turning it on when it already is leaves that time alone, or a
-     * crash still waiting to be reported would be lost.
+     * (#516). Turning it on when it already is leaves that alone, or a crash
+     * still waiting to be reported would be lost.
+     *
+     * @param presentExits exits the platform lists now, or null if not known.
+     *   Then no baseline is stored, and the next launch has to start one.
      */
-    suspend fun setCrashReportingOptIn(value: Boolean) {
+    suspend fun setCrashReportingOptIn(value: Boolean, presentExits: List<ExitId>? = null) {
         dataStore.edit { prefs ->
             val wasOn = prefs[KEY_CRASH_REPORTING_OPT_IN] ?: false
             prefs[KEY_CRASH_REPORTING_OPT_IN] = value
             if (!value) {
-                prefs.remove(KEY_LAST_SEEN_EXIT_MS)
-            } else if (!wasOn) {
-                prefs[KEY_LAST_SEEN_EXIT_MS] = now()
+                prefs.remove(KEY_EXIT_BASELINE)
+            } else if (!wasOn && presentExits != null) {
+                prefs[KEY_EXIT_BASELINE] =
+                    ExitBaseline(now(), emptyList()).plusSeen(presentExits).encode()
             }
         }
     }
 
-    /**
-     * Exits of this app's processes up to this time are dealt with: reported, or
-     * not to be. Null if there is no such time yet. See
-     * `com.rousecontext.app.support.ExitInfoReporter` (#516).
-     */
-    suspend fun lastSeenExitMs(): Long? = dataStore.data.first()[KEY_LAST_SEEN_EXIT_MS]
+    /** Null if there is none yet, or the user has not opted in. */
+    suspend fun exitBaseline(): ExitBaseline? =
+        dataStore.data.first()[KEY_EXIT_BASELINE]?.let(ExitBaseline::decode)
 
-    /** Treat every exit up to now as dealt with. Does nothing unless opted in. */
-    suspend fun baselineLastSeenExit() {
+    /**
+     * Start counting from now, with [presentExits] and everything seen before
+     * done with. Does nothing unless opted in.
+     */
+    suspend fun restartExitBaseline(presentExits: List<ExitId>) {
         dataStore.edit { prefs ->
-            if (prefs[KEY_CRASH_REPORTING_OPT_IN] == true) prefs[KEY_LAST_SEEN_EXIT_MS] = now()
+            if (prefs[KEY_CRASH_REPORTING_OPT_IN] != true) return@edit
+            val known = prefs[KEY_EXIT_BASELINE]?.let(ExitBaseline::decode)?.seen.orEmpty()
+            prefs[KEY_EXIT_BASELINE] = ExitBaseline(now(), known).plusSeen(presentExits).encode()
         }
     }
 
-    /**
-     * Move [lastSeenExitMs] forward. Never backward, and not once the user has
-     * opted out, since either would undo what [setCrashReportingOptIn] stored
-     * while a report was being sent.
-     */
-    suspend fun advanceLastSeenExit(timestampMs: Long) {
+    /** Record that [exits] must not be reported (again). */
+    suspend fun markExitsSeen(exits: List<ExitId>) {
         dataStore.edit { prefs ->
-            val current = prefs[KEY_LAST_SEEN_EXIT_MS] ?: return@edit
-            prefs[KEY_LAST_SEEN_EXIT_MS] = maxOf(current, timestampMs)
+            val current = prefs[KEY_EXIT_BASELINE]?.let(ExitBaseline::decode) ?: return@edit
+            prefs[KEY_EXIT_BASELINE] = current.plusSeen(exits).encode()
         }
     }
 
@@ -216,14 +220,14 @@ class AppStatePreferences(
             prefs.remove(KEY_IGNORE_DAILY_TIME_LIMIT)
             prefs.remove(KEY_CRASH_REPORTING_OPT_IN)
             prefs.remove(KEY_CRASH_REPORTING_CONSENT_ASKED)
-            prefs.remove(KEY_LAST_SEEN_EXIT_MS)
+            prefs.remove(KEY_EXIT_BASELINE)
         }
         syncMirror.edit().clear().commit()
     }
 
     /** Test-only helper: the state of a user who opted in before #516 shipped. */
-    internal suspend fun clearLastSeenExitForTest() {
-        dataStore.edit { it.remove(KEY_LAST_SEEN_EXIT_MS) }
+    internal suspend fun clearExitBaselineForTest() {
+        dataStore.edit { it.remove(KEY_EXIT_BASELINE) }
     }
 
     companion object {
@@ -254,6 +258,6 @@ class AppStatePreferences(
             booleanPreferencesKey("crash_reporting_opt_in")
         private val KEY_CRASH_REPORTING_CONSENT_ASKED =
             booleanPreferencesKey("crash_reporting_consent_asked")
-        private val KEY_LAST_SEEN_EXIT_MS = longPreferencesKey("last_seen_exit_ms")
+        private val KEY_EXIT_BASELINE = stringPreferencesKey("exit_baseline")
     }
 }

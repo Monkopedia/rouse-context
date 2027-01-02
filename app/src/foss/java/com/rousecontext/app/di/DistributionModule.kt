@@ -11,7 +11,9 @@ import com.rousecontext.app.delivery.UnifiedPushBackgroundDelivery
 import com.rousecontext.app.push.UnifiedPushConnectPushReporter
 import com.rousecontext.app.state.DeviceRegistrationStatus
 import com.rousecontext.app.support.AcraCrashReporter
+import com.rousecontext.app.support.ExitHistory
 import com.rousecontext.app.support.PastExitReporter
+import com.rousecontext.app.support.exitHistory
 import com.rousecontext.app.support.pastExitReporter
 import com.rousecontext.app.work.FossFgsTypeSelector
 import com.rousecontext.app.work.IgnoreDailyTimeLimitState
@@ -44,9 +46,11 @@ val distributionModule = module {
     single<CrashReporter> { AcraCrashReporter(scope = get(named("appScope"))) }
 
     // Native crashes of earlier processes, which ACRA cannot see (#516).
+    single<ExitHistory> { exitHistory(androidContext()) }
     single<PastExitReporter> {
         pastExitReporter(
             context = androidContext(),
+            history = get(),
             preferences = get(),
             crashReportingPreference = get()
         )
