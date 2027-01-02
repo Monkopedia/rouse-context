@@ -109,6 +109,10 @@ jobs:
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
           (yes || true) | "$sdk/sdkmanager" --licenses > /dev/null
           "$sdk/sdkmanager" --install emulator platform-tools "$IMAGE" > /dev/null
+          # avdmanager and the emulator disagree on the default location.
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
           echo no | "$sdk/avdmanager" create avd --name e2e --package "$IMAGE" --device pixel_6
           {
             echo "$ANDROID_HOME/emulator"
@@ -122,6 +126,8 @@ jobs:
           emulator -avd e2e -memory 4096 -cores 4 -no-window -gpu swiftshader_indirect \
             -no-snapshot -no-audio -no-boot-anim -camera-back none -camera-front none \
             -dns-server 127.0.0.1 > out/emulator.log 2>&1 &
+          sleep 10
+          kill -0 $! || { cat out/emulator.log; exit 1; }
           # shellcheck disable=SC2016 # expanded by the emulator's shell
           timeout 300 adb wait-for-device shell \
             'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'
